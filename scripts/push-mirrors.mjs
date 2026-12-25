@@ -71,11 +71,15 @@ function localized(text, base, originBase) {
   return originBase ? text.split(originBase).join(base) : text;
 }
 
-function sshArgs(keyFile, knownFile, node, command) {
+function sshOptions(keyFile, knownFile, node) {
   const args = ['-i', keyFile, '-o', 'StrictHostKeyChecking=yes',
     '-o', `UserKnownHostsFile=${knownFile}`];
   if (node.port) args.push('-p', String(node.port));
-  args.push(`${node.user}@${node.host}`);
+  return args;
+}
+
+function sshArgs(keyFile, knownFile, node, command) {
+  const args = [...sshOptions(keyFile, knownFile, node), `${node.user}@${node.host}`];
   if (command) args.push(command);
   return args;
 }
@@ -154,7 +158,7 @@ async function main() {
         await execFileAsync('npx', ['--yes', 'wrangler', 'r2', 'object', 'put',
           `${BUCKET}/d/server/${name}`, '--file', file, '--remote'], { maxBuffer: 8 * 1024 * 1024 });
       } else {
-        const args = sshArgs(keyFile, knownFile, target.node);
+        const args = sshOptions(keyFile, knownFile, target.node);
         await execFileAsync('scp', [...args, file,
           `${target.node.user}@${target.node.host}:${target.node.data}/desktop/server/${name}`],
         { maxBuffer: 8 * 1024 * 1024 });
