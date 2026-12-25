@@ -139,7 +139,6 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 
       - name: 构建前端界面
-        if: inputs.mode == 'core'
         run: pnpm build
 
       - name: 打包内置运行时
