@@ -45,7 +45,7 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 | `APPLE_SIGNING_IDENTITY` | 例如 `Developer ID Application: …` | 同上 |
 | `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` | 公证用 | 同上 |
 | `MIRROR_SSH_KEY` / `MIRROR_KNOWN_HOSTS` | 推送自建镜像节点的私钥与固定主机公钥 | 镜像同步 |
-| `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | 推送 R2 镜像的凭据 | 镜像同步 |
+| `WRANGLER_CONFIG` | 推送 R2 镜像的登录配置（含自动续期凭据） | 镜像同步 |
 
 这些等证书发过来之后一步一步配，配置时会逐项核对。
 
