@@ -1,14 +1,15 @@
 #!/usr/bin/env node
-// 2026-12-23：发版后只读核对——GitHub 更新源、各线路镜像与分发平台三个桌面记录是否都到了同一版。
+// 2026-12-25：只读核对 GitHub 与镜像的外壳版本和核心版本；外壳固定后核心才是每次发版的变量。
 // CI 挂完资产只是发了一半，本机还需跑镜像推送与平台同步；本脚本用来抓「漏同步」。
-// 用法：node scripts/check-release-sync.mjs [--base <分发平台地址>]
+// 用法：node dsh-desktop/scripts/check-release-sync.mjs [--base <分发平台地址>]
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const SERVER_REPO = 'WNLUO/ai-hub-server'
 const LATEST_URL = `https://github.com/${SERVER_REPO}/releases/download/desktop-latest/latest.json`
+const CORE_URL = `https://github.com/${SERVER_REPO}/releases/download/desktop-latest/core.json`
 const R2_BASE = 'https://ai-hub-app-download-r2.uxu.me/d/server'
 const APP_IDS = { macos: '34', windows: '35', linux: '36' }
 const CHANNELS = ['stable-arm64', 'stable-x64']
@@ -44,6 +45,7 @@ async function main(argv) {
 
   const latest = await json(LATEST_URL)
   const version = latest.version
+  const core = await json(CORE_URL)
   const lines = JSON.parse(readFileSync(path.join(ROOT, 'mirror-node/lines.json'), 'utf8'))
   const targets = [
     { id: 'r2', base: R2_BASE },
@@ -54,6 +56,7 @@ async function main(argv) {
 
   const problems = []
   console.log(`GitHub desktop-latest：${version}`)
+  console.log(`GitHub desktop-latest 核心：${core.version}`)
   for (const target of targets) {
     try {
       const mirror = await json(`${target.base}/latest.json`)
@@ -63,7 +66,18 @@ async function main(argv) {
           problems.push(`镜像 ${target.id}：${entry.url} 没有指向本线路基址`)
         }
       }
-      if (!problems.some((p) => p.startsWith(`镜像 ${target.id}`))) console.log(`  ✔ 镜像 ${target.id}：${mirror.version}`)
+      const mirrorCore = await json(`${target.base}/core.json`)
+      if (mirrorCore.version !== core.version) {
+        problems.push(`镜像 ${target.id} 核心：版本 ${mirrorCore.version}，期望 ${core.version}`)
+      }
+      for (const entry of Object.values(mirrorCore.platforms || {})) {
+        if (!entry.url.startsWith(`${target.base}/`)) {
+          problems.push(`镜像 ${target.id} 核心包：${entry.url} 没有指向本线路基址`)
+        }
+      }
+      if (!problems.some((p) => p.startsWith(`镜像 ${target.id}`))) {
+        console.log(`  ✔ 镜像 ${target.id}：外壳 ${mirror.version} / 核心 ${mirrorCore.version}`)
+      }
     } catch (error) {
       problems.push(`镜像 ${target.id}：${error.message}`)
     }
