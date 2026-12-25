@@ -157,23 +157,15 @@ jobs:
           # 更新端点固定指向本机服务，渠道是应用内设置，安装包不再区分 beta / stable。
           pnpm tauri build ${BUILD_TARGET:+--target "$BUILD_TARGET"} --bundles ${{ matrix.bundles }}
 
-      - name: 公证并装订 macOS 产物
+      - name: 公证并装订 macOS DMG
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          APP=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)
           DMG=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
-          [ -n "$APP" ] && [ -n "$DMG" ]
-          for FILE in "$APP" "$DMG"; do
-            xcrun notarytool submit "$FILE" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-            xcrun stapler staple "$FILE"
-          done
-          # 公证后的 .app 有变化，重打更新包并重新签名，保证自动更新验签通过。
-          TAR=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' -print -quit)
-          rm -f "$TAR" "$TAR.sig"
-          tar -czf "$TAR" -C "$(dirname "$APP")" "$(basename "$APP")"
-          ./node_modules/.bin/tauri signer sign --app-version "${{ inputs.version }}" "$TAR"
+          [ -n "$DMG" ]
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
 
       - name: 收集产物
         run: node scripts/ci-collect.mjs --target ${{ matrix.target }} --version ${{ inputs.version }} --bundle-dir ${{ matrix.bundle_dir }} --out artifacts/${{ matrix.target }}
