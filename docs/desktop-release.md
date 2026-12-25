@@ -70,7 +70,7 @@ node scripts/sync-platform.mjs --dir release --dry-run
 
 - 外壳更新：`tauri signer generate` 生成的私钥（默认 `~/.dsh-desktop/updater.key`）与 `tauri.conf.json` 里的公钥配对；私钥不进仓库，丢了就再也发不出能被识别的更新。
 - 应用签名：脚本会自动从钥匙串挑一把 `Developer ID Application` 证书，也可以用 `APPLE_SIGNING_IDENTITY` 指定；Tauri 打包时直接签好（hardened runtime 已开）。
-- 公证：设置 `APPLE_ID`、`APPLE_APP_PASSWORD`（应用专用密码）、`APPLE_TEAM_ID` 后脚本会跑 `notarytool submit --wait` 并 `stapler staple`。公证会改动 `.app`，所以更新包在公证之后重新打包并用私钥重签，保证清单签名和实际二进制一致。
+- 公证：设置 `APPLE_ID`、`APPLE_APP_PASSWORD`（应用专用密码）、`APPLE_TEAM_ID` 后工作流对最终 `.dmg` 跑 `notarytool submit --wait` 并 `stapler staple`；Tauri 生成的 `.app.tar.gz` 更新包保留原签名不动。
 - 没有证书时仍能出包，但只能本机测试；测试机每启动一次系统都可能重新问权限。
 
 ## 更新端点的形状
