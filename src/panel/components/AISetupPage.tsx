@@ -1,0 +1,1469 @@
+// 2026-12-15：一键搭建网络引导页：逐步引导布局，状态读写本机接口，截图点击放大。
+// 2026-12-15：失败通知正文固定取 state.notice，重试时状态字样变化不再换错误正文、不再重投。
+// 2026-12-15：网络审计修订：序号只回退、截图与走过的步留本机、凭证必填与只读验证、地域失败拦截、正向通知清理、重来二次确认。
+// 2026-12-15：全流程审计修订：建会话去重并复用、地域选中与写回对齐、无效凭证与按量余额拦截、回写只带页面字段、付款文案与返回控制台入口。
+// 2026-12-17：流量三栏改为整张线路示意图，国内/海外线路与超额计费一图带过。
+// 2026-12-17：八步格子改为整张流程图，手动四步与自动四步一图分清。
+import { useEffect, useRef, useState } from 'react'
+
+import { apiGet, apiPost, errorText, replyErrorText } from '../lib/api.ts'
+
+import networkPlans from '../assets/network-plans.jpg'
+import aliyunFlow from '../assets/aliyun-flow.jpg'
+import billingPlans from '../assets/billing-plans.jpg'
+import referralPenguin from '../assets/referral-penguin.gif'
+import serverSpec from '../assets/server-spec.jpg'
+import serverPitch from '../assets/server-pitch.jpg'
+import shotMenu from '../assets/aliyun-setup/19-头像与访问控制.jpg'
+import shotRam from '../assets/aliyun-setup/20-RAM用户-创建用户.jpg'
+import shotUsers from '../assets/aliyun-setup/21-填写登录名.jpg'
+import shotUserCreate from '../assets/aliyun-setup/22-访问配置-AccessKey.jpg'
+import shotUserFilled from '../assets/aliyun-setup/23-安全验证.jpg'
+import shotKey from '../assets/aliyun-setup/24-AccessKey保存结果.jpg'
+import shotSaved from '../assets/aliyun-setup/25-保存结果.jpg'
+import shotReturn from '../assets/aliyun-setup/26-点返回.jpg'
+import shotPickUser from '../assets/aliyun-setup/27-点创建的用户.jpg'
+import shotAddPolicy from '../assets/aliyun-setup/28-权限管理新增授权.jpg'
+import shotSixPolicies from '../assets/aliyun-setup/29-勾选六个策略.jpg'
+import shotRealName from '../assets/aliyun-setup/18-实名认证概览.jpg'
+import shotDeleteUser from '../assets/aliyun-setup/30-删除RAM用户.jpg'
+
+type State = {
+  step: number
+  scope: 'cn' | 'oversea'
+  billing: 'five-years' | 'payg'
+  region: string
+  workspace: string
+  model: string
+  instanceId: string
+  orderId: string
+  imageId: string
+  serverIp: string
+  frpPorts: number[]
+  bandwidth: number
+  term: string
+  sessionId: string
+  done: boolean
+}
+
+type StateReply = { ok: boolean; state?: Partial<State>; error?: { message?: string } }
+type Options = {
+  ok: boolean
+  defaultModel: { provider: string; model: string } | null
+  workspaces?: { workspaceId: string; title: string; path: string; isDefault: boolean }[]
+  models?: { provider: string; displayName: string; models: { id: string; name: string }[] }[]
+  error?: { message?: string }
+}
+
+const STEPS = [
+  '开始之前',
+  '开启对话',
+  '注册或登录',
+  '实名与关联',
+  '子账号与终端',
+  '选择地域',
+  '付款或充值',
+  '自动配置',
+  '完成',
+]
+
+const NEXT_LABELS = [
+  '开始配置',
+  '开启对话并下一步',
+  '我已注册实名，点我下一步',
+  '下一步',
+  '凭证已写入，下一步',
+  '下一步',
+  '下一步',
+  '下一步',
+  '',
+]
+
+const SHOTS = [
+  ['找到访问控制', shotMenu, '在网页右上角找到头像，点进去找「访问控制」。'],
+  ['创建用户', shotRam, '找到「用户」，然后点「创建用户」。'],
+  ['填写登录名', shotUsers, '登录名随便填一个，反正用完会删掉；其他地方不用填。'],
+  ['访问配置', shotUserCreate, '跟着箭头勾上「使用永久 AccessKey 访问」和「我确认必须创建 AccessKey」，然后点确定。'],
+  ['安全验证', shotUserFilled, '点确定后会让你做安全验证，按提示自己验证一下。'],
+  ['保存 AccessKey', shotKey, ''],
+  ['保存结果', shotSaved, '填完之后点「保存结果」，他会下载一个东西，那个不用管。'],
+  ['点返回', shotReturn, '下载完之后点「返回」。'],
+  ['点创建的用户', shotPickUser, '点击你刚刚创建的用户。'],
+  ['新增授权', shotAddPolicy, '点「权限管理」，再点「新增授权」。'],
+  ['勾选六个策略', shotSixPolicies, ''],
+] as const
+
+const POLICIES = [
+  'AliyunECSFullAccess',
+  'AliyunOSSFullAccess',
+  'AliyunVPCFullAccess',
+  'AliyunBSSReadOnlyAccess',
+  'AliyunEIPFullAccess',
+  'AliyunRAMFullAccess',
+]
+
+type RegionPrices = { terms: Record<string, number>; hourly: number | null }
+type Region = { id: string; name: string; scope: 'cn' | 'oversea'; note: string; prices?: RegionPrices }
+type Catalog = { cn: Record<'PrePaid' | 'PostPaid', Region[]>; oversea: Record<'PrePaid' | 'PostPaid', Region[]> }
+
+const TERMS = [
+  { id: '1m', label: '1 个月', months: 1 },
+  { id: '1y', label: '1 年', months: 12 },
+  { id: '2y', label: '2 年', months: 24 },
+  { id: '3y', label: '3 年', months: 36 },
+  { id: '5y', label: '5 年', months: 60 },
+]
+
+const INITIAL: State = {
+  step: 0, scope: 'cn', billing: 'five-years', region: 'cn-chengdu', workspace: '', model: '',
+  instanceId: '', orderId: '', imageId: '',
+  serverIp: '', frpPorts: [51887], bandwidth: 100, term: '5y', sessionId: '', done: false,
+}
+const KEY = 'dsh-ai-setup-state'
+const MAX_KEY = 'dsh-ai-setup-max-step'
+const SHOT_KEY = 'dsh-ai-setup-shot-index'
+const LINK = 'https://www.aliyun.com/?source=5176.29345612&userCode=ze2wkbeo'
+const LOGIN_LINK = 'https://account.aliyun.com/login/login.htm'
+const BILL_LINK = 'https://billing-cost.console.aliyun.com/order/list'
+const RECHARGE_LINK = 'https://billing-cost.console.aliyun.com/recharge'
+
+const DEPLOY_STEPS = [
+  '检查参数与库存',
+  '准备系统镜像',
+  '创建云服务器',
+  '绑定公网 IP 与端口',
+  '安装并启动 frps',
+  '写回插件配置',
+]
+
+const CLI_LABELS = ['校验必填', '写凭证', '只读验证', '完成']
+const POSITIVE_NOTICES = ['已检测到付款', 'AI 接手完成', '全部步骤已完成', '上一次执行中断']
+
+const LAUNCH_PROMPT = [
+  '用户已打开一键搭建网络页面。按 config/agent-presets/standard/skills/dsh-mobile-kb/references/aliyun-cn-1g-frp-guide.md 这份教程执行，全程盯着流程。',
+  '网页是唯一交互入口：每步只回一句短提示，不在对话里提问，也不要让用户把网页操作再发一遍。用户确认由页面按钮完成。',
+  '本机脚本会一直跑完部署；付款由页面自动检测，用户不用回来点按钮。流程出错时网页会向 /api/relay/agent/setup-deploy 发 action=notify，你也从 state.notice 读异常。',
+  '你只处理脚本报错：修好后用 /api/relay/agent/setup-deploy 继续；确实由你手工补完时，用同一个接口 action=complete 把那一步标记完成，让页面继续往下走。',
+  '全部完成后用 dsh_feedback 工具 submit 一条反馈，只写遇到的问题、怎么修的、还有什么不确定；不写 IP、订单号、AccessKey、token、私钥、验证码。正常跑完没有问题就如实说没问题，不编内容。',
+  '本机端口从 GET /api/relay/status 的 localPort 取；状态可直接读 ~/.dsh/mobile-deploy-state.json 和 ~/.dsh/mobile-setup-state.json，写状态和继续步骤必须走 HTTP 口。',
+  '手工补完的步骤 id 只能是 precheck / image / instance / network / frps / writeback，按状态里的 id 填。',
+  '凭证由网页写入本机 CLI 配置，不要索要、回显或记录 Secret；地域与带宽以页面确认为准。',
+].join('\n')
+
+function Field({ label, value, onChange, placeholder, secret = false }: { label: string; value: string; onChange: (value: string) => void; placeholder: string; secret?: boolean }) {
+  const [revealed, setRevealed] = useState(false)
+  return (
+    <label className="block text-sm">
+      <span className="mb-2 block text-sm font-medium text-foreground-strong">{label}</span>
+      <div className="relative">
+        <input
+          className={`w-full rounded-lg border border-border bg-background px-4 py-3 text-sm ${secret ? 'pe-16' : ''}`}
+          type={secret && !revealed ? 'password' : 'text'}
+          value={value}
+          placeholder={placeholder}
+          autoComplete={secret ? 'off' : undefined}
+          autoCapitalize={secret ? 'off' : undefined}
+          autoCorrect={secret ? 'off' : undefined}
+          spellCheck={secret ? false : undefined}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {secret ? (
+          <button
+            type="button"
+            aria-label={revealed ? '隐藏 AccessKey Secret' : '显示 AccessKey Secret'}
+            className="absolute inset-y-0 end-2 my-auto h-7 rounded-md px-2 text-xs text-foreground-muted hover:text-foreground-strong"
+            onClick={() => setRevealed((value) => !value)}
+          >
+            {revealed ? '隐藏' : '显示'}
+          </button>
+        ) : null}
+      </div>
+    </label>
+  )
+}
+
+export function AISetupPage() {
+  const [state, setState] = useState<State>(INITIAL)
+  const [zoom, setZoom] = useState<string | null>(null)
+  const [deviceConfig, setDeviceConfig] = useState('')
+  const [accessKeyId, setAccessKeyId] = useState('')
+  const [accessKeySecret, setAccessKeySecret] = useState('')
+  const [credStatus, setCredStatus] = useState('')
+  const [credTone, setCredTone] = useState<'info' | 'success' | 'error'>('info')
+  const [options, setOptions] = useState<Options | null>(null)
+  const [optionsLoading, setOptionsLoading] = useState(true)
+  const [launchError, setLaunchError] = useState('')
+  const [introExpanded, setIntroExpanded] = useState(false)
+  const [realNameDialog, setRealNameDialog] = useState(false)
+  const [shotIndex, setShotIndex] = useState(0)
+  const [cliDialog, setCliDialog] = useState(false)
+  const [cliSteps, setCliSteps] = useState<string[]>([])
+  const [selectedWorkspace, setSelectedWorkspace] = useState('')
+  const [selectedModel, setSelectedModel] = useState('')
+  const [catalog, setCatalog] = useState<Catalog | null>(null)
+  const [regionsLoading, setRegionsLoading] = useState(false)
+  const [catalogError, setCatalogError] = useState('')
+  const [planDialog, setPlanDialog] = useState(false)
+  const [balance, setBalance] = useState<number | null>(null)
+  const [balanceChecked, setBalanceChecked] = useState(false)
+  const [flowStep, setFlowStep] = useState(0)
+  const [lanPort, setLanPort] = useState<number | null>(null)
+  const [deployState, setDeployState] = useState<{ status: string; steps: { id: string; label: string; status: string }[]; error: string; notice: string } | null>(null)
+  const [deploying, setDeploying] = useState(false)
+  const [notifyStatus, setNotifyStatus] = useState('')
+  const [aiLost, setAiLost] = useState(false)
+  const [relaunching, setRelaunching] = useState(false)
+  const [maxStep, setMaxStep] = useState(0)
+  const [deployPollError, setDeployPollError] = useState('')
+  const [credInvalid, setCredInvalid] = useState(false)
+  const [cliFailed, setCliFailed] = useState(false)
+  const [copiedPolicy, setCopiedPolicy] = useState('')
+  const [restartDialog, setRestartDialog] = useState(false)
+  const lastDeployNotice = useRef('')
+  const autoContinue = useRef(false)
+  const restored = useRef(false)
+  const devSkipWrite = useRef(false)
+  const maxStepRef = useRef(0)
+  const launching = useRef(false)
+  const deployingRef = useRef(false)
+
+  // 只在 dev 支持 ?step=N 直接落到第 N 步（1 起），方便前端走流程；正式构建里 DEV 恒 false，
+  // 这段被摇掉，不带这个入口，也不用事后清 mock。跳步时只覆盖 step，其余字段仍读本机状态。
+  const devStep = import.meta.env.DEV ? Number(new URLSearchParams(window.location.search).get('step')) : NaN
+
+  // 第二步必须真把会话开起来；读不到工作区 / 模型就停在这一步，绝不空跑过去。
+  const loadOptions = async () => {
+    setOptionsLoading(true)
+    try {
+      const reply = await apiGet<Options>('/api/relay/agent/ai-options')
+      if (!reply.ok) throw new Error(reply.error?.message || '宿主没有返回可用选项')
+      const workspace = reply.workspaces?.find((w) => w.isDefault) || reply.workspaces?.[0]
+      const workspaceId = workspace ? (workspace.workspaceId || workspace.path || workspace.title) : ''
+      const firstGroup = reply.models?.[0]
+      const firstModel = reply.models?.flatMap((g) => g.models.map((m) => ({ provider: g.provider, id: m.id })))[0]
+      const wanted = reply.defaultModel || (firstGroup && firstModel ? { provider: firstModel.provider, model: firstModel.id } : null)
+      const modelId = wanted ? `${wanted.provider}/${wanted.model}` : ''
+      if (!workspaceId || !modelId) throw new Error('宿主还没有可用的工作区或模型')
+      setOptions(reply)
+      setSelectedWorkspace(workspaceId)
+      setSelectedModel(modelId)
+      setLaunchError('')
+      return { workspaceId, modelId }
+    } catch (error) {
+      setLaunchError(`读不到工作区或模型：${errorText(error)}`)
+      return null
+    } finally {
+      setOptionsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    let alive = true
+    const normalize = (raw: Partial<State>): State => {
+      const step = Number(raw.step)
+      return { ...INITIAL, ...raw, step: Number.isInteger(step) && step >= 0 && step < STEPS.length ? step : 0 }
+    }
+    void loadOptions()
+    void (async () => {
+      let current: State = INITIAL
+      try {
+        const reply = await apiGet<StateReply>('/api/relay/agent/setup-state')
+        if (alive && reply.ok && reply.state) {
+          current = normalize(reply.state)
+          setState(current)
+        }
+      } catch { /* 接口未挂时用本地状态 */ }
+      if (current === INITIAL) {
+        try {
+          const raw = localStorage.getItem(KEY)
+          if (alive && raw) { current = normalize(JSON.parse(raw)); setState(current) }
+        } catch { /* 状态坏了就从头 */ }
+      }
+      if (Number.isInteger(devStep) && devStep >= 1 && devStep <= STEPS.length) {
+        current = { ...current, step: devStep - 1 }
+        setState(current)
+        devSkipWrite.current = true
+      }
+      if (!alive) return
+      // 走过的最大步数只留本机，不进 State、不随状态回写后端；恢复时用存下来的 step 兜底。
+      const rawMax = localStorage.getItem(MAX_KEY)
+      const storedMax = rawMax === null ? NaN : Number(rawMax)
+      const initialMax = Number.isInteger(storedMax) && storedMax >= 0 && storedMax < STEPS.length
+        ? Math.max(storedMax, current.step) : current.step
+      maxStepRef.current = initialMax
+      setMaxStep(initialMax)
+      const rawShot = localStorage.getItem(SHOT_KEY)
+      const storedShot = rawShot === null ? NaN : Number(rawShot)
+      if (Number.isInteger(storedShot) && storedShot >= 0 && storedShot < SHOTS.length) setShotIndex(storedShot)
+      restored.current = true
+    })()
+    return () => { alive = false }
+  }, [])
+
+  // 隧道固定连 51887；本机面板实际监听的端口要是变了，部署完手机也连不上，先在这里说清楚。
+  useEffect(() => {
+    let alive = true
+    void apiGet<{ lan?: { port?: number } }>('/api/relay/status', { timeoutMs: 5000 })
+      .then((status) => {
+        if (!alive) return
+        const port = status?.lan?.port
+        if (typeof port === 'number' && Number.isInteger(port) && port > 0) setLanPort(port)
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    // 恢复完成前不要写，否则首次渲染的初始值会先把已存的进度覆盖掉。
+    if (!restored.current) return
+    if (devSkipWrite.current) return
+    try { localStorage.setItem(KEY, JSON.stringify(state)) } catch { /* 隐私模式 */ }
+    // 只回写页面自己拥有的字段：订单号 / 实例 / 镜像 / IP / 端口由部署脚本写，
+    // 整份回写会把后端刚落下的值用页面里的旧空值盖掉。第八步展示的云侧值本就来自后端，才一起带回。
+    const payload: Record<string, unknown> = {
+      step: state.step,
+      scope: state.scope,
+      billing: state.billing,
+      region: state.region,
+      workspace: state.workspace,
+      model: state.model,
+      bandwidth: state.bandwidth,
+      term: state.term,
+      sessionId: state.sessionId,
+      done: state.done,
+    }
+    if (state.step >= 8) {
+      payload.instanceId = state.instanceId
+      payload.orderId = state.orderId
+      payload.imageId = state.imageId
+      payload.serverIp = state.serverIp
+      payload.frpPorts = state.frpPorts
+    }
+    void apiPost<StateReply>('/api/relay/agent/setup-state', payload as Partial<State>).catch(() => {})
+  }, [state])
+
+  // 序号只认走过的最大步：这里只推进本机游标，前进仍由原来的按钮与校验决定。
+  useEffect(() => {
+    if (!restored.current || devSkipWrite.current) return
+    if (state.step <= maxStepRef.current) return
+    maxStepRef.current = state.step
+    setMaxStep(state.step)
+    try { localStorage.setItem(MAX_KEY, String(state.step)) } catch { /* 隐私模式 */ }
+  }, [state.step])
+
+  useEffect(() => {
+    if (!restored.current || devSkipWrite.current) return
+    try { localStorage.setItem(SHOT_KEY, String(shotIndex)) } catch { /* 隐私模式 */ }
+  }, [shotIndex])
+
+  useEffect(() => {
+    if (!zoom) return
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setZoom(null) }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [zoom])
+
+  const patch = (next: Partial<State>) => setState((current) => ({ ...current, ...next }))
+
+  const chargeType = state.billing === 'payg' ? 'PostPaid' : 'PrePaid'
+  const currentRegions = catalog?.[state.scope]?.[chargeType]
+  const selectedRegion = currentRegions?.find((r) => r.id === state.region) || currentRegions?.[0]
+  const selectedPrices = selectedRegion?.prices
+  const termPrice = selectedPrices?.terms?.[state.term]
+  const hourlyPrice = selectedPrices?.hourly
+  const paygBalanceOk = balanceChecked && balance !== null && balance >= 100
+  const noRegions = !regionsLoading && catalog !== null && (!currentRegions || currentRegions.length === 0)
+  const priceMissing = !!selectedRegion && (state.billing === 'payg' ? hourlyPrice == null : termPrice == null)
+  const planBlocked = !selectedRegion || regionsLoading || priceMissing
+  const credToneClass = credTone === 'success' ? 'text-success' : credTone === 'error' ? 'text-error' : 'text-foreground-muted'
+
+  useEffect(() => {
+    // 目录到达或切换线路 / 计费方式后，当前地域若不在可选列表里，高亮会落到第一项，
+    // 但 state.region 还是旧值；这里把真正选中的那项写回，避免弹窗与后端读到两个地域。
+    if (!currentRegions?.length) return
+    if (currentRegions.some((r) => r.id === state.region)) return
+    patch({ region: currentRegions[0].id })
+  // patch 每次渲染都是新函数，这里只按目录与选中地域对齐。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentRegions, state.region])
+
+  useEffect(() => {
+    if (state.step !== 5) return
+    let alive = true
+    setRegionsLoading(true)
+    setCatalogError('')
+    void apiGet<{ ok: boolean; error?: unknown; cn?: Catalog['cn']; oversea?: Catalog['oversea'] }>('/api/relay/agent/setup-regions')
+      .then((reply) => {
+        if (!alive) return
+        if (reply.ok && reply.cn && reply.oversea) {
+          setCatalog({ cn: reply.cn, oversea: reply.oversea })
+          return
+        }
+        setCatalogError(replyErrorText(reply, '地域和价格没取到，请重试'))
+        setCatalog({ cn: { PrePaid: [], PostPaid: [] }, oversea: { PrePaid: [], PostPaid: [] } })
+      })
+      .catch(() => { if (alive) { setCatalogError('读不到本机地域查询口，请确认 DSH 开着后重试'); setCatalog({ cn: { PrePaid: [], PostPaid: [] }, oversea: { PrePaid: [], PostPaid: [] } }) } })
+      .finally(() => { if (alive) setRegionsLoading(false) })
+    return () => { alive = false }
+  }, [state.step])
+
+  const loadRegions = async () => {
+    setRegionsLoading(true)
+    setCatalogError('')
+    try {
+      const reply = await apiGet<{ ok: boolean; error?: unknown; cn?: Catalog['cn']; oversea?: Catalog['oversea'] }>('/api/relay/agent/setup-regions')
+      if (reply.ok && reply.cn && reply.oversea) setCatalog({ cn: reply.cn, oversea: reply.oversea })
+      else {
+        setCatalogError(replyErrorText(reply, '地域和价格没取到，请重试'))
+        setCatalog({ cn: { PrePaid: [], PostPaid: [] }, oversea: { PrePaid: [], PostPaid: [] } })
+      }
+    } catch {
+      setCatalogError('读不到本机地域查询口，请确认 DSH 开着后重试')
+      setCatalog({ cn: { PrePaid: [], PostPaid: [] }, oversea: { PrePaid: [], PostPaid: [] } })
+    } finally {
+      setRegionsLoading(false)
+    }
+  }
+
+  const runBillingFlow = () => {
+    setFlowStep(1)
+    setBalanceChecked(false)
+    if (state.billing === 'payg') {
+      void apiGet<{ ok: boolean; balance?: number }>('/api/relay/agent/setup-balance')
+        .then((reply) => {
+          if (reply.ok && typeof reply.balance === 'number') setBalance(reply.balance)
+          else setBalance(null)
+        })
+        .catch(() => setBalance(null))
+        .finally(() => { setBalanceChecked(true); setFlowStep(2) })
+    } else {
+      setFlowStep(2)
+    }
+  }
+
+  useEffect(() => {
+    if (state.step === 6) {
+      runBillingFlow()
+      // 回第六步展示订单号时，页面自己没写过云侧字段，得从 setup-state 读后端真实值。
+      void apiGet<StateReply>('/api/relay/agent/setup-state')
+        .then((reply) => {
+          if (!reply.ok || !reply.state) return
+          const saved = reply.state
+          patch({
+            orderId: saved.orderId || '',
+            instanceId: saved.instanceId || '',
+            imageId: saved.imageId || '',
+            serverIp: saved.serverIp || '',
+            frpPorts: saved.frpPorts || state.frpPorts,
+          })
+        })
+        .catch(() => {})
+    }
+  // 只在进入第 7 步时跑一次，模式变化由用户点「重新检查」触发。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.step])
+
+  useEffect(() => {
+    if (state.step !== 7) return
+    let alive = true
+    let timer = 0
+    let inFlight = false
+    const fetchState = async () => {
+      if (!alive || inFlight) return ''
+      inFlight = true
+      let status = ''
+      try {
+        const reply = await apiGet<{ ok: boolean; state?: typeof deployState }>('/api/relay/agent/setup-deploy', { timeoutMs: 8000 })
+        if (!alive) return ''
+        if (reply.ok && reply.state) {
+          setDeployState(reply.state)
+          setDeployPollError('')
+          status = reply.state.status
+        } else {
+          setDeployPollError('连不上本机，请确认 DSH 开着后重试')
+        }
+      } catch {
+        if (alive) setDeployPollError('连不上本机，请确认 DSH 开着后重试')
+      } finally {
+        inFlight = false
+      }
+      return status
+    }
+    const tick = async () => {
+      if (!alive) return
+      await fetchState()
+      if (!alive) return
+      // 状态口只读；等付款的阿里云查询交给后台每分钟一次和「我已付款」的 POST。后台标签页仍降频。
+      const delay = document.hidden ? 30_000 : 3_000
+      timer = window.setTimeout(() => { void tick() }, delay)
+    }
+    void tick()
+    return () => { alive = false; window.clearTimeout(timer) }
+  }, [state.step])
+
+  useEffect(() => {
+    if (state.step !== 7 || !deployState) return
+    const done = deployState.steps?.filter((s) => s.status === 'done').length || 0
+    const key = `${deployState.status}:${done}:${deployState.error}:${deployState.notice}`
+    if (key === lastDeployNotice.current) return
+    lastDeployNotice.current = key
+    const positiveNotice = POSITIVE_NOTICES.some((prefix) => (deployState.notice || '').startsWith(prefix))
+    const cleanDone = deployState.status === 'done' && !deployState.error
+    const cleanIdle = deployState.status === 'idle' && !deployState.error && !deployState.notice
+    if (positiveNotice || cleanDone || cleanIdle) setNotifyStatus('')
+    // 还没开跑（idle 且干净）不是卡住：直接返回，别把「开始部署」之前的状态当成故障通知 AI。
+    if (cleanIdle) return
+    if (deployState.status === 'done') {
+      void apiGet<StateReply>('/api/relay/agent/setup-state')
+        .then((reply) => {
+          if (!reply.ok || !reply.state) return
+          const saved = reply.state
+          patch({ step: 7, region: saved.region, billing: saved.billing, scope: saved.scope, bandwidth: saved.bandwidth, term: saved.term, serverIp: saved.serverIp, frpPorts: saved.frpPorts, sessionId: saved.sessionId })
+        })
+        .catch(() => {})
+      if (cleanDone) return
+    } else if (positiveNotice) {
+      return
+    }
+    // 后端在失败/长等待时已直接通知 AI；这里只补页面独家看到的卡住形态，同一段错误不重复打扰。
+    if (deployState.status === 'running' && !deployState.notice) return
+    // 失败后重试会把 error 清掉、保留 notice；只取 notice 才能让同一段错误在 error→running 时正文不变。
+    const detail = deployState.notice || deployState.error
+    const message = detail
+      ? `第八步自动化更新（已完成 ${done}/${deployState.steps?.length || 6} 步，状态 ${deployState.status}）：${detail}。详情里的 IP / 订单号只用于修复，不要复述进对话或反馈。`
+      : `第八步自动化卡住（已完成 ${done}/${deployState.steps?.length || 6} 步，状态 ${deployState.status}），请看一眼。`
+    void notifyFailure(message)
+  // notifyFailure 每次渲染都是新函数，这里只在关键字段变化时通知。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.step, deployState?.status, deployState?.steps?.filter((s) => s.status === 'done').length, deployState?.error, deployState?.notice])
+
+  // 点过开始后，脚本每一步完成会停在 idle；页面自动接上下一步，不用用户一路点。
+  useEffect(() => {
+    if (state.step !== 7 || !deployState || deployState.status !== 'idle') return
+    if (!deployState.steps?.some((s) => s.status === 'done')) return
+    if (!deployState.steps?.some((s) => s.status === 'pending')) return
+    if (deployingRef.current) return
+    if (autoContinue.current) return
+    autoContinue.current = true
+    void apiPost<{ ok: boolean; state?: typeof deployState }>('/api/relay/agent/setup-deploy', {})
+      .then((reply) => { if (reply.ok && reply.state) setDeployState(reply.state) })
+      .catch(() => {})
+      .finally(() => { autoContinue.current = false })
+  }, [state.step, deployState?.status, deployState?.steps?.map((s) => s.status).join(',')])
+
+  const deployNext = async () => {
+    if (deployingRef.current) return
+    deployingRef.current = true
+    setDeploying(true)
+    try {
+      const reply = await apiPost<{ ok: boolean; state?: typeof deployState }>('/api/relay/agent/setup-deploy', {})
+      if (reply.ok && reply.state) {
+        setDeployState(reply.state)
+      }
+    } catch (error) {
+      notifyFailure(`触发自动化部署失败：${errorText(error)}`)
+    } finally {
+      deployingRef.current = false
+      setDeploying(false)
+    }
+  }
+
+  const retryDeployPoll = async () => {
+    try {
+      const reply = await apiGet<{ ok: boolean; state?: typeof deployState }>('/api/relay/agent/setup-deploy', { timeoutMs: 8000 })
+      if (reply.ok && reply.state) { setDeployState(reply.state); setDeployPollError('') }
+      else setDeployPollError('连不上本机，请确认 DSH 开着后重试')
+    } catch {
+      setDeployPollError('连不上本机，请确认 DSH 开着后重试')
+    }
+  }
+
+  const notifyFailure = async (message: string) => {
+    // 部署口是已验证可达的本机口，先走它；旧通知口只在热重载残留时作兜底。
+    // 只看 delivered，不看 ok——没有盯流程会话时后端也会回 ok:true。
+    try {
+      const reply = await apiPost<{ ok: boolean; delivered?: boolean }>('/api/relay/agent/setup-deploy', { action: 'notify', notice: message })
+      if (reply.ok && reply.delivered) { setNotifyStatus('已通知 AI 接手'); setAiLost(false); return }
+      const fallback = await apiPost<{ ok: boolean; delivered?: boolean }>('/api/relay/agent/setup-notify', { notice: message })
+      if (fallback.ok && fallback.delivered) { setNotifyStatus('已通知 AI 接手'); setAiLost(false); return }
+      setNotifyStatus('AI 当前不在，情况已记录；可以重新开启对话')
+      setAiLost(true)
+    } catch {
+      setNotifyStatus('AI 当前不在，情况已记录；可以重新开启对话')
+      setAiLost(true)
+    }
+  }
+
+  const launchConversation = async (force = false) => {
+    // 双击第一步或从后面回退再点时，已有会话就复用；并发中的那一发也不再另建会话。
+    if (launching.current) return false
+    if (!force && state.sessionId) return true
+    launching.current = true
+    try {
+      const ids = selectedWorkspace && selectedModel
+        ? { workspaceId: selectedWorkspace, modelId: selectedModel }
+        : await loadOptions()
+      if (!ids) return false
+      const [provider, ...rest] = ids.modelId.split('/')
+      const reply = await apiPost<{ ok: boolean; sessionId?: string; error?: { message?: string } }>('/api/relay/agent/ai-launch', {
+        workspaceId: ids.workspaceId,
+        provider,
+        model: rest.join('/'),
+        prompt: LAUNCH_PROMPT,
+      })
+      if (!reply.ok || !reply.sessionId) {
+        const message = `开启盯流程的对话失败：${reply.error?.message || '启动失败'}`
+        setLaunchError(message)
+        notifyFailure(message)
+        return false
+      }
+      patch({ sessionId: reply.sessionId })
+      setLaunchError('')
+      return true
+    } catch (error) {
+      const message = `开启盯流程的对话失败：${errorText(error)}`
+      setLaunchError(message)
+      notifyFailure(message)
+      return false
+    } finally {
+      launching.current = false
+    }
+  }
+
+  const relaunchSession = async () => {
+    if (relaunching) return
+    setRelaunching(true)
+    setNotifyStatus('正在重新开启对话…')
+    try {
+      const ok = await launchConversation(true)
+      if (!ok) {
+        setNotifyStatus('重新开启对话失败，请回 DSH 手动开一条')
+        return
+      }
+      setAiLost(false)
+      setNotifyStatus('已重新开启对话，再点一次「叫 AI 看看」')
+    } finally {
+      setRelaunching(false)
+    }
+  }
+
+  const advance = (regionOverride?: string) => {
+    if (state.step >= STEPS.length - 1) return
+    if (state.step === 5 && catalogError) return
+    if (state.step === 1) {
+      void launchConversation().then((started) => {
+        if (!started) return
+        patch({ step: 2 })
+      })
+      return
+    }
+    const step = state.step + 1
+    patch({
+      step,
+      done: step === STEPS.length - 1,
+      region: regionOverride || (step === 5 && !state.region ? 'cn-chengdu' : state.region),
+    })
+  }
+  const next = () => {
+    if (state.step === 4 && shotIndex < SHOTS.length) {
+      if (shotIndex === 5 && (!accessKeyId.trim() || !accessKeySecret.trim())) {
+        setCredStatus('请先填写 AccessKey ID 和 Secret')
+        setCredTone('error')
+        return
+      }
+      if (shotIndex === SHOTS.length - 1) {
+        setCliDialog(true)
+        void runCliCheck()
+      } else {
+        setShotIndex((index) => index + 1)
+      }
+      return
+    }
+    if (state.step === 2) {
+      setRealNameDialog(true)
+      return
+    }
+    if (state.step === 5) {
+      if (catalogError || regionsLoading || noRegions) return
+      setPlanDialog(true)
+      return
+    }
+    if (state.step === 6 && state.billing === 'payg' && !paygBalanceOk) return
+    advance()
+  }
+  const back = () => patch({ step: Math.max(0, state.step - 1), done: false })
+
+  const prevShot = () => setShotIndex((index) => Math.max(0, index - 1))
+
+  const goBackTo = (index: number) => {
+    if (index >= state.step || index > maxStep) return
+    patch({ step: index, done: false })
+    if (index === 4) setShotIndex(5)
+  }
+
+  const backToCredential = () => {
+    setCliDialog(false)
+    setCliFailed(false)
+    setShotIndex(5)
+    patch({ step: 4, done: false })
+  }
+
+  const restart = async () => {
+    // 先结束上一轮盯流程的会话；归档口不可用（旧宿主）时也不能挡住重置。
+    try { await apiPost('/api/relay/agent/setup-session-archive', {}, { timeoutMs: 5000 }) } catch { /* 尽力而为 */ }
+    setShotIndex(0)
+    setAccessKeyId('')
+    setAccessKeySecret('')
+    setCredStatus('')
+    setCredTone('info')
+    setCredInvalid(false)
+    setCliFailed(false)
+    setLaunchError('')
+    setAiLost(false)
+    setNotifyStatus('')
+    setDeployPollError('')
+    lastDeployNotice.current = ''
+    autoContinue.current = false
+    maxStepRef.current = 0
+    setMaxStep(0)
+    try { localStorage.setItem(MAX_KEY, '0') } catch { /* 隐私模式 */ }
+    setIntroExpanded(false)
+    setDeviceConfig('')
+    patch({ step: 0, done: false, instanceId: '', orderId: '', imageId: '', serverIp: '', sessionId: '' })
+    void apiPost<{ ok: boolean; state?: typeof deployState }>('/api/relay/agent/setup-deploy', { action: 'reset' })
+      .then((reply) => { if (reply.ok && reply.state) setDeployState(reply.state) })
+      .catch(() => {})
+  }
+
+  const addDevice = () => {
+    const port = Math.max(...state.frpPorts, 51887) + 1
+    const localPort = lanPort || 51887
+    patch({ frpPorts: [...state.frpPorts, port] })
+    setDeviceConfig([
+      `serverAddr = "${state.serverIp || '<公网 IP>'}"`,
+      'serverPort = 7000',
+      'auth.method = "token"',
+      'auth.token = "<与服务器相同>"',
+      '',
+      '[[proxies]]',
+      `name = "dsh-mobile-${port}"`,
+      'type = "tcp"',
+      'localIP = "127.0.0.1"',
+      `localPort = ${localPort}`,
+      `remotePort = ${port}`,
+    ].join('\n'))
+  }
+
+  const writeCredential = async (): Promise<boolean> => {
+    if (!accessKeyId.trim() || !accessKeySecret.trim()) {
+      setCredStatus('请先填写 AccessKey ID 和 Secret')
+      setCredTone('error')
+      return false
+    }
+    setCredInvalid(false)
+    setCredStatus('写入中…')
+    setCredTone('info')
+    try {
+      const reply = await apiPost<{ ok: boolean; error?: { message?: string } }>('/api/relay/agent/aliyun-credential', {
+        accessKeyId: accessKeyId.trim(),
+        accessKeySecret: accessKeySecret.trim(),
+        regionId: state.region || 'cn-chengdu',
+        profileName: 'opc-test',
+      }, { timeoutMs: 30_000 })
+      if (!reply.ok) throw new Error(reply.error?.message || '写入失败')
+      setAccessKeySecret('')
+      setCredStatus('已写入本机 CLI 配置')
+      setCredTone('success')
+      return true
+    } catch (error) {
+      const message = `写入阿里云 CLI 凭证失败：${errorText(error)}`
+      setCredStatus(message)
+      setCredTone('error')
+      notifyFailure(message)
+      return false
+    }
+  }
+
+  const verifyCredential = async (): Promise<boolean> => {
+    setCredStatus('正在验证凭证…')
+    setCredTone('info')
+    setCredInvalid(false)
+    const classify = (detail: string): boolean => {
+      if (/权限|授权|Forbidden|Unauthorized|NoPermission/i.test(detail)) {
+        setCredStatus(`凭证已写入，但权限不够：${detail}。请按图补授权后再继续。`)
+        setCredTone('error')
+        return true
+      } else if (/AccessKey|InvalidAccessKeyId|无效|不存在|密钥|\bAK\b/i.test(detail)) {
+        setCredStatus(`凭证无效：${detail}。请回到填凭证那张图重新保存。`)
+        setCredTone('error')
+        setCredInvalid(true)
+        return false
+      } else {
+        setCredStatus(`暂时没验证成功（${detail}），可以先继续，不影响流程。`)
+        setCredTone('info')
+        return true
+      }
+    }
+    try {
+      const reply = await apiGet<{ ok: boolean; balance?: number; error?: unknown }>('/api/relay/agent/setup-balance', { timeoutMs: 30_000 })
+      if (reply.ok && typeof reply.balance === 'number') {
+        setCredStatus('凭证可用')
+        setCredTone('success')
+        return true
+      }
+      return classify(replyErrorText(reply, '凭证暂时没能验证'))
+    } catch (error) {
+      const detail = errorText(error)
+      if (/权限|授权|Forbidden|Unauthorized|NoPermission|AccessKey|InvalidAccessKeyId|无效|不存在|密钥|\bAK\b/i.test(detail)) return classify(detail)
+      setCredStatus(`暂时连不上验证口（${detail}），可以先继续，不影响流程。`)
+      setCredTone('info')
+      return true
+    }
+  }
+
+  const runCliCheck = async () => {
+    setCliFailed(false)
+    setCredInvalid(false)
+    setCliSteps([])
+    setCredStatus('')
+    setCredTone('info')
+    if (!accessKeyId.trim() || !accessKeySecret.trim()) {
+      setCredStatus('请先填写 AccessKey ID 和 Secret')
+      setCredTone('error')
+      setCliFailed(true)
+      return
+    }
+    setCliSteps([CLI_LABELS[0]])
+    const ok = await writeCredential()
+    if (!ok) {
+      setCliFailed(true)
+      return
+    }
+    setCliSteps([CLI_LABELS[0], CLI_LABELS[1]])
+    const credOk = await verifyCredential()
+    setCliSteps(CLI_LABELS)
+    // 无效 AccessKey 时弹窗留着，里面有「回去重填凭证」；权限不足 / 网络失败照旧可继续。
+    if (!credOk) return
+    setCliDialog(false)
+    advance()
+  }
+
+  return (
+    <main className="min-h-screen bg-background px-4 py-10 text-sm">
+      <div className="mx-auto w-full max-w-6xl">
+        {aiLost ? (
+          <div className="mb-6 rounded-xl border border-error bg-background p-4 text-sm">
+            <p className="text-error">故障通知没送到 AI（对话可能被删了，或 DSH 暂时没响应）。</p>
+            <button
+              type="button"
+              disabled={relaunching}
+              onClick={() => { void relaunchSession() }}
+              className="mt-3 rounded-lg border border-border px-4 py-2 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {relaunching ? '正在开启…' : '重新开启对话'}
+            </button>
+          </div>
+        ) : null}
+
+        <div className="mb-6 overflow-hidden rounded-xl border border-border bg-background px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            {STEPS.map((_, i) => {
+              const clickable = i < state.step && i <= maxStep
+              return (
+                <div key={i} className="flex min-w-0 flex-1 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!clickable}
+                    onClick={() => goBackTo(i)}
+                    aria-label={`回到第 ${i + 1} 步：${STEPS[i]}`}
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-medium ${i <= state.step ? 'bg-primary text-primary-foreground' : 'bg-border text-foreground-muted'} ${clickable ? 'cursor-pointer hover:opacity-80' : 'cursor-default'}`}
+                  >
+                    {i + 1}
+                  </button>
+                  {i < STEPS.length - 1 ? <span className={`hidden h-0.5 flex-1 sm:block ${i < state.step ? 'bg-primary' : 'bg-border'}`} /> : null}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+
+        <section className="rounded-2xl border border-border bg-background p-8 shadow-xl">
+          <div className="min-h-72 space-y-5 text-base">
+            {state.step === 0 && (
+              <>
+                <div className="space-y-5">
+                  <button
+                    type="button"
+                    onClick={() => setIntroExpanded((expanded) => !expanded)}
+                    className="relative flex w-full items-center justify-center rounded-t-2xl bg-background-muted pt-6 pb-3 text-foreground-muted transition-colors hover:text-foreground-strong"
+                  >
+                    <span className="absolute inset-x-0 top-0 mx-auto h-4 w-40 rounded-b-2xl border-x border-b border-border bg-background" />
+                    <span className="text-sm font-semibold text-error">{introExpanded ? '点击收起说明' : '想了解更多，建议你点我'}</span>
+                  </button>
+                  {introExpanded && (
+                    <div className="space-y-5">
+                <div className="overflow-hidden rounded-lg border border-border">
+                  <img src={serverPitch} alt="为什么要配置一台自己的服务器：阿里云服务器归你所有，价格实惠，5 年 168 元；每月免费 20G 流量，超出 8 毛/G；大厂 BGP 网络，至高 200Mbps；带宽 1Mbps 往上可选" className="block w-full" />
+                </div>
+                <div className="rounded-xl border border-border p-4 text-left">
+                  <span className="block text-base font-medium text-foreground-strong">关于服务器</span>
+                  <div className="mt-3 overflow-hidden rounded-lg border border-border">
+                    <img src={serverSpec} alt="2 核 0.5G 内存、1G ESSD 硬盘、至高 200Mbps 带宽；服务器只给你一个人用，整个流程都在你自己的账号下操作，密钥只留在本机" className="block w-full" />
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border p-4 text-left">
+                  <p className="text-base font-medium text-foreground-strong">
+                    关于费用<span className="font-semibold text-error">（钱都交给阿里云，我们一分不收）</span>
+                  </p>
+                  <div className="mt-3 overflow-hidden rounded-lg border border-border">
+                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量付费需预充值 100 元，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
+                  </div>
+                </div>
+                <div className="rounded-xl border border-border p-4 text-left">
+                  <p className="text-base font-medium text-foreground-strong">
+                    流量<span className="font-semibold">（在配置流程中你可以选择国内或者海外的服务器，流量超出计费都一样，都是 0.8 元/G）</span>
+                  </p>
+                  <div className="mt-3 overflow-hidden rounded-lg border border-border">
+                    <img src={networkPlans} alt="国内线路每月免费 20G、海外线路每月免费 200G、超额流量 0.8 元/GB" className="block w-full" />
+                  </div>
+                  <p className="mt-3 text-xs text-foreground-muted">用得越多单价越低，超出部分按阶梯计费，流量大的话会更便宜。</p>
+                </div>
+                    </div>
+                  )}
+                </div>
+                <div className="rounded-xl border border-border p-4 text-left">
+                  <p className="text-base font-medium text-foreground-strong">接下来要做的</p>
+                  <div className="mt-4 overflow-hidden rounded-lg border border-border">
+                    <img src={aliyunFlow} alt="1 注册账号、2 实名认证、3 建临时子账号、4 付款由用户手动完成；5 选地域、6 建机器、7 装服务、8 专属线路由网页与 AI 自动完成" className="block w-full" />
+                  </div>
+                  <p className="mt-3 text-xs leading-6 text-foreground-muted">前四步由你点一下，后四步由网页和 AI 完成；临时子账号用完就删。先看清楚，再决定要不要往下走。</p>
+                </div>
+              </>
+            )}
+
+            {state.step === 1 && (
+              <>
+                <p className="leading-7 text-foreground-muted">请选择一个工作区和模型，让你的 AI 全程盯着这次配置。</p>
+                {optionsLoading ? <p className="text-sm text-foreground-muted">正在读取工作区和模型…</p> : null}
+                {launchError ? (
+                  <div className="rounded-lg border border-error p-3 text-sm text-error">
+                    <p>{launchError}</p>
+                    <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={() => { void loadOptions() }}>重新读取</button>
+                  </div>
+                ) : null}
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="block rounded-lg border border-border p-4 text-sm">
+                    <span className="mb-2 block font-medium text-foreground-strong">工作区</span>
+                    <select
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm"
+                      value={selectedWorkspace}
+                      onChange={(event) => setSelectedWorkspace(event.target.value)}
+                    >
+                      {!options?.workspaces?.length ? <option value="">暂无可用工作区</option> : null}
+                      {options?.workspaces?.map((workspace) => {
+                        const key = workspace.workspaceId || workspace.path || workspace.title
+                        return <option key={key} value={key}>{workspace.title || workspace.path || key}</option>
+                      })}
+                    </select>
+                  </label>
+                  <label className="block rounded-lg border border-border p-4 text-sm">
+                    <span className="mb-2 block font-medium text-foreground-strong">模型</span>
+                    <select
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm"
+                      value={selectedModel}
+                      onChange={(event) => setSelectedModel(event.target.value)}
+                    >
+                      {!options?.models?.length ? <option value="">暂无可用模型</option> : null}
+                      {options?.models?.flatMap((group) => group.models.map((item) => (
+                        <option key={`${group.provider}/${item.id}`} value={`${group.provider}/${item.id}`}>
+                          {group.displayName} · {item.name}
+                        </option>
+                      )))}
+                    </select>
+                  </label>
+                </div>
+                <p className="leading-7 text-foreground-muted">为了避免自动化流程出问题，你的 AI 会帮你解决。</p>
+              </>
+            )}
+
+            {state.step === 2 && (
+              <>
+                <p>这一步需要你打开并进入阿里云网站。如果还没有注册，就先去注册并完成实名；如果已经注册过，就直接登录，然后回到这个页面。</p>
+                <div className="flex justify-center py-2">
+                  <a className="inline-flex items-center justify-center rounded-lg bg-primary px-10 py-4 text-base font-medium text-primary-foreground" href={LOGIN_LINK} target="_blank" rel="noreferrer">点我跳转阿里云</a>
+                </div>
+              </>
+            )}
+
+            {state.step === 3 && (
+              <>
+                <div className="flex justify-center pt-2">
+                  <img className="h-40 w-40 object-contain" src={referralPenguin} alt="戴着礼帽和墨镜、比心感谢的企鹅" />
+                </div>
+                <p className="pt-3 leading-7 text-foreground-muted">如果方便的话，想麻烦你再帮我点一下这个按钮。点不点都可以，由你自己决定。如果你点了，阿里云那边会把你和我算作推广关系，你之后在阿里云的消费，我能拿到一点点分成；对你这边不会有任何影响，价格、功能都一样，也不会多花钱。</p>
+                <div className="flex justify-center py-2">
+                  <a className="inline-flex items-center justify-center rounded-lg bg-primary px-10 py-4 text-base font-medium text-primary-foreground" href={LINK} target="_blank" rel="noreferrer">点一下我然后再回来</a>
+                </div>
+              </>
+            )}
+
+            {state.step === 4 && (
+              <>
+                {shotIndex < SHOTS.length && (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-base font-medium text-foreground-strong">{SHOTS[shotIndex][0]}</p>
+                      <span className="text-xs text-foreground-muted">{shotIndex + 1} / {SHOTS.length}</span>
+                    </div>
+                    <button type="button" aria-label="点击放大截图" className="block w-full cursor-zoom-in" onClick={() => setZoom(SHOTS[shotIndex][1])}>
+                      <img className="mx-auto block max-w-full rounded-lg border border-border object-contain" src={SHOTS[shotIndex][1]} alt={SHOTS[shotIndex][0]} />
+                    </button>
+                    {SHOTS[shotIndex][2] ? <p className="leading-7 text-foreground-muted">{SHOTS[shotIndex][2]}</p> : null}
+                  </>
+                )}
+                {shotIndex === 5 && (
+                  <>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <Field label="AccessKey ID" value={accessKeyId} placeholder="" onChange={setAccessKeyId} />
+                      <Field label="AccessKey Secret" value={accessKeySecret} placeholder="" onChange={setAccessKeySecret} secret />
+                    </div>
+                    {credStatus ? <p className={`mt-2 text-sm ${credToneClass}`}>{credStatus}</p> : null}
+                    {credInvalid ? <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={backToCredential}>回去重填凭证</button> : null}
+                  </>
+                )}
+                {shotIndex === SHOTS.length - 1 && (
+                  <div className="rounded-lg border border-border p-4">
+                    <div className="space-y-2">
+                      {POLICIES.map((policy) => (
+                        <button
+                          key={policy}
+                          type="button"
+                          className="flex w-full cursor-pointer items-center rounded border border-border px-3 py-2 text-left text-sm hover:border-primary"
+                          onClick={() => {
+                            const copied = navigator.clipboard?.writeText(policy)
+                            if (!copied) return
+                            void copied.then(() => setCopiedPolicy(policy), () => setCopiedPolicy(''))
+                          }}
+                        >
+                          <span className="font-mono text-xs">{policy}</span>{' '}
+                          <span className="text-xs text-foreground-muted">{copiedPolicy === policy ? '已复制' : '点击复制'}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {shotIndex < SHOTS.length && (
+                  <div className="flex justify-end gap-3 pt-2">
+                    <button type="button" className="rounded-lg border border-border px-6 py-2.5 text-sm" onClick={prevShot} disabled={shotIndex === 0}>上一张</button>
+                    <button type="button" className="rounded-lg bg-primary px-6 py-2.5 text-sm font-medium text-primary-foreground" onClick={next}>
+                      {shotIndex < SHOTS.length - 1 ? '下一张' : '下一步'}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {state.step === 5 && (
+              <>
+                <p className="text-foreground-muted">这一步就开始选套餐了，自己选好然后下一步</p>
+                {credStatus ? <p className={`text-sm ${credToneClass}`}>{credStatus}</p> : null}
+                {credInvalid ? <button type="button" className="rounded-lg border border-border px-4 py-2" onClick={backToCredential}>回去重填凭证</button> : null}
+                <div className="flex gap-2 border-b border-border">
+                  {([
+                    ['cn', '国内'],
+                    ['oversea', '海外'],
+                  ] as const).map(([scope, label]) => (
+                    <button
+                      key={scope}
+                      type="button"
+                      onClick={() => {
+                        // 地域要不要跟着切，由上面的对齐 effect 按到达的目录决定；目录没到就不动 region。
+                        patch({ scope, bandwidth: scope === 'cn' ? Math.min(state.bandwidth, 200) : state.bandwidth })
+                      }}
+                      className={`-mb-px border-b-2 px-4 py-2 text-sm transition-all ${state.scope === scope ? 'border-foreground-strong font-semibold text-foreground-strong' : 'border-transparent text-foreground-muted hover:text-foreground-strong'}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {state.scope === 'oversea' ? (
+                  <p className="text-xs leading-6 text-error">海外地域走哪家运营商更快只是网上测评参考，线路随时会变：电信通常走香港更好，移动和联通有时日本、新加坡更稳。以你实测为准。</p>
+                ) : null}
+
+                <div className="overflow-hidden rounded-xl border border-border">
+                  <div className="grid grid-cols-1 gap-px bg-border sm:grid-cols-4">
+                    <div className="bg-background p-4">
+                      <p className="mb-3 text-sm font-medium text-foreground-strong">选择模式</p>
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => patch({ billing: 'five-years' })}
+                          className={`w-full rounded-lg border px-3 py-3 text-left text-sm transition-colors ${state.billing === 'five-years' ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
+                        >
+                          <span className="block font-medium">包年包月</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patch({ billing: 'payg' })}
+                          className={`w-full rounded-lg border px-3 py-3 text-left text-sm transition-colors ${state.billing === 'payg' ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
+                        >
+                          <span className="block font-medium">按量付费</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bg-background p-4">
+                      <p className="mb-3 text-sm font-medium text-foreground-strong">选择地区</p>
+                      {catalogError ? (
+                        <div className="mb-3 rounded-lg border border-border p-3 text-sm">
+                          <p className="text-error">{catalogError}</p>
+                          <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={() => void loadRegions()}>重试查询</button>
+                        </div>
+                      ) : null}
+                      {!catalogError && noRegions ? (
+                        <div className="mb-3 rounded-lg border border-border p-3 text-sm">
+                          <p className="text-error">当前没有可开的地区（可能库存不足，或这个账号还没开通）。换个计费方式，或稍后重试。</p>
+                          <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={() => void loadRegions()}>重新查询</button>
+                        </div>
+                      ) : null}
+                      {regionsLoading ? (
+                        <div className="space-y-2">
+                          <div className="h-12 animate-pulse rounded-lg bg-background-muted" />
+                          <div className="h-12 animate-pulse rounded-lg bg-background-muted" />
+                          <div className="h-12 animate-pulse rounded-lg bg-background-muted" />
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {(currentRegions || []).map((region) => (
+                            <button
+                              key={region.id}
+                              type="button"
+                              onClick={() => patch({ region: region.id })}
+                              className={`w-full rounded-lg border px-3 py-2.5 text-center text-sm transition-colors ${state.region === region.id ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
+                            >
+                              <span className="block font-medium">{region.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {state.billing !== 'payg' ? <div className="bg-background p-4">
+                      <p className="mb-3 text-sm font-medium text-foreground-strong">选择时长</p>
+                      <div className="space-y-2">
+                        {TERMS.map((term) => (
+                          <button
+                            key={term.id}
+                            type="button"
+                            onClick={() => patch({ term: term.id })}
+                            className={`w-full rounded-lg border px-3 py-2 text-left text-sm transition-colors ${state.term === term.id ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
+                          >
+                            <span className="block">{term.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div> : null}
+
+                    <div className={`bg-background p-4 ${state.billing === 'payg' ? 'sm:col-span-2' : ''}`}>
+                      <p className="mb-3 text-sm font-medium text-foreground-strong">套餐</p>
+                      {regionsLoading ? (
+                        <div className="space-y-2 rounded-lg bg-background-muted p-3">
+                          <div className="h-3 w-20 animate-pulse rounded bg-border" />
+                          <div className="h-8 w-28 animate-pulse rounded bg-border" />
+                          <div className="h-3 w-24 animate-pulse rounded bg-border" />
+                        </div>
+                      ) : (
+                        <div className="rounded-lg bg-background-muted p-3">
+                          <p className="text-xs text-foreground-muted">这套配置算下来</p>
+                          <p className="mt-1 text-2xl font-semibold text-foreground-strong">
+                            {state.billing === 'payg'
+                              ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时` : '价格查询中')
+                              : (termPrice ? `${termPrice} 元` : '价格查询中')}
+                          </p>
+                          <p className="mt-1 text-xs text-foreground-muted">
+                            {state.billing === 'payg'
+                              ? '按实际用量计费，先充 100 元'
+                              : `${TERMS.find((t) => t.id === state.term)?.label || '1 个月'} · 一次性付清`}
+                          </p>
+                        </div>
+                      )}
+                      <div className="mt-3">
+                        <p className="text-xs text-foreground-muted">带宽 {state.bandwidth} Mbps</p>
+                        <input type="range" min={1} max={state.scope === 'cn' ? 200 : 2000} value={state.bandwidth} onChange={(event) => patch({ bandwidth: Number(event.target.value) })} className="mt-2 w-full accent-primary" />
+                        {state.bandwidth > 100 ? <p className="mt-2 text-xs leading-6 text-error">带宽超过 100Mbps，你的账号不一定能开得出来；开不出时会按这个账号能开的最高带宽给你开，实际可能低于这里选的值。</p> : null}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <p className="text-xs text-foreground-muted">{state.scope === 'cn' ? '大厂 BGP 网络，每月 20G 流量，超出后 8 毛 1G。' : '每月 200G 流量，线路因运营商而异。'}</p>
+              </>
+            )}
+
+            {state.step === 6 && (
+              <>
+                <p className="text-foreground-muted">{state.billing === 'five-years' ? '包年包月会先生成一笔未支付订单，你付完款 AI 才会开始开机器。' : '按量付费先从账户余额扣钱，先确认余额够不够。'}</p>
+                <div className="space-y-3">
+                  {(state.billing === 'five-years'
+                    ? ['确认地域与套餐', '生成未支付订单', '去账单页付款', 'AI 开始配置']
+                    : ['确认地域与套餐', '检查账户余额', 'AI 开始配置']
+                  ).map((label, index) => (
+                    <div key={label} className="flex items-center gap-3 text-sm">
+                      <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs ${flowStep > index && (label !== '生成未支付订单' || state.orderId) ? 'bg-primary text-primary-foreground' : 'bg-border text-foreground-muted'}`}>
+                        {flowStep > index && (label !== '生成未支付订单' || state.orderId) ? '✓' : index + 1}
+                      </span>
+                      <span className={flowStep > index && (label !== '生成未支付订单' || state.orderId) ? 'text-foreground-strong' : 'text-foreground-muted'}>{label}</span>
+                    </div>
+                  ))}
+                </div>
+
+                {state.billing === 'five-years' ? (
+                  <div className="rounded-lg border border-border p-4 text-sm">
+                    <p className="font-medium text-foreground-strong">去付款</p>
+                    {state.orderId ? (
+                      <>
+                        <p className="mt-1 text-foreground-muted">订单已生成，到阿里云账单页付款后回来，下一步会自动检测。</p>
+                        <p className="mt-2 text-foreground-strong">订单号：{state.orderId}</p>
+                        <div className="mt-3 flex flex-wrap gap-3">
+                          <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={BILL_LINK} target="_blank" rel="noreferrer">去账单页付款</a>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="mt-1 text-foreground-muted">订单还没生成。先点下面的「下一步」进入自动配置页，再点「开始部署」，脚本创建未支付订单后才需要付款。</p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-border p-4 text-sm">
+                    {!balanceChecked ? (
+                      <p className="text-foreground-muted">正在检查账户余额…</p>
+                    ) : balance === null ? (
+                      <>
+                        <p className="font-semibold text-error">余额查询失败，请稍后重试或到阿里云确认账户状态。</p>
+                        <button type="button" className="mt-3 rounded-lg border border-border px-5 py-2.5" onClick={runBillingFlow}>重新检查</button>
+                      </>
+                    ) : balance < 100 ? (
+                      <>
+                        <p className="font-semibold text-error">当前余额 {balance} 元，不够开按量付费的机器。请先去阿里云充值，充完回来重新检查，再从这一步继续。</p>
+                        <div className="mt-3 flex flex-wrap gap-3">
+                          <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={RECHARGE_LINK} target="_blank" rel="noreferrer">去阿里云充值</a>
+                          <button type="button" className="rounded-lg border border-border px-5 py-2.5" onClick={runBillingFlow}>充好了，重新检查</button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-medium text-foreground-strong">余额充足（{balance} 元），可以继续了。</p>
+                        <p className="mt-1 text-foreground-muted">按量付费不用先付款，接下来 AI 会直接开机器，按实际用量扣费。</p>
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            {state.step === 7 && (
+              <>
+                <p className="text-foreground-muted">接下来是自动化流程：脚本会把服务器、公网 IP、frps 和插件配置一次做完；出问题会通知 AI 处理。这一步会真实创建云资源、产生费用。</p>
+                {lanPort && lanPort !== 51887 ? (
+                  <div className="rounded-lg border border-error p-4 text-sm">
+                    <p className="text-error">本机面板现在监听 {lanPort}，一键搭建的隧道固定连 51887；先把控制台里的局域网端口改回 51887，再点开始部署，否则装完手机也连不上。</p>
+                  </div>
+                ) : null}
+                <div className="space-y-3">
+                  {(deployState?.steps || DEPLOY_STEPS.map((label) => ({ label, status: 'pending' }))).map((step, index) => (
+                    <div key={step.label} className="flex items-center gap-3 text-sm">
+                      <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs ${step.status === 'done' ? 'bg-primary text-primary-foreground' : step.status === 'running' ? 'border border-primary text-primary' : step.status === 'error' ? 'bg-error text-error-foreground' : 'bg-border text-foreground-muted'}`}>
+                        {step.status === 'done' ? '✓' : index + 1}
+                      </span>
+                      <span className={step.status === 'done' || step.status === 'running' ? 'text-foreground-strong' : 'text-foreground-muted'}>{step.label}</span>
+                    </div>
+                  ))}
+                </div>
+                {deployState?.error ? (
+                  <p className="text-sm font-semibold text-error">{deployState.error}</p>
+                ) : null}
+                {deployState?.notice ? (
+                  <p className="rounded-lg bg-background-muted p-3 text-sm leading-6 text-foreground-muted">{deployState.notice}</p>
+                ) : null}
+                {deployPollError ? (
+                  <div className="rounded-lg border border-border p-3 text-sm">
+                    <p className="text-error">{deployPollError}</p>
+                    <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={() => void retryDeployPoll()}>重试</button>
+                  </div>
+                ) : null}
+                {notifyStatus ? <p className="text-sm text-foreground-muted">{notifyStatus}</p> : null}
+                {deployState?.status === 'running' || deployState?.status === 'awaiting-payment' ? (
+                  <p className="text-sm text-foreground-muted">某一步超过 5 分钟没进展会自动通知 AI；等待付款最多等 30 分钟，超时也会通知。付款需要你去账单页操作。</p>
+                ) : null}
+                {deployState?.status === 'awaiting-payment' ? (
+                  <div className="rounded-lg border border-border p-4 text-sm">
+                    <p className="font-medium text-foreground-strong">等待付款</p>
+                    <p className="mt-1 text-foreground-muted">未支付订单已创建，去阿里云账单页付款；页面会自动检测，没检测到时可以点下面的按钮重新检查。</p>
+                    <div className="mt-3 flex flex-wrap gap-3">
+                      <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={BILL_LINK} target="_blank" rel="noreferrer">去账单页付款</a>
+                      <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-50" onClick={deployNext} disabled={deploying}>{deploying ? '正在检查…' : '我已付款，重新检查'}</button>
+                    </div>
+                  </div>
+                ) : null}
+                {deployState?.status === 'done' ? (
+                  <p className="rounded-lg border border-border p-4 text-sm text-foreground-strong">全部配置完成，点下面的「下一步」看结果。</p>
+                ) : (
+                  <div className="flex flex-wrap justify-end gap-3">
+                    <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={() => void notifyFailure(`请 AI 看一下第八步：当前状态 ${deployState?.status || '未知'}，${deployState?.steps?.filter((s) => s.status === 'done').length || 0}/${deployState?.steps?.length || 6} 步完成。${deployState?.error || deployState?.notice || ''}`)}>叫 AI 看看</button>
+                    <button type="button" className="rounded-lg bg-primary px-6 py-2.5 text-sm font-medium text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50" onClick={deployNext} disabled={deploying || deployState?.status === 'running'}>
+                      {deploying || deployState?.status === 'running' ? '正在执行…' : deployState?.status === 'error' ? '重试这一步' : deployState?.steps?.some((s) => s.status === 'done') ? '执行下一步' : '开始部署'}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {state.step === 8 && (
+              <>
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-2">
+                    <p className="text-foreground-strong">配置已完成</p>
+                    <p>服务器 IP：{state.serverIp || '<公网 IP>'}</p>
+                    <p>地域：{state.region || '-'}</p>
+                    <p>frp 端口：{state.frpPorts.join(' / ')}</p>
+                    <p className="text-xs text-foreground-muted">私钥只在本机，不显示在这里。</p>
+                  </div>
+                  <button type="button" className="shrink-0 rounded-lg border border-border px-4 py-2.5 text-sm" onClick={addDevice}>为另一台设备生成配置</button>
+                </div>
+                <div className="rounded-lg border border-border p-4 text-sm">
+                  <p className="font-medium text-foreground-strong">回手机 App 重新扫码绑定</p>
+                  <p className="mt-1 text-foreground-muted">二维码在控制台配对卡里；如果引导页还没刷新出来，先跳过引导进控制台再取码。</p>
+                </div>
+                <div className="rounded-lg border border-border p-4 text-sm">
+                  <p className="font-medium">最后一步：删除临时子账号</p>
+                  <p className="mt-1 text-foreground-muted">配置已经跑完，这个子账号不再需要。删掉后 CLI 里的凭证会失效，但服务器和 frp 隧道不受影响。</p>
+                  <button type="button" aria-label="点击放大截图" className="mt-3 block cursor-zoom-in" onClick={() => setZoom(shotDeleteUser)}>
+                    <img className="max-w-full rounded-lg border border-border" src={shotDeleteUser} alt="在 RAM 用户列表删除临时子账号" />
+                  </button>
+                  <div className="mt-3 flex justify-center">
+                    <a className="inline-block rounded-lg border border-border px-4 py-2" href="https://ram.console.aliyun.com/users" target="_blank" rel="noreferrer">去控制台删除</a>
+                  </div>
+                </div>
+                {deviceConfig ? (
+                  <>
+                    <p className="text-xs leading-6 text-error">新端口 {state.frpPorts[state.frpPorts.length - 1]} 要先在阿里云安全组放行；token 用部署时生成的那一个，不要外传。</p>
+                    <textarea className="h-40 w-full rounded-md border border-border p-2 font-mono text-xs" readOnly value={deviceConfig} onFocus={(e) => e.currentTarget.select()} />
+                  </>
+                ) : null}
+              </>
+            )}
+          </div>
+
+          <div className="mt-8 flex items-center justify-between border-t border-border pt-6">
+            {state.step > 0 && state.step !== 7 ? (
+              <button type="button" className="rounded-lg border border-border px-5 py-2.5" onClick={state.step === STEPS.length - 1 ? () => setRestartDialog(true) : back}>
+                {state.step === STEPS.length - 1 ? '重新走一遍' : '上一步'}
+              </button>
+            ) : <span />}
+            {state.step < STEPS.length - 1 && !(state.step === 4 && shotIndex < SHOTS.length) && !(state.step === 7 && deployState?.status !== 'done') ? (
+              <button type="button" className="min-w-36 rounded-lg bg-primary px-6 py-3 text-base font-medium text-primary-foreground shadow-lg disabled:cursor-not-allowed disabled:opacity-50" onClick={next} disabled={(state.step === 1 && optionsLoading) || (state.step === 5 && (!!catalogError || regionsLoading || noRegions)) || (state.step === 6 && state.billing === 'payg' && !paygBalanceOk)}>{NEXT_LABELS[state.step]}</button>
+            ) : (
+              state.step === STEPS.length - 1 ? <span className="text-sm text-foreground-muted">全部完成</span> : null
+            )}
+          </div>
+        </section>
+      </div>
+
+      {zoom && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-8" onClick={() => setZoom(null)}>
+          <img className="max-h-full max-w-full rounded-lg shadow-2xl" src={zoom} alt="放大截图" />
+          <button type="button" className="absolute right-8 top-8 rounded-lg bg-white px-4 py-2 text-black" onClick={() => setZoom(null)}>关闭</button>
+        </div>
+      )}
+
+      {realNameDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setRealNameDialog(false)}>
+          <div className="w-full max-w-lg rounded-2xl border border-border bg-background p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <h2 className="text-xl font-semibold text-foreground-strong">请确认您已在阿里云实名。</h2>
+            <p className="mt-2 text-sm leading-6 text-foreground-muted">实名后，阿里云账号中心的「我的主体」会显示你的主体信息，就像下面这样：</p>
+            <img className="mt-4 w-full rounded-lg border border-border" src={shotRealName} alt="阿里云实名后的账号中心概览" />
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+              <a className="rounded-lg border border-border px-4 py-2.5 text-sm text-foreground-strong" href="https://myaccount.console.aliyun.com/overview" target="_blank" rel="noreferrer">我还没有实名 点我去实名认证</a>
+              <div className="flex items-center gap-2">
+                <button type="button" className="rounded-lg border border-border px-4 py-2.5 text-sm" onClick={() => setRealNameDialog(false)}>返回</button>
+                <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground" onClick={() => { setRealNameDialog(false); patch({ step: 3 }) }}>我已实名，继续</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cliDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-border bg-background p-6 shadow-2xl">
+            <h2 className="text-xl font-semibold text-foreground-strong">正在配置本机环境</h2>
+            <p className="mt-2 text-sm text-foreground-muted">稍等一下，马上就好。</p>
+            <div className="mt-5 space-y-3">
+              {CLI_LABELS.map((label, i) => (
+                <div key={label} className="flex items-center gap-3 text-sm">
+                  <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs ${cliSteps.length > i ? 'bg-primary text-primary-foreground' : 'bg-border text-foreground-muted'}`}>
+                    {cliSteps.length > i ? '✓' : i + 1}
+                  </span>
+                  <span className={cliSteps.length > i ? 'text-foreground-strong' : 'text-foreground-muted'}>{label}</span>
+                </div>
+              ))}
+            </div>
+            {credStatus ? <p className={`mt-4 text-xs ${credToneClass}`}>{credStatus}</p> : null}
+            {credInvalid ? <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2 text-sm" onClick={backToCredential}>回去重填凭证</button> : null}
+            {cliFailed ? (
+              <div className="mt-5 flex justify-end gap-3">
+                <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={backToCredential}>返回填写</button>
+                <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={() => setCliDialog(false)}>关闭</button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {planDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setPlanDialog(false)}>
+          <div className="w-full max-w-md rounded-2xl border border-border bg-background p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <h2 className="text-xl font-semibold text-foreground-strong">请确认你所选的套餐。</h2>
+            <div className="mt-4 rounded-lg bg-background-muted p-4 text-sm leading-7">
+              <p>地区：{selectedRegion?.name || '-'}</p>
+              <p>线路：{state.scope === 'cn' ? '国内' : '海外'}</p>
+              <p>模式：{state.billing === 'payg' ? '按量付费' : '包年包月'}</p>
+              {state.billing !== 'payg' ? <p>时长：{TERMS.find((t) => t.id === state.term)?.label || '-'}</p> : null}
+              <p>带宽：{state.bandwidth} Mbps</p>
+              <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时` : '按量计费') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
+            </div>
+            {!selectedRegion ? (
+              <p className="mt-4 text-sm text-error">地区还没选好，先回去选一个再继续。</p>
+            ) : null}
+            {selectedRegion && priceMissing ? (
+              <div className="mt-4 rounded-lg border border-border p-3 text-sm">
+                <p className="text-error">价格还没查到，先确认价格再继续。</p>
+                <button type="button" className="mt-2 rounded-lg border border-border px-4 py-2" onClick={() => void loadRegions()}>重新查询</button>
+              </div>
+            ) : null}
+            {state.scope === 'cn' ? (
+              <p className="mt-4 text-sm leading-6 text-foreground-muted">请确认该地区和你的地理位置相近，这样可以保证更低的延迟。</p>
+            ) : (
+              <p className="mt-4 text-sm font-semibold leading-6 text-error">海外线路绝对没有国内的好，虽然它给的流量多，但并不代表你的网络体验会好，建议慎重选择。</p>
+            )}
+            <div className="mt-6 flex justify-end gap-3">
+              <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={() => setPlanDialog(false)}>我再想想</button>
+              <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50" onClick={() => { if (planBlocked) return; setPlanDialog(false); advance(selectedRegion?.id) }} disabled={planBlocked}>确认下一步</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {restartDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setRestartDialog(false)}>
+          <div className="w-full max-w-md rounded-2xl border border-border bg-background p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+            <h2 className="text-xl font-semibold text-foreground-strong">确定重新走一遍？</h2>
+            <p className="mt-2 text-sm leading-6 text-foreground-muted">已有服务器不会被删除，重来会再创建一台、继续计费。</p>
+            <div className="mt-6 flex justify-end gap-3">
+              <button type="button" className="rounded-lg border border-border px-5 py-2.5 text-sm" onClick={() => setRestartDialog(false)}>取消</button>
+              <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground" onClick={() => { setRestartDialog(false); restart() }}>确认重来</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  )
+}

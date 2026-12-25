@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 随包的 Node 要跑 V8 的 JIT。用硬化运行时签名却不带这两条，V8 初始化就会 SIGTRAP，
+       外壳照常开窗但核心永远起不来（2026-12-23 在 0.1.6 的签名包上定位到）。 -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

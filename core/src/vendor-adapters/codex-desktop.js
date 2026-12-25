@@ -1,0 +1,2329 @@
+'use strict';
+
+// 2026-12-15：Codex 桌面端适配器。桌面端本身没有 ACP：它启动后连一个共享的 Codex app-server
+// （由本适配器负责启动），自己的会话也落在那个服务里。这里对外伪装成 ACP v2 stdio Agent，
+// 把 session/* 翻成 thread/* / turn/*；同一套共享服务让 App 和桌面窗口看到同一批会话。
+// 该路径依赖 Codex 桌面端未公开的 CODEX_APP_SERVER_WS_URL 启动开关，版本变化时需要重测。
+// 2026-12-16：断线自动重连；权限按用户选择授予；模型/推理强度随下一轮下发；历史补全到工具过程。
+// 同日再补：阻塞提问与表单/链接请求改走 dsh/interaction/request；审批卡片带上命令、文件与权限摘要。
+// 2026-12-20：connect() 不再自动打开或重启桌面端，改为给出 desktopNotice()，用户点按钮才执行。
+// 2026-12-20：端口被占时先看占它的是谁：还是我们的 Codex 服务就直接接管（同一地址、会话还在），
+// 只有真被别的程序占了才换端口——换端口才是那个会让桌面端必须重启的情况。
+// 2026-12-24：Windows 读不到桌面端启动环境变量，记下我们带正确地址拉起的进程号，
+// 避免刚点完「打开 / 重启」又立刻提示「要重启一次」。
+
+const { EventEmitter } = require('node:events');
+const { PassThrough, Writable } = require('node:stream');
+const { randomUUID, createHash } = require('node:crypto');
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn: defaultSpawn, execFile: defaultExecFile } = require('node:child_process');
+const { detectCodexDesktop } = require('../codex-desktop-install.js');
+
+const NAME = 'codex-desktop-vendor-adapter';
+const VERSION = '0.1.0';
+const APPROVAL_OPTIONS = Object.freeze([
+  { optionId: 'allow', kind: 'allow_once', name: '允许' },
+  { optionId: 'reject', kind: 'reject_once', name: '拒绝' },
+]);
+const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_FILE_CHANGE_CACHE = 200;
+const ELICITATION_FORM_MODES = new Set(['form', 'openai/form', 'openaiForm']);
+const URL_QUESTION_ID = 'url';
+const SKIPPED_ANSWER = '（跳过）';
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function text(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function interactionAnswers(value) {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim());
+  }
+  const single = text(value);
+  return single ? [single] : [];
+}
+
+// ACP v2 把客户端能力放在 capabilities，v1 放在 clientCapabilities；两处都认。
+function clientDeclaresInteractions(params) {
+  for (const capabilities of [params.capabilities, params.clientCapabilities]) {
+    if (!isObject(capabilities) || !isObject(capabilities.interactions)) continue;
+    if (capabilities.interactions.request === true) return true;
+  }
+  return false;
+}
+
+function userInputQuestions(raw) {
+  return (Array.isArray(raw) ? raw : []).map((question, index) => {
+    if (!isObject(question)) return null;
+    const id = text(question.id) || `q${index + 1}`;
+    const prompt = text(question.question) || text(question.header) || id;
+    if (!prompt) return null;
+    const options = (Array.isArray(question.options) ? question.options : [])
+      .map((option) => {
+        if (!isObject(option)) return null;
+        const label = text(option.label);
+        const description = text(option.description);
+        return label ? { label, ...(description ? { description } : {}) } : null;
+      })
+      .filter(Boolean);
+    return {
+      id,
+      question: prompt,
+      ...(text(question.header) ? { header: text(question.header) } : {}),
+      ...(options.length ? { options } : {}),
+    };
+  }).filter(Boolean);
+}
+
+function schemaEnumChoices(spec) {
+  const choices = [];
+  if (Array.isArray(spec.enum)) {
+    for (const value of spec.enum) choices.push({ label: String(value), value });
+  } else if (Array.isArray(spec.oneOf)) {
+    for (const item of spec.oneOf) {
+      if (!isObject(item) || !Object.prototype.hasOwnProperty.call(item, 'const')) continue;
+      const label = text(item.title) || String(item.const);
+      choices.push({
+        label,
+        value: item.const,
+        ...(text(item.description) ? { description: text(item.description) } : {}),
+      });
+    }
+  }
+  return choices;
+}
+
+function elicitationField(id, spec, required) {
+  const title = text(spec.title) || text(spec.description) || id;
+  const description = text(spec.description);
+  const detail = [
+    description && description !== title ? description : '',
+    required ? '' : '可选',
+  ].filter(Boolean).join('\n');
+  const build = (options = null, multiSelect = false) => ({
+    id,
+    question: title,
+    ...(detail ? { detail } : {}),
+    ...(options ? { options } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
+  });
+  const optionList = (choices) => choices.map(({ label, description: hint }) => ({
+    label,
+    ...(hint ? { description: hint } : {}),
+  }));
+  const enumField = (choices) => ({
+    question: build(optionList(choices)),
+    kind: 'enum',
+    labelToValue: new Map(choices.map((choice) => [choice.label, choice.value])),
+    type: 'string',
+  });
+  const type = text(spec.type);
+  const choices = schemaEnumChoices(spec);
+  if (!type) return choices.length ? enumField(choices) : null;
+  if (type === 'boolean') {
+    return {
+      question: build([{ label: '是' }, { label: '否' }]),
+      kind: 'boolean',
+      type,
+    };
+  }
+  if (type === 'string') {
+    if (['binary', 'byte', 'base64', 'data-url', 'dataurl'].includes(text(spec.format).toLowerCase())) {
+      return null;
+    }
+    return choices.length ? enumField(choices) : { question: build(), kind: 'string', type };
+  }
+  if (type === 'number' || type === 'integer') {
+    return { question: build(), kind: 'number', type };
+  }
+  if (type === 'array') {
+    const items = isObject(spec.items) ? spec.items : null;
+    const itemChoices = items ? schemaEnumChoices(items) : [];
+    if (!itemChoices.length) return null;
+    return {
+      question: build(optionList(itemChoices), true),
+      kind: 'multi-enum',
+      labelToValue: new Map(itemChoices.map((choice) => [choice.label, choice.value])),
+      type,
+    };
+  }
+  return null;
+}
+
+function elicitationFormFields(params) {
+  const schema = isObject(params.requestedSchema) ? params.requestedSchema : null;
+  const properties = schema && isObject(schema.properties) ? schema.properties : null;
+  if (!properties) return null;
+  const required = new Set((Array.isArray(schema.required) ? schema.required : [])
+    .map((key) => text(key))
+    .filter(Boolean));
+  const fields = [];
+  for (const [id, spec] of Object.entries(properties)) {
+    if (!isObject(spec)) return null;
+    const field = elicitationField(id, spec, required.has(id));
+    // 嵌套对象、文件和没见过的 schema 一律整单拒绝，不硬塞成文本。
+    if (!field) return null;
+    fields.push({ id, ...field });
+  }
+  return fields.length ? fields : null;
+}
+
+function elicitationFormContent(fields, values) {
+  const content = {};
+  for (const field of fields) {
+    const answers = interactionAnswers(values[field.id]);
+    if (!answers.length) continue;
+    if (answers.length === 1 && answers[0] === SKIPPED_ANSWER) continue;
+    if (field.kind === 'boolean') {
+      if (answers[0] === '是') content[field.id] = true;
+      else if (answers[0] === '否') content[field.id] = false;
+      continue;
+    }
+    if (field.kind === 'number') {
+      const number = Number(answers[0]);
+      if (!Number.isFinite(number)) continue;
+      content[field.id] = field.type === 'integer' ? Math.trunc(number) : number;
+      continue;
+    }
+    if (field.kind === 'enum') {
+      if (field.labelToValue.has(answers[0])) content[field.id] = field.labelToValue.get(answers[0]);
+      continue;
+    }
+    if (field.kind === 'multi-enum') {
+      const picked = answers
+        .filter((label) => field.labelToValue.has(label))
+        .map((label) => field.labelToValue.get(label));
+      if (picked.length) content[field.id] = picked;
+      continue;
+    }
+    content[field.id] = answers[0];
+  }
+  return content;
+}
+
+function permissionSummary(permissions) {
+  const parts = [];
+  const fileSystem = isObject(permissions.fileSystem) ? permissions.fileSystem : null;
+  if (fileSystem) {
+    const read = (Array.isArray(fileSystem.read) ? fileSystem.read : []).map(rawPath).filter(Boolean);
+    const write = (Array.isArray(fileSystem.write) ? fileSystem.write : []).map(rawPath).filter(Boolean);
+    if (read.length) parts.push(`读取 ${read.join('、')}`);
+    if (write.length) parts.push(`写入 ${write.join('、')}`);
+    for (const entry of Array.isArray(fileSystem.entries) ? fileSystem.entries : []) {
+      if (!isObject(entry)) continue;
+      const pathSpec = isObject(entry.path) ? entry.path : {};
+      const target = rawPath(pathSpec.path) || rawPath(pathSpec.pattern) || rawPath(pathSpec.value);
+      if (!target) continue;
+      const access = text(entry.access) || 'read';
+      parts.push(`${access === 'write' ? '写入' : access === 'deny' ? '禁止' : '读取'} ${target}`);
+    }
+  }
+  const network = isObject(permissions.network) ? permissions.network : null;
+  if (network) parts.push(network.enabled === false ? '网络：禁止' : '网络：允许');
+  return parts.join('；');
+}
+
+function fileChangeTitle(paths) {
+  if (!paths.length) return '文件修改';
+  if (paths.length === 1) return `修改文件：${paths[0]}`;
+  return `修改 ${paths.length} 个文件：${paths.slice(0, 3).join('、')}${paths.length > 3 ? ' 等' : ''}`;
+}
+
+// 路径按原样保留，末尾空格也是目录名的一部分，不能当普通文本去掉。
+function rawPath(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sha256(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function mimeOfPath(file) {
+  const ext = path.extname(String(file || '')).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.gif') return 'image/gif';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/png';
+}
+
+function findFreePort(netModule = net) {
+  return new Promise((resolve, reject) => {
+    const server = netModule.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = address && typeof address === 'object' ? address.port : 0;
+      server.close(() => (port ? resolve(port) : reject(new Error('没有空闲端口'))));
+    });
+  });
+}
+
+function socketText(data) {
+  if (typeof data === 'string') return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  if (data && typeof data.text === 'function') return null;
+  return String(data == null ? '' : data);
+}
+
+function openSocket(url, WebSocketImpl) {
+  if (typeof WebSocketImpl !== 'function') return Promise.reject(new Error('当前运行时没有 WebSocket 客户端'));
+  return new Promise((resolve, reject) => {
+    let socket;
+    try {
+      socket = new WebSocketImpl(url);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const cleanup = () => {
+      if (typeof socket.removeEventListener === 'function') {
+        socket.removeEventListener('open', onOpen);
+        socket.removeEventListener('error', onError);
+      } else if (typeof socket.off === 'function') {
+        socket.off('open', onOpen);
+        socket.off('error', onError);
+      }
+    };
+    const onOpen = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(socket);
+    };
+    const onError = (event) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const message = event && (event.message || event.error?.message) ? String(event.message || event.error.message) : 'WebSocket 连接失败';
+      reject(new Error(message));
+    };
+    if (typeof socket.addEventListener === 'function') {
+      socket.addEventListener('open', onOpen);
+      socket.addEventListener('error', onError);
+    } else if (typeof socket.on === 'function') {
+      socket.on('open', onOpen);
+      socket.on('error', onError);
+    } else {
+      reject(new Error('WebSocket 客户端缺少事件接口'));
+    }
+  });
+}
+
+function attachSocket(socket, onText) {
+  const handler = (data) => {
+    if (data && typeof data.text === 'function') {
+      Promise.resolve(data.text()).then((value) => onText(value), () => {});
+      return;
+    }
+    const value = socketText(data);
+    if (value !== null) onText(value);
+  };
+  if (typeof socket.addEventListener === 'function') socket.addEventListener('message', (event) => handler(event.data));
+  else if (typeof socket.on === 'function') socket.on('message', handler);
+}
+
+function execFileQuiet(execFileFn, command, args, options = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = execFileFn(command, args, options, () => resolve());
+    } catch {
+      resolve();
+      return;
+    }
+    if (child && typeof child.on === 'function') child.on('error', () => resolve());
+  });
+}
+
+function spawnAndWait(spawnFn, command, args, options) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawnFn(command, args, options);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    if (child && typeof child.on === 'function') {
+      child.on('error', reject);
+      child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`启动桌面端失败（退出码 ${code}）`))));
+    } else {
+      resolve();
+    }
+  });
+}
+
+const CODEX_PROGRAM_RE = /(?:^|[\\/])codex(?:\.(?:js|mjs|cjs|exe|cmd)|-[^\\/\s]+)?$/i;
+
+/** 这条命令行是不是一个 Codex app-server：程序名是 codex，并且带 app-server 子命令。 */
+function isCodexAppServerCommand(commandLine) {
+  const line = text(commandLine);
+  if (!line || !/(?:^|\s)app-server(?:\s|$)/.test(line)) return false;
+  return (line.match(/"[^"]*"|\S+/g) || [])
+    .map((word) => word.replace(/^["']+|["']+$/g, ''))
+    .some((word) => CODEX_PROGRAM_RE.test(word));
+}
+
+/** 端口占用者 {pid, command}；读不到就当不知道（返回 null），调用方按「不是我们的」处理。 */
+function findPortOwner(port, execFileFn, platform = process.platform) {
+  const numeric = Number(port);
+  if (!Number.isInteger(numeric) || numeric <= 0) return Promise.resolve(null);
+  if (platform === 'darwin') {
+    return new Promise((resolve) => {
+      try {
+        execFileFn('/usr/sbin/lsof', ['-nP', `-iTCP:${numeric}`, '-sTCP:LISTEN', '-t'], { timeout: 2000 }, (error, stdout) => {
+          const pid = String(stdout || '').trim().split(/\s+/).filter(Boolean)[0];
+          if (!pid) return resolve(null);
+          try {
+            execFileFn('/bin/ps', ['-p', pid, '-o', 'command='], { timeout: 2000 }, (_err, command) => {
+              resolve({ pid: Number(pid), command: String(command || '').trim() });
+            });
+          } catch { resolve(null); }
+        });
+      } catch { resolve(null); }
+    });
+  }
+  if (platform === 'win32') {
+    return new Promise((resolve) => {
+      try {
+        execFileFn('netstat', ['-ano', '-p', 'tcp'], { timeout: 3000, windowsHide: true }, (error, stdout) => {
+          if (error) return resolve(null);
+          const pattern = new RegExp(`[:.]${numeric}(?!\\d)`);
+          const line = String(stdout || '').split(/\r?\n/)
+            .find((row) => /LISTENING/i.test(row) && pattern.test(row));
+          const pid = line ? line.trim().split(/\s+/).pop() : '';
+          if (!pid || !/^\d+$/.test(pid)) return resolve(null);
+          try {
+            execFileFn(
+              'powershell',
+              ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+              { timeout: 4000, windowsHide: true },
+              (_err, command) => resolve({ pid: Number(pid), command: String(command || '').trim() }),
+            );
+          } catch { resolve(null); }
+        });
+      } catch { resolve(null); }
+    });
+  }
+  return Promise.resolve(null);
+}
+
+function macProcessRunning(execFileFn, pattern) {
+  return new Promise((resolve) => {
+    try {
+      execFileFn('/usr/bin/pgrep', ['-f', pattern], { timeout: 2000 }, (error, stdout) => {
+        resolve(Boolean(stdout && String(stdout).trim()));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function waitForMacProcessExit(execFileFn, pattern, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await macProcessRunning(execFileFn, pattern))) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
+/** 只认主进程：Sparkle 更新器、崩溃上报这些 argv 里也带着 app 路径，按 appPath 等永远等不完。 */
+function macMainPattern(appPath) {
+  return `${String(appPath || '').replace(/\/+$/, '')}/Contents/MacOS/`;
+}
+
+async function waitForMacProcessStart(execFileFn, pattern, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await macProcessRunning(execFileFn, pattern)) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
+/** 运行中的桌面端是不是已经连着我们这个地址：是的话重启服务后它会自己重连，不用动窗口。 */
+async function macAppUsesUrl(execFile, pattern, url) {
+  if (!url) return false;
+  try {
+    const pids = await new Promise((resolve) => {
+      execFile('/usr/bin/pgrep', ['-f', pattern], { timeout: 2000 }, (_error, stdout) => resolve(String(stdout || '')));
+    });
+    const pid = pids.split(/\s+/).filter(Boolean)[0];
+    if (!pid) return false;
+    const envText = await new Promise((resolve) => {
+      execFile('/bin/ps', ['eww', '-p', pid], { timeout: 2000 }, (_error, stdout) => resolve(String(stdout || '')));
+    });
+    const match = /CODEX_APP_SERVER_WS_URL=(\S+)/.exec(envText);
+    return Boolean(match && match[1] === url);
+  } catch {
+    return false;
+  }
+}
+
+/** Windows 用 tasklist 判断桌面端在不在跑：过滤器无匹配时输出的是提示行，不是进程名。 */
+function windowsProcessRunning(execFileFn, appPath) {
+  // Windows 路径在 macOS 测试里也按两种分隔符取末段，不能只依赖 path.basename。
+  const exe = String(appPath || '').split(/[\\/]/).filter(Boolean).pop() || '';
+  if (!exe) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    try {
+      execFileFn('tasklist', ['/FI', `IMAGENAME eq ${exe}`, '/NH'], { timeout: 2000, windowsHide: true }, (error, stdout) => {
+        resolve(!error && String(stdout || '').toLowerCase().includes(exe.toLowerCase()));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+/** Windows 上确认我们带地址拉起的那个进程还在，没被用户换成别的实例。 */
+function windowsPidRunning(execFileFn, pid) {
+  const value = Number(pid);
+  if (!Number.isFinite(value) || value <= 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    try {
+      execFileFn('tasklist', ['/FI', `PID eq ${value}`, '/NH'], { timeout: 2000, windowsHide: true }, (error, stdout) => {
+        resolve(!error && String(stdout || '').includes(String(value)));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function defaultLaunchDesktop({ appPath, url, platform, env, mode = 'restart' }, { spawn, execFile, desktopWaitMs = 800 } = {}) {
+  if (!appPath) throw new Error('没有找到 Codex 桌面端应用');
+  const appEnv = { ...process.env, ...(env || {}), CODEX_APP_SERVER_WS_URL: url };
+  const restart = mode !== 'launch';
+  if (platform === 'darwin') {
+    const main = macMainPattern(appPath);
+    if (restart) {
+      // 已经连着我们这个地址就不重启：新起的 app-server 落在同一端口，窗口自己会重连。
+      if (await macAppUsesUrl(execFile, main, url)) return;
+      await execFileQuiet(execFile, '/usr/bin/osascript', ['-e', 'tell application id "com.openai.codex" to quit'], { timeout: 5000 });
+      // 先等它自己退干净；退不掉就强杀主进程再等一次，绝不在旧实例还活着时开第二个。
+      if (!(await waitForMacProcessExit(execFile, main, 6000))) {
+        await execFileQuiet(execFile, '/usr/bin/pkill', ['-f', main], { timeout: 3000 });
+        await waitForMacProcessExit(execFile, main, 3000);
+      }
+    } else if (await macProcessRunning(execFile, main)) {
+      // 已经不在了才开；判断后又起来的实例交给下一次 desktopNotice 重新判断。
+      return;
+    }
+    await spawnAndWait(spawn, '/usr/bin/open', [
+      '-na', appPath,
+      '--env', `CODEX_APP_SERVER_WS_URL=${url}`,
+    ], { env: appEnv, stdio: 'ignore' });
+    // 等主进程真的起来再交回：固定 sleep 在冷启动时不够，App 起慢了照样连不上。
+    if (!(await waitForMacProcessStart(execFile, main, Math.max(desktopWaitMs, 6000)))) {
+      await sleep(desktopWaitMs);
+    }
+    return;
+  }
+  if (platform === 'win32') {
+    if (restart) {
+      await execFileQuiet(execFile, 'taskkill', ['/IM', path.basename(appPath), '/T', '/F'], { timeout: 5000 });
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline && (await windowsProcessRunning(execFile, appPath))) await sleep(250);
+    } else if (await windowsProcessRunning(execFile, appPath)) {
+      return;
+    }
+    let child;
+    try {
+      child = spawn(appPath, [], {
+        env: appEnv,
+        detached: true,
+        stdio: 'ignore',
+      });
+    } catch (error) {
+      throw new Error(`启动 Codex 桌面端失败: ${error.message}`);
+    }
+    if (child && typeof child.unref === 'function') child.unref();
+    await sleep(desktopWaitMs);
+    return child && child.pid ? child.pid : null;
+  }
+  throw new Error('Codex 桌面端目前只支持 macOS 和 Windows');
+}
+
+function createCodexDesktopBackend({
+  cliPath,
+  appPath,
+  platform = process.platform,
+  env = process.env,
+  spawn = defaultSpawn,
+  execFile = defaultExecFile,
+  WebSocketImpl = globalThis.WebSocket,
+  getPort = () => findFreePort(),
+  startupTimeoutMs = 20000,
+  logger = null,
+  /** 测试注入：判断端口能不能用、查占用者；默认走本机探测。 */
+  isPortFree = null,
+  portOwner = null,
+  dataDir = process.env.DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh-desktop'),
+  /** 独立会话与共享桌面端各记各的端口，不互相接管。 */
+  portFileName = 'codex-app-server.json',
+  allowAdopt = true,
+} = {}) {
+  const emitter = new EventEmitter();
+  let proc = null;
+  let serverUrl = '';
+  let socket = null;
+  let connected = false;
+  let closed = false;
+  let connecting = null;
+  let nextId = 1;
+  const pending = new Map();
+
+  const portFile = path.join(dataDir, portFileName);
+
+  /** 上次用的端口：沿用同一个地址，桌面端就不用每次被重启。 */
+  function readSavedPort() {
+    try {
+      const saved = JSON.parse(fs.readFileSync(portFile, 'utf8'));
+      const port = Number(saved && saved.port);
+      return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function savePort(port) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(portFile, `${JSON.stringify({ port }, null, 2)}\n`, 'utf8');
+    } catch { /* 记不住端口只是会多重启一次 */ }
+  }
+
+  /** 端口能不能用：连得上说明被占，返回 false。 */
+  function portFree(port) {
+    return new Promise((resolve) => {
+      const socket = net.createConnection({ host: '127.0.0.1', port });
+      let settled = false;
+      const finish = (free) => {
+        if (settled) return;
+        settled = true;
+        try { socket.destroy(); } catch { /* 已断开 */ }
+        resolve(free);
+      };
+      socket.setTimeout(300);
+      socket.once('connect', () => finish(false));
+      socket.once('error', () => finish(true));
+      socket.once('timeout', () => finish(true));
+    });
+  }
+
+  const probePortFree = isPortFree || portFree;
+  const probePortOwner = portOwner || ((value) => findPortOwner(value, execFile, platform));
+
+  function warn(message) {
+    if (logger && typeof logger.warn === 'function') logger.warn(message);
+  }
+
+  function sendRaw(message) {
+    if (!socket) throw new Error('Codex 服务未连接');
+    socket.send(JSON.stringify(message));
+  }
+
+  function handleText(value) {
+    let message;
+    try {
+      message = JSON.parse(value);
+    } catch {
+      return;
+    }
+    if (!isObject(message)) return;
+    if (message.id !== undefined && message.id !== null && message.method === undefined) {
+      const entry = pending.get(String(message.id));
+      if (!entry) return;
+      pending.delete(String(message.id));
+      if (entry.timer) clearTimeout(entry.timer);
+      if (message.error) {
+        const error = new Error(text(message.error.message) || 'Codex 服务请求失败');
+        if (message.error.code !== undefined) error.code = message.error.code;
+        entry.reject(error);
+      } else {
+        entry.resolve(message.result);
+      }
+      return;
+    }
+    if (typeof message.method !== 'string') return;
+    if (message.id !== undefined && message.id !== null) {
+      emitter.emit('request', {
+        id: message.id,
+        method: message.method,
+        params: message.params,
+        respond: (result, error) => {
+          try {
+            sendRaw({
+              id: message.id,
+              ...(error ? { error } : { result: result == null ? null : result }),
+            });
+          } catch {
+            // 连接已经断开时没有可回复的对象。
+          }
+        },
+      });
+      return;
+    }
+    emitter.emit('notification', { method: message.method, params: message.params });
+  }
+
+  function request(method, params, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+      if (!socket) {
+        reject(new Error('Codex 服务未连接'));
+        return;
+      }
+      const id = nextId++;
+      const entry = { resolve, reject, timer: null };
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          pending.delete(String(id));
+          reject(new Error(`${method} 超时`));
+        }, timeoutMs);
+        if (entry.timer.unref) entry.timer.unref();
+      }
+      pending.set(String(id), entry);
+      try {
+        sendRaw({ id, method, params });
+      } catch (error) {
+        pending.delete(String(id));
+        if (entry.timer) clearTimeout(entry.timer);
+        reject(error);
+      }
+    });
+  }
+
+  async function waitPort(port, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ok = await new Promise((resolve) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port });
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          try { sock.destroy(); } catch { /* 已断开 */ }
+          resolve(value);
+        };
+        if (typeof sock.setTimeout === 'function') sock.setTimeout(400);
+        sock.once('connect', () => finish(true));
+        sock.once('error', () => finish(false));
+        sock.once('timeout', () => finish(false));
+      });
+      if (ok) return;
+      await sleep(120);
+    }
+    throw new Error('Codex 服务启动超时');
+  }
+
+  function attachClose(target) {
+    const onClose = () => {
+      if (closed) return;
+      connected = false;
+      emitter.emit('exit', { code: null, signal: null });
+    };
+    if (typeof target.addEventListener === 'function') target.addEventListener('close', onClose);
+    else if (typeof target.on === 'function') target.on('close', onClose);
+  }
+
+  async function initializeSession() {
+    await request('initialize', {
+      clientInfo: { name: 'dsh-desktop', version: VERSION },
+      capabilities: { experimentalApi: true },
+    });
+    sendRaw({ method: 'initialized', params: {} });
+  }
+
+  /** 上一个服务还活着时直接接管：同一地址、同一批会话，桌面端不用重启。 */
+  async function adoptOnPort(port) {
+    const url = `ws://127.0.0.1:${port}`;
+    let sock;
+    try {
+      sock = await openSocket(url, WebSocketImpl);
+    } catch {
+      return false;
+    }
+    socket = sock;
+    attachSocket(sock, handleText);
+    try {
+      await initializeSession();
+    } catch {
+      try { sock.close(); } catch { /* 已断开 */ }
+      socket = null;
+      return false;
+    }
+    attachClose(sock);
+    serverUrl = url;
+    return true;
+  }
+
+  async function connect() {
+    if (connected) return;
+    if (connecting) return connecting;
+    connecting = (async () => {
+      if (!cliPath) throw new Error('没有找到 Codex 桌面端内置的 Codex CLI');
+      // 端口沿用上次那个：桌面端窗口里记着这个地址，服务重起后它会自己重连，不用重启窗口。
+      let port = readSavedPort();
+      let adopted = false;
+      if (port) {
+        if (!(await probePortFree(port))) {
+          // 占着端口的是我们上次的服务就接管它；是别的程序才换端口（换端口才需要重启桌面端）。
+          const owner = await probePortOwner(port);
+          if (allowAdopt && owner && isCodexAppServerCommand(owner.command)) adopted = await adoptOnPort(port);
+          if (!adopted) port = await getPort();
+        }
+      } else {
+        port = await getPort();
+      }
+      savePort(port);
+      if (adopted) {
+        connected = true;
+        return;
+      }
+      const url = `ws://127.0.0.1:${port}`;
+      serverUrl = url;
+      const childEnv = { ...process.env, ...(env || {}) };
+      delete childEnv.CODEX_APP_SERVER_WS_URL;
+      delete childEnv.CODEX_APP_SERVER_USE_LOCAL_DAEMON;
+      delete childEnv.CODEX_APP_SERVER_FORCE_CLI;
+      delete childEnv.CODEX_CLI_PATH;
+      proc = spawn(cliPath, ['app-server', '--listen', url], {
+        env: childEnv,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      if (proc && typeof proc.on === 'function') {
+        proc.on('error', (error) => {
+          if (!connected) emitter.emit('error', error);
+          warn(`Codex 服务启动失败: ${error.message}`);
+        });
+        proc.on('exit', (code, signal) => {
+          if (closed) return;
+          connected = false;
+          for (const entry of pending.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.reject(new Error('Codex 服务已退出'));
+          }
+          pending.clear();
+          emitter.emit('exit', { code, signal });
+        });
+      }
+      await waitPort(port, startupTimeoutMs);
+      const deadline = Date.now() + startupTimeoutMs;
+      let nextSocket = null;
+      while (!nextSocket) {
+        try {
+          nextSocket = await openSocket(url, WebSocketImpl);
+        } catch (error) {
+          if (Date.now() > deadline) throw error;
+          await sleep(150);
+        }
+      }
+      socket = nextSocket;
+      attachSocket(socket, handleText);
+      attachClose(socket);
+      try {
+        await initializeSession();
+      } catch (error) {
+        throw new Error(`Codex 共享服务握手失败，可能是桌面端版本不兼容: ${error.message || error}`);
+      }
+      connected = true;
+    })();
+    try {
+      await connecting;
+    } catch (error) {
+      await close();
+      throw error;
+    } finally {
+      connecting = null;
+    }
+  }
+
+  async function close() {
+    if (closed && !socket && !proc) return;
+    closed = true;
+    connected = false;
+    for (const entry of pending.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(new Error('Codex 服务已关闭'));
+    }
+    pending.clear();
+    if (socket) {
+      try { socket.close(); } catch { /* 已断开 */ }
+      socket = null;
+    }
+    if (proc && typeof proc.kill === 'function') {
+      const dying = proc;
+      try { dying.kill('SIGTERM'); } catch { /* 已退出 */ }
+      // 服务不响应 SIGTERM 时补一刀，避免留下占着端口的孤儿进程。
+      const killTimer = setTimeout(() => {
+        try { dying.kill('SIGKILL'); } catch { /* 已退出 */ }
+      }, 2000);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+    }
+    proc = null;
+  }
+
+  return {
+    connect,
+    request,
+    close,
+    on: emitter.on.bind(emitter),
+    get connected() { return connected; },
+    get url() { return serverUrl; },
+  };
+}
+
+function userContent(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const item of list) {
+    if (!isObject(item)) continue;
+    if (item.type === 'text' && typeof item.text === 'string' && item.text) {
+      out.push({ type: 'text', text: item.text });
+    } else if (item.type === 'localImage' && text(item.path)) {
+      try {
+        out.push({
+          type: 'image',
+          mediaType: mimeOfPath(item.path),
+          data: fs.readFileSync(item.path).toString('base64'),
+        });
+      } catch {
+        // 历史图片文件已经不在了，不编造占位图。
+      }
+    }
+  }
+  return out;
+}
+
+function codexStatus(value, fallback) {
+  const status = text(value);
+  if (status === 'inProgress') return 'in_progress';
+  if (status === 'completed') return 'completed';
+  if (status === 'failed' || status === 'declined') return 'failed';
+  return status || fallback;
+}
+
+function toolUpdate(item) {
+  if (!isObject(item) || !text(item.id)) return null;
+  if (item.type === 'commandExecution') {
+    return {
+      name: 'command',
+      rawInput: { command: item.command, cwd: item.cwd },
+      status: codexStatus(item.status, 'completed'),
+      ...(item.aggregatedOutput != null ? { rawOutput: String(item.aggregatedOutput) } : {}),
+    };
+  }
+  if (item.type === 'fileChange') {
+    return {
+      name: 'fileChange',
+      rawInput: item.changes,
+      status: codexStatus(item.status, 'completed'),
+    };
+  }
+  if (item.type === 'mcpToolCall') {
+    const output = item.error != null ? item.error : item.result;
+    return {
+      name: `${text(item.server)}.${text(item.tool)}`,
+      rawInput: item.arguments,
+      status: codexStatus(item.status, 'completed'),
+      ...(output != null ? { rawOutput: typeof output === 'string' ? output : JSON.stringify(output) } : {}),
+    };
+  }
+  if (item.type === 'webSearch') {
+    return {
+      name: 'webSearch',
+      rawInput: { query: item.query },
+      status: 'completed',
+      ...(item.results != null ? { rawOutput: JSON.stringify(item.results) } : {}),
+    };
+  }
+  if (item.type === 'functionCallOutput' || item.type === 'dynamicToolCall') {
+    const output = item.output ?? item.contentItems;
+    return {
+      name: text(item.name || item.tool) || 'tool',
+      rawInput: item.arguments ?? {},
+      status: codexStatus(item.status, 'completed'),
+      ...(output != null ? { rawOutput: typeof output === 'string' ? output : JSON.stringify(output) } : {}),
+    };
+  }
+  return null;
+}
+
+function createCodexDesktopAdapter({
+  command = '',
+  args = [],
+  cwd = '',
+  env = null,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  fs: fsys = fs,
+  pathModule = path,
+  spawn = defaultSpawn,
+  execFile = defaultExecFile,
+  WebSocketImpl = globalThis.WebSocket,
+  backendFactory = null,
+  detector = detectCodexDesktop,
+  launchDesktop = null,
+  desktopWaitMs = 800,
+  /** true = 独立会话（Codex CLI）：只起自己的 app-server，不碰桌面窗口。 */
+  standalone = false,
+  dataDir = process.env.DSH_DESKTOP_HOME || pathModule.join(os.homedir(), '.dsh-desktop'),
+  logger = null,
+} = {}) {
+  const sessions = new Map();
+  const prompts = new Map();
+  const pendingAcp = new Map();
+  const pendingCodexApprovals = new Map();
+  const pendingCodexInteractions = new Map();
+  const fileChangePaths = new Map();
+  const replayed = new Set();
+  let acpSeq = 0;
+  let backend = null;
+  let backendReady = null;
+  let closed = false;
+  let desktopConnected = false;
+  let desktopUrl = '';
+  let managedDesktop = null;
+  let clientInteractionsSupported = false;
+  let modelCatalog = null;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  const MAX_RECONNECT_ATTEMPTS = 3;
+
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+
+  function write(message) {
+    child.stdout.write(`${JSON.stringify(message)}\n`);
+  }
+
+  function reply(id, result, error) {
+    write({ jsonrpc: '2.0', id, ...(error ? { error } : { result: result == null ? null : result }) });
+  }
+
+  function emitUpdate(sessionId, update) {
+    write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+  }
+
+  function sendAcpRequest(method, params) {
+    const id = `r${++acpSeq}`;
+    const promise = new Promise((resolve, reject) => {
+      pendingAcp.set(id, { resolve, reject });
+    });
+    write({ jsonrpc: '2.0', id, method, params });
+    return { id, promise };
+  }
+
+  function sendAcpNotification(method, params) {
+    write({ jsonrpc: '2.0', method, params });
+  }
+
+  function abortAcpRequest(id) {
+    const entry = pendingAcp.get(String(id));
+    if (!entry) return;
+    pendingAcp.delete(String(id));
+    entry.reject(new Error('交互请求已取消'));
+  }
+
+  /**
+   * 发一条 dsh/interaction/request 并等结果。客户端没声明能力、请求报错、超时或
+   * 被服务端复位时都返回可判别的结果，调用方各自走降级路径。
+   */
+  function requestInteraction(requestId, sessionId, purpose, questions, meta = null, timeoutMs = 0) {
+    if (!clientInteractionsSupported || !sessionId || !questions.length) return Promise.resolve(null);
+    const timeout = Number(timeoutMs);
+    const effectiveTimeout = Number.isFinite(timeout) && timeout > 0
+      ? Math.min(timeout, DEFAULT_INTERACTION_TIMEOUT_MS)
+      : DEFAULT_INTERACTION_TIMEOUT_MS;
+    const pending = sendAcpRequest('dsh/interaction/request', {
+      sessionId,
+      purpose,
+      questions,
+      ...(meta && Object.keys(meta).length ? { meta } : {}),
+      ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMs: effectiveTimeout } : {}),
+    });
+    const key = String(requestId);
+    return new Promise((resolve) => {
+      const entry = {
+        acpId: pending.id,
+        settled: false,
+        timer: null,
+        finish(result) {
+          if (entry.settled) return;
+          entry.settled = true;
+          if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+          }
+          if (pendingCodexInteractions.get(key) === entry) pendingCodexInteractions.delete(key);
+          resolve(result);
+        },
+      };
+      pendingCodexInteractions.set(key, entry);
+      entry.timer = setTimeout(() => {
+        if (entry.settled) return;
+        // 手机一直不回时撤掉请求，别让输入条和历史卡片一直挂着。
+        sendAcpNotification('$/cancel_request', { requestId: pending.id });
+        abortAcpRequest(pending.id);
+        entry.finish({ outcome: 'timed_out' });
+      }, effectiveTimeout);
+      if (typeof entry.timer.unref === 'function') entry.timer.unref();
+      pending.promise.then((result) => entry.finish(result), () => entry.finish(null));
+    });
+  }
+
+  function clearPendingInteractions() {
+    for (const entry of [...pendingCodexInteractions.values()]) entry.finish({ outcome: 'cancelled' });
+    pendingCodexInteractions.clear();
+  }
+
+  function rememberFileChange(item) {
+    if (!isObject(item) || item.type !== 'fileChange') return;
+    const itemId = text(item.id);
+    if (!itemId) return;
+    const paths = [];
+    for (const change of Array.isArray(item.changes) ? item.changes : []) {
+      if (!isObject(change)) continue;
+      const changed = rawPath(change.path);
+      if (changed) paths.push(changed);
+    }
+    if (!paths.length) {
+      fileChangePaths.delete(itemId);
+      return;
+    }
+    // 重新插入保持顺序，超出上限时丢掉最早的一条。
+    fileChangePaths.delete(itemId);
+    fileChangePaths.set(itemId, paths);
+    if (fileChangePaths.size > MAX_FILE_CHANGE_CACHE) {
+      fileChangePaths.delete(fileChangePaths.keys().next().value);
+    }
+  }
+
+  function cancelReconnect() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (closed || reconnectTimer) return;
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn('Codex 服务多次重连失败，等下一次请求再试');
+      }
+      return;
+    }
+    const delay = Math.min(15000, 500 * (2 ** reconnectAttempts));
+    reconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (closed) return;
+      ensureBackend().then(() => {
+        reconnectAttempts = 0;
+      }, () => scheduleReconnect());
+    }, delay);
+    if (typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
+  }
+
+  function ensureBackend() {
+    if (closed) return Promise.reject(new Error('适配器已关闭'));
+    if (backendReady) return backendReady;
+    let created = null;
+    const promise = (async () => {
+      if (typeof backendFactory === 'function') {
+        created = await backendFactory({ command, args, cwd, env, platform, homeDir, fs: fsys, pathModule });
+      } else if (standalone && command) {
+        // Codex CLI 自带 app-server：直接用它起独立会话，绝不动用户的桌面窗口。
+        created = createCodexDesktopBackend({
+          cliPath: command,
+          appPath: '',
+          platform,
+          dataDir,
+          portFileName: 'codex-cli-app-server.json',
+          allowAdopt: false,
+          env: { ...process.env, ...(env || {}) },
+          spawn,
+          execFile,
+          WebSocketImpl,
+          logger,
+        });
+      } else {
+        const detected = detector({
+          platform,
+          env: { ...process.env, ...(env || {}) },
+          fs: fsys,
+          pathModule,
+          homeDir,
+        });
+        if (!detected.found) {
+          const reason = detected.reason === 'unsupported-platform'
+            ? 'Codex 桌面端目前只支持 macOS 和 Windows'
+            : detected.reason === 'cli-missing'
+              ? '找到了 Codex 桌面端但没找到它内置的 Codex CLI'
+              : '没有找到 Codex 桌面端，请先安装 ChatGPT 或 Codex 桌面应用';
+          throw new Error(reason);
+        }
+        created = createCodexDesktopBackend({
+          cliPath: detected.cliPath,
+          appPath: detected.appPath,
+          platform,
+          dataDir,
+          env: { ...process.env, ...(env || {}) },
+          spawn,
+          execFile,
+          WebSocketImpl,
+          logger,
+        });
+      }
+      if (closed) {
+        try { if (created && typeof created.close === 'function') await created.close(); } catch { /* 已关闭 */ }
+        throw new Error('适配器已关闭');
+      }
+      backend = created;
+      // 地址一拿到就记下来：桌面端还没连上时也要能描述「该启动 / 该重启」，
+      // 这正是用户点了才执行的那条路径 —— 不能等 connect 成功才有提示。
+      desktopUrl = text(created.url) || desktopUrl;
+      let ready = false;
+      created.on('notification', onNotification);
+      created.on('request', (request) => {
+        handleServerRequest(request).catch((error) => {
+          try {
+            request.respond(undefined, { code: -32603, message: text(error?.message) || '处理 Codex 请求失败' });
+          } catch {
+            // 连接已经断开时没有可回复的对象。
+          }
+        });
+      });
+      created.on('exit', () => {
+        if (closed) return;
+        desktopConnected = false;
+        clearPendingInteractions();
+        for (const pending of pendingAcp.values()) pending.reject(new Error('Codex 服务已断开'));
+        pendingAcp.clear();
+        pendingCodexApprovals.clear();
+        fileChangePaths.clear();
+        for (const [sessionId, prompt] of prompts) {
+          if (!prompt.settled) {
+            prompt.settled = true;
+            emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Codex 服务已断开，正在重连' } });
+          }
+        }
+        prompts.clear();
+        modelCatalog = null;
+        try { if (typeof created.close === 'function') void created.close(); } catch { /* 已经断开 */ }
+        if (backend === created) {
+          backend = null;
+          backendReady = null;
+        }
+        // 只在连上过之后自动重连；首次启动失败交给调用方决定是否再试。
+        if (ready) scheduleReconnect();
+      });
+      try {
+        if (typeof created.connect === 'function') await created.connect();
+      } catch (error) {
+        desktopConnected = false;
+        if (backend === created) {
+          backend = null;
+          backendReady = null;
+        }
+        throw error;
+      }
+      desktopConnected = true;
+      desktopUrl = text(created.url) || desktopUrl;
+      reconnectAttempts = 0;
+      ready = true;
+      return created;
+    })();
+    backendReady = promise;
+    promise.catch(() => {
+      if (backendReady === promise) backendReady = null;
+    });
+    return promise;
+  }
+
+  function desktopLaunchNotice() {
+    return {
+      id: 'codex-desktop-launch',
+      tone: 'warning',
+      title: 'Codex 桌面端还没打开',
+      body: '它现在没在运行。点下面的按钮会打开 Codex 桌面端，并让它连上这次启动的 Codex 服务。',
+      action: {
+        id: 'launch-codex-desktop',
+        label: '打开 Codex 桌面端',
+        confirm: {
+          title: '打开 Codex 桌面端？',
+          body: '会启动 Codex 桌面端，并让它连上这次启动的 Codex 服务。',
+          confirmLabel: '打开',
+          destructive: false,
+        },
+      },
+    };
+  }
+
+  function desktopRestartNotice() {
+    return {
+      id: 'codex-desktop-restart',
+      tone: 'warning',
+      title: 'Codex 桌面端要重启一次才能接入',
+      body: '它现在连的是别的服务，点下面的按钮会让它退出再打开。正在跑的任务会中断。',
+      action: {
+        id: 'restart-codex-desktop',
+        label: '重启 Codex 桌面端',
+        confirm: {
+          title: '重启 Codex 桌面端？',
+          body: '它正在跑的任务会中断。',
+          confirmLabel: '重启',
+          destructive: true,
+        },
+      },
+    };
+  }
+
+  function detectDesktopForNotice() {
+    try {
+      const detected = detector({
+        platform,
+        env: { ...process.env, ...(env || {}) },
+        fs: fsys,
+        pathModule,
+        homeDir,
+      });
+      return detected && detected.found && detected.appPath ? detected : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 桌面端现在该不该提示启动 / 重启；不知道地址、没安装、standalone 都不提示。 */
+  async function desktopNotice() {
+    if (closed || standalone || !desktopUrl) return null;
+    const detected = detectDesktopForNotice();
+    if (!detected) return null;
+    if (platform === 'darwin') {
+      const main = macMainPattern(detected.appPath);
+      if (!(await macProcessRunning(execFile, main))) return desktopLaunchNotice();
+      if (await macAppUsesUrl(execFile, main, desktopUrl)) return null;
+      return desktopRestartNotice();
+    }
+    if (platform === 'win32') {
+      // Windows 读不到桌面端的启动环境变量：在跑就按需要重启处理。
+      if (!(await windowsProcessRunning(execFile, detected.appPath))) {
+        managedDesktop = null;
+        return desktopLaunchNotice();
+      }
+      if (managedDesktop && managedDesktop.url === desktopUrl
+        && await windowsPidRunning(execFile, managedDesktop.pid)) return null;
+      return desktopRestartNotice();
+    }
+    return null;
+  }
+
+  function noticeActionError(message, code) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
+  async function runNoticeAction(actionId) {
+    if (closed) throw noticeActionError('适配器已关闭，不能执行桌面提示动作', 'NOTICE_UNAVAILABLE');
+    const id = text(actionId);
+    if (id !== 'launch-codex-desktop' && id !== 'restart-codex-desktop') {
+      throw noticeActionError(`不支持的桌面提示动作: ${id || '（空）'}`, 'UNKNOWN_NOTICE_ACTION');
+    }
+    if (standalone) {
+      throw noticeActionError('Codex CLI 独立会话不会操作桌面端', 'NOTICE_UNAVAILABLE');
+    }
+    if (!desktopUrl) {
+      throw noticeActionError('Codex 共享服务还没起来，现在不能打开桌面端', 'NOTICE_UNAVAILABLE');
+    }
+    const detected = detectDesktopForNotice();
+    if (!detected) {
+      throw noticeActionError('没有找到 Codex 桌面端应用', 'NOTICE_UNAVAILABLE');
+    }
+    const launch = typeof launchDesktop === 'function'
+      ? launchDesktop
+      : (options) => defaultLaunchDesktop(options, { spawn, execFile, desktopWaitMs });
+    const launchedPid = await launch({
+      appPath: detected.appPath,
+      cliPath: detected.cliPath,
+      url: desktopUrl,
+      platform,
+      env: { ...process.env, ...(env || {}) },
+      mode: id === 'launch-codex-desktop' ? 'launch' : 'restart',
+    });
+    managedDesktop = platform === 'win32' && Number(launchedPid) > 0
+      ? { url: desktopUrl, pid: Number(launchedPid) }
+      : null;
+    // 桌面端现在才连得上：补一次连接，别让下一次会话列表自己去撞 20 秒超时。
+    // 连不上也不在这里报错 —— 提示的是「点了会发生什么」，不是「一次连成」。
+    void ensureBackend().catch(() => {});
+    return desktopNotice();
+  }
+
+  async function models() {
+    if (modelCatalog) return modelCatalog;
+    const current = await ensureBackend();
+    const result = await current.request('model/list', { limit: 100 });
+    const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.models) ? result.models : []);
+    modelCatalog = rows;
+    return modelCatalog;
+  }
+
+  function configOptionsFor(model, effort) {
+    const rows = Array.isArray(modelCatalog) ? modelCatalog : [];
+    const modelOptions = rows.map((row) => {
+      const id = text(row.id ?? row.model);
+      if (!id) return null;
+      const efforts = Array.isArray(row.supportedReasoningEfforts)
+        ? row.supportedReasoningEfforts
+        : (Array.isArray(row.reasoningEfforts) ? row.reasoningEfforts : []);
+      const effortOptions = efforts.map((effort) => {
+        const effortId = text(effort.reasoningEffort ?? effort.id ?? effort.value);
+        return effortId ? { id: effortId, name: text(effort.reasoningEffort ?? effort.name ?? effortId) } : null;
+      }).filter(Boolean);
+      const reasoning = {
+        ...(effortOptions.length ? { efforts: effortOptions } : {}),
+        ...(text(row.defaultReasoningEffort) ? { defaultEffort: text(row.defaultReasoningEffort) } : {}),
+      };
+      return {
+        id,
+        name: text(row.displayName ?? row.name ?? id),
+        ...(Object.keys(reasoning).length ? { reasoning } : {}),
+      };
+    }).filter(Boolean);
+    const defaultRow = rows.find((row) => row && row.isDefault) || rows[0];
+    const active = rows.find((row) => text(row.id ?? row.model) === text(model)) || defaultRow;
+    const effortRows = active && Array.isArray(active.supportedReasoningEfforts)
+      ? active.supportedReasoningEfforts
+      : (active && Array.isArray(active.reasoningEfforts) ? active.reasoningEfforts : []);
+    const effortOptions = effortRows.map((row) => {
+      const id = text(row.reasoningEffort ?? row.id ?? row.value);
+      return id ? { id, name: text(row.reasoningEffort ?? row.name ?? id) } : null;
+    }).filter(Boolean);
+    const fallbackModel = text(defaultRow?.id ?? defaultRow?.model);
+    const fallbackEffort = text(active?.defaultReasoningEffort) || (effortOptions[0] && effortOptions[0].id) || '';
+    const options = [];
+    if (modelOptions.length) {
+      options.push({
+        id: 'codex',
+        name: 'Codex 模型',
+        category: 'model',
+        type: 'select',
+        currentValue: text(model) || fallbackModel || modelOptions[0].id,
+        options: modelOptions,
+      });
+    }
+    if (effortOptions.length) {
+      options.push({
+        id: 'effort',
+        name: '推理强度',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: text(effort) || fallbackEffort,
+        options: effortOptions,
+      });
+    }
+    return options;
+  }
+
+  async function rememberSession(threadId, thread, fallback = {}) {
+    const previous = sessions.get(threadId) || {};
+    const model = text(thread?.model ?? fallback.model ?? previous.model);
+    const effort = text(thread?.reasoningEffort ?? fallback.effort ?? previous.effort);
+    const row = {
+      ...previous,
+      cwd: rawPath(thread?.cwd ?? fallback.cwd ?? previous.cwd),
+      title: text(thread?.name ?? thread?.title ?? fallback.title ?? previous.title),
+      model,
+      effort,
+    };
+    try {
+      await models();
+    } catch {
+      // 模型目录拿不到不影响会话本身。
+    }
+    row.configOptions = configOptionsFor(row.model, row.effort);
+    sessions.set(threadId, row);
+    return row;
+  }
+
+  function historyFile(threadId) {
+    return pathModule.join(dataDir, 'history', `${sha256(threadId)}.jsonl`);
+  }
+
+  function shouldReplay(threadId) {
+    if (replayed.has(threadId)) return false;
+    try {
+      const file = historyFile(threadId);
+      return !(fsys.existsSync(file) && fsys.statSync(file).size > 0);
+    } catch {
+      return true;
+    }
+  }
+
+  async function replayHistory(threadId) {
+    if (!shouldReplay(threadId)) return;
+    replayed.add(threadId);
+    const turns = [];
+    let cursor = null;
+    for (let page = 0; page < 20; page += 1) {
+      let result;
+      try {
+        result = await backend.request('thread/turns/list', {
+          threadId,
+          limit: 200,
+          itemsView: 'full',
+          sortDirection: 'asc',
+          ...(cursor ? { cursor } : {}),
+        });
+      } catch {
+        return;
+      }
+      const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.turns) ? result.turns : []);
+      turns.push(...rows);
+      cursor = text(result?.nextCursor);
+      if (!cursor || rows.length === 0) break;
+    }
+    for (const turn of turns) {
+      const items = Array.isArray(turn?.items) ? turn.items : [];
+      for (const item of items) {
+        if (!isObject(item) || !text(item.id)) continue;
+        if (item.type === 'userMessage') {
+          const content = userContent(item.content);
+          if (content.length) emitUpdate(threadId, { sessionUpdate: 'user_message', messageId: item.id, content });
+        } else if (item.type === 'agentMessage' && text(item.text)) {
+          emitUpdate(threadId, {
+            sessionUpdate: 'agent_message',
+            messageId: item.id,
+            content: [{ type: 'text', text: item.text }],
+          });
+        } else {
+          // 命令、改文件、MCP 调用这些过程也回放，和实时轮次看到的一致。
+          emitTool(item, threadId);
+        }
+      }
+    }
+  }
+
+  function emitTool(item, sessionId) {
+    const tool = toolUpdate(item);
+    if (!tool) return;
+    emitUpdate(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: item.id,
+      name: tool.name,
+      rawInput: tool.rawInput,
+      status: tool.status,
+      ...(tool.rawOutput !== undefined ? { rawOutput: tool.rawOutput } : {}),
+    });
+  }
+
+  function onNotification({ method, params }) {
+    if (closed || !isObject(params)) return;
+    const sessionId = text(params.threadId);
+    if (!sessionId) return;
+    if (method === 'item/started' || method === 'item/updated' || method === 'item/completed') {
+      rememberFileChange(params.item);
+    }
+    if (method === 'thread/name/updated') {
+      const row = sessions.get(sessionId);
+      if (row) row.title = text(params.threadName) || row.title;
+      return;
+    }
+    if (method === 'turn/started') {
+      const prompt = prompts.get(sessionId);
+      if (prompt) {
+        if (!prompt.messageId) prompt.messageId = text(params.turn?.id);
+        emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'running' });
+      }
+      return;
+    }
+    if (method === 'item/agentMessage/delta') {
+      if (text(params.delta)) {
+        emitUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: text(params.itemId) || text(params.turnId) || `item-${sessionId}`,
+          content: { type: 'text', text: params.delta },
+        });
+      }
+      return;
+    }
+    if (method === 'item/completed') {
+      const item = params.item;
+      if (!isObject(item)) return;
+      if (item.type === 'agentMessage' && text(item.text)) {
+        emitUpdate(sessionId, {
+          sessionUpdate: 'agent_message',
+          messageId: text(item.id) || `agent-${sessionId}`,
+          content: [{ type: 'text', text: item.text }],
+        });
+      } else if (item.type === 'userMessage') {
+        if (!prompts.has(sessionId)) {
+          const content = userContent(item.content);
+          if (content.length) emitUpdate(sessionId, {
+            sessionUpdate: 'user_message',
+            messageId: text(item.id) || `user-${sessionId}`,
+            content,
+          });
+        }
+      } else {
+        emitTool(item, sessionId);
+      }
+      return;
+    }
+    if (method === 'turn/completed') {
+      const prompt = prompts.get(sessionId);
+      if (!prompt) return;
+      const turn = params.turn || {};
+      const raw = text(turn.status);
+      const failed = raw === 'failed' || raw === 'error';
+      const cancelled = raw === 'interrupted' || raw === 'cancelled' || raw === 'canceled';
+      const stopReason = failed ? 'error' : cancelled ? 'cancelled' : 'end_turn';
+      const error = failed
+        ? { message: text(turn.error?.message) || 'Codex 轮次失败' }
+        : undefined;
+      prompt.settled = true;
+      prompts.delete(sessionId);
+      emitUpdate(sessionId, {
+        sessionUpdate: 'state_update',
+        state: 'idle',
+        stopReason,
+        ...(error ? { error } : {}),
+      });
+      return;
+    }
+    if (method === 'serverRequest/resolved') {
+      const requestId = text(String(params.requestId ?? ''));
+      const approval = pendingCodexApprovals.get(requestId);
+      if (approval) {
+        pendingCodexApprovals.delete(requestId);
+        sendAcpNotification('$/cancel_request', { requestId: approval.acpId });
+      }
+      const interaction = pendingCodexInteractions.get(requestId);
+      if (interaction) {
+        // 已经答过的交互不在映射里，这里只会撤销还没答复的那条。
+        sendAcpNotification('$/cancel_request', { requestId: interaction.acpId });
+        interaction.finish({ outcome: 'cancelled' });
+        abortAcpRequest(interaction.acpId);
+      }
+    }
+  }
+
+  async function approvalDecision(request, params, kind) {
+    const threadId = text(params.threadId);
+    if (!threadId) {
+      request.respond(undefined, { code: -32603, message: '审批请求缺少会话' });
+      return;
+    }
+    const itemId = text(params.itemId) || text(params.requestId) || randomUUID();
+    let title;
+    let toolName;
+    let toolKind;
+    let command = '';
+    let reason = text(params.reason);
+    const extra = {};
+    if (kind === 'command') {
+      command = text(params.command);
+      title = command || '命令执行';
+      toolName = '命令执行';
+      toolKind = 'execute';
+    } else if (kind === 'file') {
+      const paths = fileChangePaths.get(itemId) || [];
+      fileChangePaths.delete(itemId);
+      command = paths.length
+        ? paths.join('\n')
+        : (text(params.grantRoot) ? `授权目录：${text(params.grantRoot)}` : '');
+      title = fileChangeTitle(paths);
+      toolName = '文件修改';
+      toolKind = 'edit';
+      if (text(params.grantRoot)) extra.grantRoot = text(params.grantRoot);
+    } else {
+      const summary = permissionSummary(isObject(params.permissions) ? params.permissions : {});
+      title = summary ? `权限请求：${summary}` : (reason || '权限请求');
+      toolName = '权限申请';
+      toolKind = 'permissions';
+      if (summary) reason = reason ? `${reason}\n${summary}` : summary;
+    }
+    const pending = sendAcpRequest('session/request_permission', {
+      sessionId: threadId,
+      toolCall: { toolCallId: itemId, title, name: toolName, kind: toolKind },
+      options: APPROVAL_OPTIONS,
+      ...(command ? { command } : {}),
+      ...extra,
+      ...(reason ? { reason } : {}),
+    });
+    const requestId = String(request.id);
+    pendingCodexApprovals.set(requestId, { acpId: pending.id });
+    let result;
+    try {
+      result = await pending.promise;
+    } catch {
+      if (pendingCodexApprovals.has(requestId)) {
+        pendingCodexApprovals.delete(requestId);
+        request.respond(kind === 'permissions'
+          ? { permissions: {}, scope: 'turn' }
+          : { decision: 'decline' });
+      }
+      return;
+    }
+    if (!pendingCodexApprovals.has(requestId)) return;
+    pendingCodexApprovals.delete(requestId);
+    const outcome = isObject(result?.outcome) ? result.outcome : result;
+    const optionId = text(outcome?.optionId ?? result?.optionId);
+    const cancelled = outcome?.outcome === 'cancelled';
+    const accepted = !cancelled && /^allow|approve|accept/i.test(optionId);
+    if (kind === 'permissions') {
+      // 用户同意的是 Codex 这次请求的具体权限，原样授予；拒绝或取消时什么都不给。
+      request.respond({
+        permissions: accepted && isObject(params.permissions) ? params.permissions : {},
+        scope: 'turn',
+      });
+      return;
+    }
+    const decision = cancelled ? 'cancel' : accepted ? 'accept' : 'decline';
+    request.respond({ decision });
+  }
+
+  async function userInputDecision(request, params) {
+    const threadId = text(params.threadId);
+    const questions = userInputQuestions(params.questions);
+    // 不阻塞的提问是给桌面窗口的提示，别占住手机输入条。
+    if (params.isBlocking !== true || !threadId || !questions.length || !clientInteractionsSupported) {
+      request.respond({ answers: {} });
+      return;
+    }
+    const result = await requestInteraction(request.id, threadId, 'user-input', questions);
+    if (!isObject(result) || result.outcome !== 'submitted' || !isObject(result.values)) {
+      request.respond({ answers: {} });
+      return;
+    }
+    const answers = {};
+    for (const question of questions) {
+      answers[question.id] = { answers: interactionAnswers(result.values[question.id]) };
+    }
+    request.respond({ answers });
+  }
+
+  /**
+   * 权限提升给三档：仅本次、本会话、拒绝。用提问卡而不是审批卡，因为审批卡只有两态；
+   * 默认仍然是“仅本次”，不会因为多给一档就悄悄升级。
+   */
+  async function permissionsDecision(request, params) {
+    const threadId = text(params.threadId);
+    const summary = permissionSummary(isObject(params.permissions) ? params.permissions : {});
+    const reason = text(params.reason);
+    if (!threadId) {
+      request.respond({ permissions: {}, scope: 'turn' });
+      return;
+    }
+    const result = await requestInteraction(request.id, threadId, 'user-input', [{
+      id: 'permissions',
+      question: '允许这次权限申请吗？',
+      detail: [reason, summary].filter(Boolean).join('\n') || '这次请求会临时扩大工具权限。',
+      detailFormat: 'text',
+      options: [
+        { label: '仅本次允许', description: '只对当前这一轮生效' },
+        { label: '本会话允许', description: '在这个会话里后续同类请求不再问' },
+        { label: '拒绝' },
+      ],
+    }], { title: '权限申请' });
+    if (!isObject(result) || result.outcome !== 'submitted' || !isObject(result.values)) {
+      request.respond({ permissions: {}, scope: 'turn' });
+      return;
+    }
+    const picked = interactionAnswers(result.values.permissions);
+    if (picked.includes('本会话允许')) {
+      request.respond({
+        permissions: isObject(params.permissions) ? params.permissions : {},
+        scope: 'session',
+      });
+      return;
+    }
+    request.respond({
+      permissions: picked.includes('仅本次允许') && isObject(params.permissions) ? params.permissions : {},
+      scope: 'turn',
+    });
+  }
+
+  function elicitationMeta(params, message) {
+    const serverName = text(params.serverName);
+    return {
+      ...(serverName ? { serverName } : {}),
+      ...(message ? { title: message } : {}),
+    };
+  }
+
+  // 客户端不支持交互请求时，链接确认退回普通审批：允许才接受，绝不自动 accept。
+  async function urlElicitationViaPermission(request, params, threadId) {
+    const message = text(params.message) || '工具请求授权';
+    const url = text(params.url);
+    const pending = sendAcpRequest('session/request_permission', {
+      sessionId: threadId,
+      toolCall: {
+        toolCallId: text(params.elicitationId) || randomUUID(),
+        title: url || message,
+        name: '打开链接',
+        kind: 'permissions',
+      },
+      options: APPROVAL_OPTIONS,
+      reason: url ? `${message}\n${url}` : message,
+    });
+    const requestId = String(request.id);
+    pendingCodexApprovals.set(requestId, { acpId: pending.id });
+    let result;
+    try {
+      result = await pending.promise;
+    } catch {
+      if (pendingCodexApprovals.has(requestId)) {
+        pendingCodexApprovals.delete(requestId);
+        request.respond({ action: 'decline' });
+      }
+      return;
+    }
+    if (!pendingCodexApprovals.has(requestId)) return;
+    pendingCodexApprovals.delete(requestId);
+    const outcome = isObject(result?.outcome) ? result.outcome : result;
+    const optionId = text(outcome?.optionId ?? result?.optionId);
+    if (outcome?.outcome === 'cancelled') {
+      request.respond({ action: 'cancel' });
+      return;
+    }
+    request.respond({ action: /^allow|approve|accept/i.test(optionId) ? 'accept' : 'decline' });
+  }
+
+  async function urlElicitation(request, params, threadId) {
+    const message = text(params.message) || '工具请求打开链接';
+    const url = text(params.url);
+    if (!url) {
+      request.respond({ action: 'decline' });
+      return;
+    }
+    const question = {
+      id: URL_QUESTION_ID,
+      question: message,
+      detail: url,
+      links: [{ label: '打开链接', url }],
+      options: [{ label: '已在电脑完成' }, { label: '取消' }],
+    };
+    const result = await requestInteraction(
+      request.id,
+      threadId,
+      'url',
+      [question],
+      elicitationMeta(params, message),
+    );
+    if (!isObject(result) || result.outcome !== 'submitted' || !isObject(result.values)) {
+      request.respond({ action: 'decline' });
+      return;
+    }
+    const picked = interactionAnswers(result.values[URL_QUESTION_ID]);
+    request.respond({ action: picked.includes('已在电脑完成') ? 'accept' : 'decline' });
+  }
+
+  async function formElicitation(request, params, threadId, fields) {
+    const message = text(params.message) || '工具需要填写信息';
+    const result = await requestInteraction(
+      request.id,
+      threadId,
+      'form',
+      fields.map((field) => field.question),
+      elicitationMeta(params, message),
+    );
+    if (!isObject(result)) {
+      request.respond({ action: 'decline' });
+      return;
+    }
+    if (result.outcome === 'cancelled' || result.outcome === 'timed_out') {
+      request.respond({ action: 'cancel' });
+      return;
+    }
+    if (result.outcome !== 'submitted' || !isObject(result.values)) {
+      request.respond({ action: 'decline' });
+      return;
+    }
+    request.respond({
+      action: 'accept',
+      content: elicitationFormContent(fields, result.values),
+    });
+  }
+
+  async function elicitationDecision(request, params) {
+    const threadId = text(params.threadId);
+    if (!threadId) {
+      request.respond({ action: 'decline' });
+      return;
+    }
+    const mode = text(params.mode);
+    if (mode === 'url') {
+      if (clientInteractionsSupported) await urlElicitation(request, params, threadId);
+      else await urlElicitationViaPermission(request, params, threadId);
+      return;
+    }
+    const fields = ELICITATION_FORM_MODES.has(mode) ? elicitationFormFields(params) : null;
+    if (!fields || !clientInteractionsSupported) {
+      // 表单缺 schema 或手机端没有表单界面时明确拒绝，不让工具拿空内容继续跑。
+      request.respond({ action: 'decline' });
+      return;
+    }
+    await formElicitation(request, params, threadId, fields);
+  }
+
+  async function handleServerRequest(request) {
+    const method = text(request.method);
+    const params = isObject(request.params) ? request.params : {};
+    if (method === 'item/commandExecution/requestApproval') {
+      await approvalDecision(request, params, 'command');
+      return;
+    }
+    if (method === 'item/fileChange/requestApproval') {
+      await approvalDecision(request, params, 'file');
+      return;
+    }
+    if (method === 'item/permissions/requestApproval') {
+      if (clientInteractionsSupported) await permissionsDecision(request, params);
+      else await approvalDecision(request, params, 'permissions');
+      return;
+    }
+    if (method === 'item/tool/requestUserInput') {
+      await userInputDecision(request, params);
+      return;
+    }
+    if (method === 'mcpServer/elicitation/request') {
+      await elicitationDecision(request, params);
+      return;
+    }
+    request.respond(undefined, { code: -32601, message: `适配器不处理这个 Codex 请求: ${method}` });
+  }
+
+  function saveImage(block) {
+    const raw = typeof block.data === 'string' ? block.data : '';
+    const base64 = raw.replace(/^data:[^,]*base64,/, '').replace(/\s+/g, '');
+    if (!base64) return null;
+    const mime = text(block.mimeType || block.mediaType) || 'image/png';
+    const ext = mime.includes('/') ? mime.split('/')[1].split(';')[0] : 'png';
+    const dir = pathModule.join(dataDir, 'codex-attachments');
+    try {
+      fsys.mkdirSync(dir, { recursive: true });
+      const file = pathModule.join(dir, `${randomUUID()}.${ext || 'png'}`);
+      fsys.writeFileSync(file, Buffer.from(base64, 'base64'));
+      return file;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handlePrompt(sessionId, params, respond) {
+    const blocks = Array.isArray(params.prompt) ? params.prompt : [];
+    const input = [];
+    for (const block of blocks) {
+      if (!isObject(block)) continue;
+      if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+        input.push({ type: 'text', text: block.text, text_elements: [] });
+      } else if (block.type === 'image') {
+        const file = saveImage(block);
+        if (file) input.push({ type: 'localImage', path: file });
+      }
+    }
+    if (!input.length) {
+      respond(undefined, { code: -32602, message: 'prompt 不能为空' });
+      return;
+    }
+    if (prompts.has(sessionId)) {
+      respond(undefined, { code: -32002, message: '该会话已有正在进行的轮次' });
+      return;
+    }
+    const current = await ensureBackend();
+    const entry = { reply: respond, messageId: null, settled: false };
+    prompts.set(sessionId, entry);
+    try {
+      // 模型与推理强度是下一轮 turn/start 的覆盖项，这套协议没有单独的“改会话设置”请求。
+      const row = sessions.get(sessionId) || {};
+      const result = await current.request('turn/start', {
+        threadId: sessionId,
+        input,
+        ...(text(row.model) ? { model: text(row.model) } : {}),
+        ...(text(row.effort) ? { effort: text(row.effort) } : {}),
+      });
+      const turn = result?.turn || result || {};
+      entry.messageId = text(turn.id);
+      respond({ messageId: entry.messageId });
+    } catch (error) {
+      prompts.delete(sessionId);
+      respond(undefined, { code: -32603, message: text(error?.message) || '启动 Codex 轮次失败' });
+    }
+  }
+
+  async function handleSessionNew(params) {
+    const current = await ensureBackend();
+    const request = {};
+    const targetCwd = rawPath(params.cwd);
+    if (targetCwd) request.cwd = targetCwd;
+    const created = await current.request('thread/start', request);
+    const thread = created?.thread || created || {};
+    const id = text(thread.id);
+    if (!id) throw new Error('Codex 没有返回会话 id');
+    const row = await rememberSession(id, thread, {
+      cwd: targetCwd || rawPath(thread.cwd),
+      model: text(created.model ?? thread.model),
+      effort: text(created.reasoningEffort ?? thread.reasoningEffort),
+    });
+    return {
+      sessionId: id,
+      ...(row.cwd ? { cwd: row.cwd } : {}),
+      configOptions: row.configOptions,
+    };
+  }
+
+  async function handleSessionList() {
+    const current = await ensureBackend();
+    const rows = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page += 1) {
+      const result = await current.request('thread/list', {
+        limit: 200,
+        archived: false,
+        ...(cursor ? { cursor } : {}),
+      });
+      const pageRows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.threads) ? result.threads : []);
+      rows.push(...pageRows);
+      cursor = text(result?.nextCursor);
+      if (!cursor || pageRows.length === 0) break;
+    }
+    const out = [];
+    const seen = new Set();
+    for (const item of rows) {
+      const id = text(item?.id);
+      if (!id) continue;
+      seen.add(id);
+      const cached = sessions.get(id) || {};
+      out.push({
+        sessionId: id,
+        title: text(item.name ?? item.title) || cached.title || '',
+        cwd: rawPath(item.cwd) || cached.cwd || '',
+      });
+    }
+    for (const [id, cached] of sessions) {
+      if (seen.has(id)) continue;
+      out.unshift({ sessionId: id, title: cached.title || '', cwd: cached.cwd || '' });
+    }
+    let configOptions = [];
+    let projects = [];
+    try {
+      await models();
+      let currentModel = text(rows[0]?.model);
+      let currentEffort = text(rows[0]?.reasoningEffort);
+      if (!currentModel) {
+        const fallback = (Array.isArray(modelCatalog) ? modelCatalog : []).find((row) => row && row.isDefault)
+          || (Array.isArray(modelCatalog) ? modelCatalog[0] : null)
+          || {};
+        currentModel = text(fallback.id ?? fallback.model);
+        currentEffort = text(fallback.defaultReasoningEffort)
+          || text((Array.isArray(fallback.supportedReasoningEfforts) ? fallback.supportedReasoningEfforts[0]?.reasoningEffort : ''));
+      }
+      configOptions = configOptionsFor(currentModel, currentEffort);
+    } catch {
+      configOptions = [];
+    }
+    try {
+      const projectResult = await current.request('project/list', { limit: 200 });
+      const rows = Array.isArray(projectResult?.data)
+        ? projectResult.data
+        : (Array.isArray(projectResult?.projects) ? projectResult.projects : []);
+      projects = rows.map((project) => ({
+        id: text(project?.id),
+        name: text(project?.name),
+        paths: (Array.isArray(project?.roots) ? project.roots : [])
+          .map((root) => rawPath(root?.path))
+          .filter(Boolean),
+      })).filter((project) => project.paths.length > 0);
+    } catch {
+      projects = [];
+    }
+    return { sessions: out, configOptions, projects };
+  }
+
+  async function handleSessionResume(sessionId, params) {
+    const current = await ensureBackend();
+    let thread = null;
+    try {
+      await current.request('thread/resume', { threadId: sessionId, excludeTurns: true });
+    } catch (error) {
+      if (!sessions.has(sessionId)) throw error;
+    }
+    try {
+      const read = await current.request('thread/read', { threadId: sessionId, includeTurns: false });
+      thread = read?.thread || read || null;
+    } catch {
+      thread = null;
+    }
+    const cached = sessions.get(sessionId) || {};
+    const row = await rememberSession(sessionId, thread, {
+      cwd: rawPath(params.cwd) || cached.cwd,
+      title: cached.title,
+    });
+    if (thread) await replayHistory(sessionId);
+    return {
+      sessionId,
+      ...(row.cwd ? { cwd: row.cwd } : {}),
+      configOptions: row.configOptions,
+    };
+  }
+
+  async function handleSetConfig(sessionId, params) {
+    await ensureBackend();
+    const configId = text(params.configId ?? params.id);
+    const value = text(params.value);
+    if (!sessionId || !configId || !value) {
+      throw new Error('sessionId、configId 与 value 不能为空');
+    }
+    const row = sessions.get(sessionId) || { cwd: '', title: '', model: '', effort: '' };
+    const patch = {};
+    if (configId === 'model' || configId === 'codex') patch.model = value;
+    else if (configId === 'effort') patch.effort = value;
+    else throw new Error(`不支持的配置项: ${configId}`);
+    // 新选的值记在会话上，下一轮 turn/start 带给 Codex；协议里没有 thread/settings/update 请求。
+    if (patch.model) row.model = patch.model;
+    if (patch.effort) row.effort = patch.effort;
+    try {
+      await models();
+    } catch {
+      // 保留已有目录。
+    }
+    row.configOptions = configOptionsFor(row.model, row.effort);
+    sessions.set(sessionId, row);
+    return { configOptions: row.configOptions };
+  }
+
+  async function dispatchRequest(message, respond) {
+    const params = isObject(message.params) ? message.params : {};
+    const method = message.method;
+    if (method === 'initialize') {
+      if (Number(params.protocolVersion) !== 2) {
+        respond(undefined, { code: -32000, message: 'Codex 桌面端适配器只支持 ACP v2' });
+        return;
+      }
+      clientInteractionsSupported = clientDeclaresInteractions(params);
+      respond({
+        protocolVersion: 2,
+        info: { name: NAME, version: VERSION },
+        capabilities: {
+          session: {
+            list: true,
+            load: true,
+            prompt: true,
+            cancel: true,
+            close: true,
+            fork: true,
+            set_title: true,
+            set_model: true,
+            set_config_option: true,
+          },
+        },
+        authMethods: [],
+      });
+      if (!backendReady) ensureBackend().catch(() => {});
+      return;
+    }
+
+    await ensureBackend();
+
+    if (method === 'session/new') {
+      respond(await handleSessionNew(params));
+      return;
+    }
+    if (method === 'session/list') {
+      respond(await handleSessionList());
+      return;
+    }
+    if (method === 'session/load' || method === 'session/resume') {
+      const sessionId = text(params.sessionId);
+      if (!sessionId) {
+        respond(undefined, { code: -32602, message: 'sessionId 不能为空' });
+        return;
+      }
+      respond(await handleSessionResume(sessionId, params));
+      return;
+    }
+    if (method === 'session/prompt') {
+      const sessionId = text(params.sessionId);
+      if (!sessionId) {
+        respond(undefined, { code: -32602, message: 'sessionId 不能为空' });
+        return;
+      }
+      await handlePrompt(sessionId, params, respond);
+      return;
+    }
+    if (method === 'session/set_title') {
+      const sessionId = text(params.sessionId);
+      const title = text(params.title);
+      if (!sessionId || !title) {
+        respond(undefined, { code: -32602, message: 'sessionId 与 title 不能为空' });
+        return;
+      }
+      await backend.request('thread/name/set', { threadId: sessionId, name: title });
+      const row = sessions.get(sessionId);
+      if (row) row.title = title;
+      respond({ title });
+      return;
+    }
+    if (method === 'session/set_config_option') {
+      const sessionId = text(params.sessionId);
+      respond(await handleSetConfig(sessionId, params));
+      return;
+    }
+    if (method === 'session/set_model') {
+      const sessionId = text(params.sessionId);
+      const model = text(params.model);
+      if (!sessionId || !model) {
+        respond(undefined, { code: -32602, message: 'sessionId 与 model 不能为空' });
+        return;
+      }
+      await handleSetConfig(sessionId, {
+        configId: 'model',
+        value: model,
+        ...(text(params.reasoningEffort || params.effort)
+          ? { effort: text(params.reasoningEffort || params.effort) }
+          : {}),
+      });
+      if (text(params.reasoningEffort || params.effort)) {
+        await handleSetConfig(sessionId, {
+          configId: 'effort',
+          value: text(params.reasoningEffort || params.effort),
+        });
+      }
+      respond({});
+      return;
+    }
+    if (method === 'session/fork') {
+      const sessionId = text(params.sessionId);
+      if (!sessionId) {
+        respond(undefined, { code: -32602, message: 'sessionId 不能为空' });
+        return;
+      }
+      const result = await backend.request('thread/fork', { threadId: sessionId });
+      const created = result?.thread || result || {};
+      const id = text(created.id ?? result?.threadId);
+      if (!id) throw new Error('Codex 没有返回分叉后的会话 id');
+      await rememberSession(id, created, { cwd: sessions.get(sessionId)?.cwd || '' });
+      respond({ sessionId: id });
+      return;
+    }
+    if (method === 'session/close') {
+      const sessionId = text(params.sessionId);
+      if (sessionId) {
+        try { await backend.request('thread/unsubscribe', { threadId: sessionId }); } catch { /* 已经卸载就不用再退订 */ }
+      }
+      respond({ ok: true });
+      return;
+    }
+    respond(undefined, { code: -32601, message: `适配器不支持的方法: ${method}` });
+  }
+
+  function onResponse(message) {
+    const entry = pendingAcp.get(String(message.id));
+    if (!entry) return;
+    pendingAcp.delete(String(message.id));
+    if (message.error) entry.reject(new Error(text(message.error.message) || 'ACP 请求失败'));
+    else entry.resolve(message.result);
+  }
+
+  function handleMessage(message) {
+    if (!isObject(message) || typeof message.method !== 'string') {
+      if (isObject(message) && message.id !== undefined && message.method === undefined) onResponse(message);
+      return;
+    }
+    if (message.id === undefined || message.id === null) {
+      if (message.method === 'session/cancel') {
+        const sessionId = text(message.params?.sessionId);
+        const prompt = prompts.get(sessionId);
+        const turnId = prompt?.messageId;
+        if (sessionId && turnId) {
+          backend?.request('turn/interrupt', { threadId: sessionId, turnId }).catch(() => {});
+        }
+        return;
+      }
+      return;
+    }
+    const respond = (result, error) => reply(message.id, result, error);
+    dispatchRequest(message, respond).catch((error) => {
+      respond(undefined, { code: -32603, message: text(error?.message) || 'Codex 桌面端请求失败' });
+    });
+  }
+
+  let inputBuffer = '';
+  child.stdin = new Writable({
+    write(piece, encoding, callback) {
+      inputBuffer += String(piece == null ? '' : piece);
+      let index = inputBuffer.indexOf('\n');
+      while (index >= 0) {
+        const line = inputBuffer.slice(0, index).trim();
+        inputBuffer = inputBuffer.slice(index + 1);
+        if (line) {
+          try { handleMessage(JSON.parse(line)); } catch { /* 半行或坏行不回应，等调用方超时 */ }
+        }
+        index = inputBuffer.indexOf('\n');
+      }
+      callback();
+    },
+  });
+
+  child.kill = (signal = 'SIGTERM') => {
+    if (child.killed) return false;
+    child.killed = true;
+    closed = true;
+    managedDesktop = null;
+    cancelReconnect();
+    clearPendingInteractions();
+    for (const pending of pendingAcp.values()) pending.reject(new Error('适配器已关闭'));
+    pendingAcp.clear();
+    pendingCodexApprovals.clear();
+    fileChangePaths.clear();
+    prompts.clear();
+    try {
+      if (backend && typeof backend.close === 'function') void backend.close();
+    } catch {
+      // 关闭失败不阻塞退出。
+    }
+    child.emit('exit', null, signal);
+    return true;
+  };
+  child.close = child.kill;
+  child.desktopNotice = desktopNotice;
+  child.runNoticeAction = runNoticeAction;
+
+  return child;
+}
+
+module.exports = {
+  createCodexDesktopAdapter,
+  macMainPattern,
+  createCodexDesktopBackend,
+  describeCodexDesktopLaunch: (options = {}) => ({
+    command: text(options.appPath),
+    cli: text(options.cliPath),
+    platform: text(options.platform),
+  }),
+};

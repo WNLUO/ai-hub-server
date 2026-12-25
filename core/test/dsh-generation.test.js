@@ -1,0 +1,606 @@
+'use strict';
+
+// 2026-12-12：验证 ACP 更新折成插件历史事件的那一段，不依赖真实 Agent 或插件包。
+// 2026-12-13：补上图片引用、流式增量、工具卡、交付卡与跨重启序号的形状守卫。
+// 2026-12-13：补 fork / search / selectModel / projections 的宿主语义与 apiProxy 出口守卫。
+// 2026-12-23：守 bridge 版 workspace.list 在列清单前同步 ACP 项目根，且同步失败不拖垮列表。
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { createSessionMirror, createApiProxy } = require('../src/dsh-generation.js');
+const { createHistoryStore } = require('../src/history-store.js');
+const { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TOTAL_BYTES } = require('../src/desktop-image-store.js');
+const { createInteractionBroker } = require('../src/interaction-broker.js');
+
+const envelope = (value) => ({ result: { ok: true, value } });
+
+function fakeRegistry() {
+  return {
+    list: () => ({
+      ok: true,
+      items: [{ workspaceId: 'ws-1', path: '/tmp/project', title: '项目', sessionIds: ['s1'], createdAt: 0, updatedAt: 0 }],
+      revision: 'rev-1',
+      emptyConfirmed: false,
+      generatedAt: 123,
+    }),
+    roots: () => ['/tmp/project'],
+    byId: (id) => (id === 'ws-1' ? { ok: true, item: { workspaceId: 'ws-1', path: '/tmp/project' } } : null),
+    archivedSessionIds: () => ['old-1'],
+    pinnedSessionIds: () => [],
+  };
+}
+
+function fakeAcp() {
+  const acp = new EventEmitter();
+  acp.sessions = [{ sessionId: 's1', cwd: '/tmp/project', title: '会话一' }];
+  acp.listSessions = async () => ({ sessions: acp.sessions });
+  acp.newSession = async () => ({ sessionId: 's2' });
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你好\n' } } });
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '世界' } } });
+    return { stopReason: 'end_turn' };
+  };
+  acp.cancel = async () => {};
+  acp.setTitle = async () => {};
+  acp.models = () => ({ ok: true, groups: [{ provider: 'acp-provider', displayName: 'ACP Provider', models: [{ id: 'm-live', name: 'Live Model' }] }], current: null });
+  acp.configOptions = (sessionId) => ({
+    ok: true,
+    sessionId,
+    groups: [{ id: 'session-provider', name: 'Session Provider', models: [{ id: 'm-session', name: 'Session Model' }] }],
+    current: { provider: 'session-provider', model: 'm-session' },
+  });
+  return acp;
+}
+
+function pngFixture() {
+  const buffer = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer, 0);
+  buffer.write('IHDR', 12, 'ascii');
+  buffer.writeUInt32BE(3, 16);
+  buffer.writeUInt32BE(4, 20);
+  return buffer;
+}
+
+test('ACP 会话映射成插件的会话摘要行，并带上工作区与预览元数据', async () => {
+  const mirror = createSessionMirror(fakeAcp(), null, null, null, fakeRegistry());
+  const response = await mirror.list();
+  assert.equal(response.result.ok, true);
+  assert.deepEqual(response.result.value.items.map((row) => row.sessionId), ['s1']);
+  assert.equal(response.result.value.items[0].title, '会话一');
+  assert.equal(response.result.value.items[0].projections.values.title, '会话一');
+  assert.equal(response.result.value.items[0].workspaceId, 'ws-1');
+  assert.equal(response.result.value.items[0].lastMessage, '');
+  assert.equal(response.result.value.revision, 'rev-1');
+  assert.equal(response.result.value.emptyConfirmed, false);
+  assert.equal('unchanged' in response.result.value, false);
+  mirror.dispose();
+});
+
+test('交互中间层的挂起卡会进会话摘要，供回前台与监控读取', async () => {
+  const acp = fakeAcp();
+  const broker = createInteractionBroker();
+  const mirror = createSessionMirror(acp, null, null, null, fakeRegistry(), broker);
+  broker.setPublisher((sessionId, frame) => mirror.publishExternal(sessionId, frame));
+  const pending = broker.ask({
+    sessionId: 's1',
+    questions: [{ id: 'q1', question: '选一个', options: [{ label: '甲' }] }],
+  });
+  const listed = await mirror.list();
+  const row = listed.result.value.items[0];
+  assert.equal(row.pendingInteraction, 'question');
+  assert.equal(row.pendingCard.type, 'question/requested');
+  assert.equal(row.pendingCard.rpcId, pending.rpcId);
+  broker.answer({ rpcId: pending.rpcId, sessionId: 's1', answers: [{ id: 'q1', selected: ['甲'] }] });
+  await pending;
+  const after = await mirror.list();
+  assert.equal('pendingInteraction' in after.result.value.items[0], false);
+  assert.equal('pendingCard' in after.result.value.items[0], false);
+  mirror.dispose();
+});
+
+test('发消息后历史含轮次边界，增量与整段助手消息分别落位', async () => {
+  const acp = fakeAcp();
+  const mirror = createSessionMirror(acp);
+
+  const sent = await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '在吗' }] });
+  assert.equal(sent.result.ok, true);
+
+  const history = await mirror.history({ sessionId: 's1', maxMessages: 50 });
+  const events = history.result.value.events;
+  assert.deepEqual(events.map((event) => event.type), [
+    'turn/start',
+    'user/message',
+    'assistant/chunk',
+    'assistant/chunk',
+    'assistant/message',
+    'turn/end',
+  ]);
+  assert.equal(events[1].data.content[0].text, '在吗');
+  assert.deepEqual(events[2].data.chunk, { type: 'text-delta', index: 0, text: '你好\n' });
+  assert.equal(events[2].data.turn, 1);
+  assert.equal(events[2].data.step, 1);
+  assert.equal(events[3].data.chunk.text, '世界');
+  assert.equal(events[4].data.message.content[0].text, '你好\n世界');
+  assert.equal(events[5].data.reason.kind, 'end_turn');
+  assert.ok(events.every((event, index) => index === 0 || event.seq > events[index - 1].seq));
+
+  const listed = await mirror.list();
+  assert.equal(listed.result.value.items[0].lastMessage, '你好\n世界');
+
+  mirror.dispose();
+});
+
+test('助手图片用 mediaType 与附件引用落进消息块，不往图片上拼文本', async () => {
+  const acp = fakeAcp();
+  const refs = [];
+  const imageStore = {
+    put(buffer, mediaType) {
+      return { ok: true, id: 'sha256:pic', mediaType, bytes: buffer.length, width: 3, height: 4 };
+    },
+    dims() { return { width: 3, height: 4 }; },
+    ref(id, sessionId) { refs.push([id, sessionId]); return true; },
+  };
+  const png = pngFixture();
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'image', mediaType: 'image/png', data: png.toString('base64') },
+      },
+    });
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '这是图' } },
+    });
+    return { stopReason: 'end_turn' };
+  };
+  const mirror = createSessionMirror(acp, null, null, imageStore);
+  await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '画一张' }] });
+
+  const history = await mirror.history({ sessionId: 's1' });
+  const assistant = history.result.value.events.find((event) => event.type === 'assistant/message');
+  const [image, text] = assistant.data.message.content;
+  assert.equal(image.type, 'image');
+  assert.equal(image.mediaType, 'image/png');
+  assert.equal(image.mimeType, undefined);
+  assert.equal(image.text, undefined);
+  assert.deepEqual(image.attachment, {
+    attachmentId: 'sha256:pic', mediaType: 'image/png', bytes: png.length, width: 3, height: 4,
+  });
+  assert.deepEqual(text, { type: 'text', text: '这是图' });
+  assert.deepEqual(refs, [['sha256:pic', 's1']]);
+  mirror.dispose();
+});
+
+test('工具调用折成 tool-call 块与 tool/result，交付路径按轮去重', async () => {
+  const acp = fakeAcp();
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', {
+      sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCall: { id: 'call-1', name: 'present', arguments: { files: [{ path: '/tmp/report.md' }] } },
+      },
+    });
+    const update = {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-1',
+      status: 'completed',
+      content: [{ type: 'content', text: '已交付' }],
+      rawOutput: { files: [{ path: '/tmp/report.md', description: '报告' }, { filePath: 'notes.txt' }] },
+    };
+    acp.emit('update', { sessionId, update });
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed', rawOutput: { result: { path: '/tmp/report.md' } } },
+    });
+    return { stopReason: 'end_turn' };
+  };
+  const mirror = createSessionMirror(acp, null, null, null, fakeRegistry());
+  await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '交付' }] });
+
+  const history = await mirror.history({ sessionId: 's1' });
+  const events = history.result.value.events;
+  const assistant = events.find((event) => event.type === 'assistant/message');
+  const toolBlock = assistant.data.message.content.find((block) => block.type === 'tool-call');
+  assert.equal(toolBlock.id, 'call-1');
+  assert.equal(toolBlock.name, 'present');
+
+  const result = events.find((event) => event.type === 'tool/result');
+  assert.equal(result.data.toolCallId, 'call-1');
+  assert.equal(result.data.message.source.callId, 'call-1');
+  assert.deepEqual(result.data.message.content, [{ type: 'text', text: '已交付' }]);
+
+  const presented = events.filter((event) => event.type === 'deliverables/presented');
+  assert.equal(presented.length, 1);
+  assert.equal(presented[0].data.turn, 1);
+  assert.deepEqual(presented[0].data.files.map((file) => file.path), ['/tmp/report.md', '/tmp/project/notes.txt']);
+  mirror.dispose();
+});
+
+test('取消会为正在跑的一轮补 turn/end，异常收尾折成 error', async () => {
+  const acp = fakeAcp();
+  const mirror = createSessionMirror(acp);
+  await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '问题' }] });
+  mirror.noteExternalPromptStart('s1', '第二个问题');
+  await mirror.cancel({ sessionId: 's1' });
+
+  let history = await mirror.history({ sessionId: 's1' });
+  let events = history.result.value.events;
+  assert.equal(events.at(-1).type, 'turn/end');
+  assert.equal(events.at(-1).data.turn, 2);
+  assert.equal(events.at(-1).data.reason.kind, 'cancelled');
+
+  acp.prompt = async () => { throw new Error('agent 挂了'); };
+  await assert.rejects(() => mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '再试' }] }), /agent 挂了/);
+  history = await mirror.history({ sessionId: 's1' });
+  events = history.result.value.events;
+  assert.equal(events.at(-1).type, 'turn/end');
+  assert.equal(events.at(-1).data.reason.kind, 'error');
+  mirror.dispose();
+});
+
+test('重启后从落盘事件续 seq 与轮号', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-seq-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  store.append('s9', { seq: 7, time: 100, type: 'turn/start', data: { turn: 3 } });
+  store.append('s9', {
+    seq: 9,
+    time: 101,
+    type: 'assistant/message',
+    data: { turn: 3, message: { id: 'a-old', role: 'assistant', content: [{ type: 'text', text: '旧消息' }] } },
+  });
+
+  const acp = fakeAcp();
+  acp.sessions = [{ sessionId: 's9', cwd: '/tmp/project', title: '旧会话' }];
+  const mirror = createSessionMirror(acp, store);
+  await mirror.prompt({ sessionId: 's9', content: [{ type: 'text', text: '新消息' }] });
+
+  const history = await mirror.history({ sessionId: 's9', maxMessages: 50 });
+  const events = history.result.value.events;
+  assert.ok(events.at(-1).seq > 9);
+  const start = events.find((event) => event.type === 'turn/start' && event.seq > 9);
+  assert.equal(start.data.turn, 4);
+  const listed = await mirror.list();
+  assert.equal(listed.result.value.items[0].lastMessage, '你好\n世界');
+  mirror.dispose();
+});
+
+test('建会话可用 workspaceId 解析目录，停止、改名、标题投影都能走通', async () => {
+  let captured;
+  const acp = fakeAcp();
+  acp.newSession = async (args) => { captured = args; return { sessionId: 's2' }; };
+  const mirror = createSessionMirror(acp, null, null, null, fakeRegistry());
+
+  const created = await mirror.create({ workspaceId: 'ws-1' });
+  assert.equal(created.result.value.sessionId, 's2');
+  assert.deepEqual(captured, { cwd: '/tmp/project' });
+  await mirror.create({ cwd: '/tmp/other' });
+  assert.deepEqual(captured, { cwd: '/tmp/other' });
+
+  const stopped = await mirror.cancel({ sessionId: 's2' });
+  assert.equal(stopped.result.ok, true);
+  const renamed = await mirror.rename({ sessionId: 's2', title: '新标题' });
+  assert.equal(renamed.result.value.title, '新标题');
+  const projected = await mirror.projections({ sessionId: 's2' });
+  assert.equal(projected.result.value.values.title, '新标题');
+
+  mirror.dispose();
+  acp.emit('update', { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '之后' } } });
+  const history = await mirror.history({ sessionId: 's2' });
+  assert.equal(history.result.value.events.length, 0);
+});
+
+test('工作区与宿主动词走 bridge，缺失的方法结构化失败而不是崩掉', async () => {
+  const calls = [];
+  const bridge = {
+    list: () => { calls.push('list'); return envelope({ items: [] }); },
+    create: (payload) => { calls.push(['create', payload]); return envelope({ created: true }); },
+    listDirectory: (payload) => { calls.push(['listDirectory', payload]); return envelope({ entries: [], truncated: false }); },
+    createDirectory: (payload) => { calls.push(['createDirectory', payload]); return envelope(payload.name); },
+    rename: () => { throw new Error('临时故障'); },
+  };
+  const proxy = createApiProxy({}, () => ['/tmp/project'], null, null, bridge);
+
+  assert.deepEqual(await proxy.workspace.list({}), envelope({ items: [] }));
+  assert.equal((await proxy.workspace.create({ path: '/tmp/new' })).result.value.created, true);
+  assert.equal((await proxy.host.listDirectory({ path: '/' })).result.value.truncated, false);
+  assert.deepEqual((await proxy.host.createDirectory({ path: '/tmp', name: '新目录' })).result.value, { path: '新目录' });
+  assert.deepEqual(calls.map((entry) => (Array.isArray(entry) ? entry[0] : entry)), ['list', 'create', 'listDirectory', 'createDirectory']);
+  assert.equal((await proxy.workspace.rename({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.workspace.fork({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.host.unsupported({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.sessions.search({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.sessions.selectModel({})).result.error.code, 'backend-unavailable');
+});
+
+test('bridge 缺席时 workspace.list 仍只读可用，其余动词结构化失败', async () => {
+  const proxy = createApiProxy({}, () => ['/tmp/project']);
+  assert.deepEqual((await proxy.workspace.list({})).result.value.items, [{ path: '/tmp/project' }]);
+  assert.equal((await proxy.workspace.create({ path: '/tmp/new' })).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.host.listDirectory({ path: '/' })).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.sessions.read({})).result.error.code, 'backend-unavailable');
+});
+
+test('bridge 版 workspace.list 先同步 ACP 项目根再读清单，同步失败仍回已有登记', async () => {
+  const calls = [];
+  const items = [{ path: '/tmp/existing' }];
+  const registry = {
+    list: () => ({ items: [...items] }),
+    register: ({ path }) => { items.push({ path }); },
+  };
+  const bridge = {
+    list: () => {
+      calls.push(['bridge.list', items.map((item) => item.path)]);
+      return envelope({ items: [...items] });
+    },
+  };
+  const proxy = createApiProxy({}, () => [], null, null, bridge, null, async () => {
+    calls.push('syncWorkspace');
+    registry.register({ path: '/tmp/codex-project' });
+  });
+
+  const listed = await proxy.workspace.list({});
+  assert.deepEqual(calls, [
+    'syncWorkspace',
+    ['bridge.list', ['/tmp/existing', '/tmp/codex-project']],
+  ]);
+  assert.deepEqual(listed, envelope({
+    items: [{ path: '/tmp/existing' }, { path: '/tmp/codex-project' }],
+  }));
+
+  const broken = createApiProxy({}, () => [], null, null, bridge, null, async () => {
+    calls.push('syncWorkspace:fail');
+    throw new Error('ACP 断线');
+  });
+  assert.deepEqual(await broken.workspace.list({}), envelope({
+    items: [{ path: '/tmp/existing' }, { path: '/tmp/codex-project' }],
+  }));
+  assert.deepEqual(calls.slice(-2), [
+    'syncWorkspace:fail',
+    ['bridge.list', ['/tmp/existing', '/tmp/codex-project']],
+  ]);
+});
+
+test('模型目录优先取 ACP 会话配置，本地 JSON 只作兜底', async () => {
+  const mirror = createSessionMirror(fakeAcp());
+  const models = (await mirror.models({ payload: { sessionId: 's1' } })).result.value;
+  assert.equal(models.groups[0].id, 'session-provider');
+  assert.equal(models.groups[0].models[0].id, 'm-session');
+  assert.deepEqual(models.current, { provider: 'session-provider', model: 'm-session' });
+  assert.equal(models.routable, true);
+  mirror.dispose();
+});
+
+test('宿主静态可路由名单与 ACP 实时分组不同名时按分组补齐，有交集仍按名单过滤', async () => {
+  const catalog = {
+    sessionModels: () => ({
+      ok: true,
+      current: null,
+      defaultModel: { provider: 'deepseek', model: 'deepseek-chat' },
+      routable: true,
+      routableProviders: ['deepseek'],
+      groups: [{ provider: 'deepseek', displayName: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }],
+      failures: [],
+    }),
+  };
+  const mirror = createSessionMirror(fakeAcp(), null, catalog);
+  const disjoint = (await mirror.models({ payload: { sessionId: 's1' } })).result.value;
+  assert.equal(disjoint.groups[0].id, 'session-provider');
+  assert.deepEqual(disjoint.routableProviders, ['session-provider']);
+
+  catalog.sessionModels = () => ({
+    ok: true,
+    current: null,
+    defaultModel: null,
+    routable: true,
+    routableProviders: ['deepseek', 'session-provider'],
+    groups: [{ provider: 'session-provider', displayName: 'SP', models: [{ id: 'm-session', name: 'Session Model' }] }],
+    failures: [],
+  });
+  const overlapping = (await mirror.models({ payload: { sessionId: 's1' } })).result.value;
+  assert.deepEqual(overlapping.routableProviders, ['deepseek', 'session-provider']);
+  mirror.dispose();
+});
+
+test('fork 优先走 ACP session/fork，并把新会话登记进镜像', async () => {
+  const acp = fakeAcp();
+  const calls = [];
+  acp.can = (method) => method === 'session/fork';
+  acp.forkSession = async (params) => { calls.push(params); return { sessionId: 's3' }; };
+  const mirror = createSessionMirror(acp);
+
+  const result = await mirror.fork({ request: { sessionId: 's1', atSeq: 3, increaseTitle: true } });
+  assert.deepEqual(result, envelope({ sessionId: 's3' }));
+  assert.deepEqual(calls, [{ sessionId: 's1', atSeq: 3, increaseTitle: true }]);
+  assert.deepEqual((await mirror.history({ sessionId: 's3' })).result.value.events, []);
+  mirror.dispose();
+});
+
+test('fork 在 ACP 不支持时本地派生，只复制 atSeq 之前的历史并重排 seq', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-fork-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  const acp = fakeAcp();
+  let acpForkCalls = 0;
+  acp.can = () => false;
+  acp.forkSession = async () => { acpForkCalls += 1; return { sessionId: 'should-not-happen' }; };
+  let captured;
+  acp.newSession = async (args) => { captured = args; return { sessionId: 's4' }; };
+  const mirror = createSessionMirror(acp, store);
+
+  store.append('s1', { seq: 1, time: 10, type: 'turn/start', data: { turn: 1 } });
+  store.append('s1', {
+    seq: 2, time: 11, type: 'user/message',
+    data: { id: 'u-1', role: 'user', content: [{ type: 'text', text: '旧问题' }] },
+  });
+  store.append('s1', {
+    seq: 3, time: 12, type: 'assistant/message',
+    data: { turn: 1, message: { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: '旧回答' }] } },
+  });
+  store.append('s1', {
+    seq: 4, time: 13, type: 'user/message',
+    data: { id: 'u-2', role: 'user', content: [{ type: 'text', text: '不该复制' }] },
+  });
+
+  const forked = await mirror.fork({ sessionId: 's1', atSeq: 2 });
+  assert.equal(forked.result.value.sessionId, 's4');
+  assert.equal(acpForkCalls, 0);
+  assert.deepEqual(captured, { cwd: '/tmp/project' });
+  const copied = (await mirror.history({ sessionId: 's4', maxMessages: 50 })).result.value.events;
+  assert.deepEqual(copied.map((event) => event.type), ['turn/start', 'user/message']);
+  assert.ok(copied.every((event, index) => index === 0 || event.seq > copied[index - 1].seq));
+  assert.ok(copied[0].seq > 4);
+  assert.equal(copied[1].data.content[0].text, '旧问题');
+  mirror.dispose();
+});
+
+test('search 扫全部会话正文，按命中数排名、截到 20 条并限制片段长度', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-search-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  const userEvent = (seq, text) => ({
+    seq, time: seq, type: 'user/message',
+    data: { id: `u-${seq}`, role: 'user', content: [{ type: 'text', text }] },
+  });
+  store.append('s1', userEvent(1, '你好 世界，你好'));
+  store.append('s2', userEvent(2, '世界你好'));
+  store.append('s3', userEvent(3, `${'甲'.repeat(300)}关键${'乙'.repeat(300)}`));
+  for (let i = 0; i < 25; i += 1) store.append(`m-${i}`, userEvent(i + 1, '命中'));
+
+  const mirror = createSessionMirror(fakeAcp(), store);
+  const ranked = (await mirror.search({ request: { query: '你好' } })).result.value;
+  assert.deepEqual(ranked.items.map((item) => item.sessionId), ['s1', 's2']);
+  assert.equal(ranked.hasMore, false);
+
+  const sanitized = (await mirror.search({ query: '\0你好\0' })).result.value;
+  assert.deepEqual(sanitized.items.map((item) => item.sessionId), ['s1', 's2']);
+
+  const clipped = (await mirror.search({ query: '关键' })).result.value.items[0];
+  assert.equal(clipped.sessionId, 's3');
+  assert.ok(Array.from(clipped.snippet).length <= 240);
+  assert.ok(clipped.snippet.includes('关键'));
+
+  const paged = (await mirror.search({ query: '命中' })).result.value;
+  assert.equal(paged.items.length, 20);
+  assert.equal(paged.hasMore, true);
+  mirror.dispose();
+});
+
+test('selectModel 走 ACP setModel 并刷新视图；不支持时明确 backend-unavailable', async () => {
+  const acp = fakeAcp();
+  const calls = [];
+  acp.can = (method) => method === 'session/set_model';
+  acp.setModel = async (params) => { calls.push(params); return {}; };
+  const mirror = createSessionMirror(acp);
+
+  const result = await mirror.selectModel({ request: { sessionId: 's1', provider: 'p', model: 'm', reasoningEffort: 'high' } });
+  assert.deepEqual(result.result.value, { selected: { provider: 'p', model: 'm', reasoningEffort: 'high' } });
+  assert.deepEqual(calls, [{ sessionId: 's1', provider: 'p', model: 'm', reasoningEffort: 'high' }]);
+  const models = (await mirror.models({ sessionId: 's1' })).result.value;
+  assert.deepEqual(models.current, { provider: 'p', model: 'm', reasoningEffort: 'high' });
+  const selection = (await mirror.projections({ sessionId: 's1' })).result.value.values.modelSelection;
+  assert.deepEqual(selection.next, { provider: 'p', model: 'm', reasoningEffort: 'high' });
+
+  const older = fakeAcp();
+  older.can = () => false;
+  older.setModel = async () => { throw new Error('不该调用'); };
+  const mirror2 = createSessionMirror(older);
+  const denied = await mirror2.selectModel({ sessionId: 's1', provider: 'p', model: 'm' });
+  assert.equal(denied.result.ok, false);
+  assert.equal(denied.result.error.code, 'backend-unavailable');
+  mirror.dispose();
+  mirror2.dispose();
+});
+
+test('projections 给出 title 之外的完整安全形状，四个动词都能经 apiProxy.sessions 调到', async () => {
+  const acp = fakeAcp();
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你好\n' } } });
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '世界' } } });
+    return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 4 } };
+  };
+  const mirror = createSessionMirror(acp);
+  await mirror.list();
+  await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '问题' }] });
+
+  const value = (await mirror.projections({ request: { sessionId: 's1' } })).result.value;
+  const v = value.values;
+  assert.equal(v.title, '会话一');
+  assert.deepEqual(Object.keys(v.tokenUsage).sort(), ['cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'uncachedInputTokens']);
+  assert.equal(v.tokenUsage.uncachedInputTokens, 10);
+  assert.equal(v.tokenUsage.outputTokens, 4);
+  assert.deepEqual(Object.keys(v.sessionStats).sort(), ['decodeMs', 'decodeTokens', 'llmMs', 'steps', 'toolMs', 'ttftMs', 'ttftSteps', 'turns']);
+  assert.deepEqual(Object.keys(v.contextPressure).sort(), ['contextWindow', 'pressureTokens', 'projectedTokens']);
+  assert.deepEqual(Object.keys(v.contextBreakdown).sort(), ['messageTokens', 'systemTokens', 'toolsTokens']);
+  assert.equal(typeof v.plan.active, 'boolean');
+  assert.equal(typeof v.planMode.active, 'boolean');
+  assert.deepEqual(v.modelSelection.next, { provider: 'session-provider', model: 'm-session' });
+  assert.equal(v.imageLimits.maxImageBytes, DEFAULT_MAX_IMAGE_BYTES);
+  assert.equal(v.imageLimits.maxMessageImageBytes, DEFAULT_MAX_TOTAL_BYTES);
+  assert.ok(Array.isArray(v.imageLimits.mediaTypes));
+
+  const empty = (await mirror.projections({ sessionId: 'unknown' })).result.value.values;
+  for (const key of ['tokenUsage', 'sessionStats', 'contextPressure', 'contextBreakdown', 'plan', 'planMode', 'modelSelection', 'imageLimits']) {
+    assert.ok(empty[key], `${key} 缺失`);
+  }
+  assert.equal(empty.title, '');
+
+  const proxy = createApiProxy(mirror, () => []);
+  for (const method of ['fork', 'search', 'selectModel', 'projections']) {
+    assert.equal(typeof proxy.sessions[method], 'function');
+  }
+  assert.equal((await proxy.sessions.projections({ request: { sessionId: 's1' } })).result.ok, true);
+  assert.equal((await proxy.sessions.search({ request: { query: '世界' } })).result.value.items.length, 1);
+  mirror.dispose();
+});
+
+test('v2 整消息替换只落一条助手消息，idle 只收尾一次，替换内容持久化', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-v2-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  const acp = fakeAcp();
+  acp.protocolVersion = 2;
+  const mirror = createSessionMirror(acp, store, null, null, fakeRegistry());
+  await mirror.create({ cwd: '/tmp/project' });
+
+  acp.emit('update', { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: '半句' } } });
+  acp.emit('update', { sessionId: 's2', update: { sessionUpdate: 'agent_message', messageId: 'm1', content: [{ type: 'text', text: '完整回答' }] } });
+  acp.emit('update', { sessionId: 's2', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+
+  const events = (await mirror.history({ sessionId: 's2' })).result.value.events;
+  assert.equal(events.filter((item) => item.type === 'assistant/message').length, 1);
+  assert.equal(events.filter((item) => item.type === 'turn/end').length, 1);
+  assert.equal(events.find((item) => item.type === 'assistant/message').data.message.content[0].text, '完整回答');
+  mirror.dispose();
+
+  const reopened = createHistoryStore({ dir });
+  assert.equal(reopened.read('s2').events.find((item) => item.type === 'assistant/message').data.message.content[0].text, '完整回答');
+});
+
+test('apiProxy.respond 能把手机的提问答案交给交互中间层', async () => {
+  const broker = createInteractionBroker();
+  const proxy = createApiProxy({}, () => [], null, null, null, null, null, broker);
+  const pending = broker.ask({
+    sessionId: 's1',
+    questions: [{ id: 'q1', question: '选一个', options: [{ label: '甲' }] }],
+  });
+  const receipt = proxy.respond({
+    type: 'client-response',
+    rpcId: pending.rpcId,
+    result: { ok: true, value: { sessionId: 's1', answer: { answers: [{ id: 'q1', selected: ['甲'] }] } } },
+  });
+  assert.deepEqual(receipt, { accepted: true });
+  assert.equal((await pending).outcome, 'answered');
+  assert.deepEqual(proxy.respond({
+    type: 'client-response',
+    rpcId: 'missing',
+    result: { ok: true, value: { sessionId: 's1', answer: { answers: [] } } },
+  }), { accepted: false, reason: 'not-pending' });
+});

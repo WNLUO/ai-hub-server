@@ -1,0 +1,1845 @@
+'use strict';
+
+// 2026-12-12：桌面端的第一代 DSH 后端适配。业务代码来自装好的移动端插件包，
+// 适配本身住在桌面端；这一层负责把插件的路由注册到稳定路由表，并造出它认识
+// 的宿主上下文。会话能力落到 ACP 上；移动接口按插件包里的设备凭据校验，
+// 未配对请求一律 401。
+// 2026-12-13：宿主更新折成 App 认识的事件形状：图片引用、流式增量、工具卡、
+// 交付卡，以及跨重启不撞号的 seq。
+// 2026-12-13：会话侧补齐 fork / search / selectModel / projections，让移动端
+// 那几个原本落到 backend-unavailable 的动词在桌面宿主打出真实结果。
+// 2026-12-13：宿主上下文补齐工作区按 id 查与目录只读浏览门面；插件索要但桌面端
+// 根本没有的宿主服务（schedule / agentTeams / textToSpeech 等）保持结构化拒绝。
+// 2026-12-13：把会话镜像的实时事件接成插件 apiProxy.events.mux/host 的异步帧序列，
+// 逐字增量与审批卡边收边推；v2 没有 App 帧的透传类型明确丢弃，只折压缩事件。
+// 2026-12-13：接入本机定时任务与网页版入口服务，换代只复用同一实例。
+// 2026-12-13：定时任务补最小本地执行器——随当前代把 ACP 会话能力注入已有 schedule 实例，
+// 换代只刷新依赖不重建；没有客户端就停住，dispose 时一并摘掉定时器。
+// 2026-12-23：手机「添加工作区」不再限已登记根，目录浏览与建子目录接到 bridge。
+// 2026-12-23：bridge 覆盖 workspace.list 时先同步 ACP 项目根；apiProxy 挂进宿主服务表供插件宿主装配。
+
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { createHistoryStore } = require('./history-store.js');
+const { createWorkspaceRegistry } = require('./desktop-workspace-registry.js');
+const { createModelCatalog } = require('./desktop-model-catalog.js');
+const {
+  createDesktopImageStore,
+  normalizeImageBlocks,
+  ALLOWED_MEDIA_TYPES,
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_TOTAL_BYTES,
+} = require('./desktop-image-store.js');
+const { createPluginInventory, createGatewayShim } = require('./desktop-plugin-inventory.js');
+const { createHostCapabilities } = require('./host-capabilities.js');
+const { createSpeechToText } = require('./speech-to-text.js');
+const { createDesktopScheduleService } = require('./host-services/desktop-schedule-service.js');
+const { createHostWebService } = require('./host-services/host-web-service.js');
+const { normalizeV2Update, resetV2EventState, disposeV2EventState } = require('./acp-v2-events.js');
+
+/**
+ * 把当前代的会话能力交给跨代复用的 schedule 实例。只在 mirror/acp 都在时装定时器；
+ * 缺客户端时先停住，不报错。prompt 走 mirror，让定时投递在同一份会话历史里留痕。
+ */
+function startScheduleExecutor(schedule, { acp, mirror, registry } = {}) {
+  if (!schedule || typeof schedule.start !== 'function') return false;
+  if (!acp || !mirror) {
+    if (typeof schedule.stop === 'function') schedule.stop();
+    return false;
+  }
+  return schedule.start({
+    prompt: (sessionId, text) => mirror.prompt({ sessionId, content: [{ type: 'text', text }] }),
+    newSession: typeof acp.newSession === 'function' ? (spec) => acp.newSession(spec) : null,
+    roots: typeof registry?.roots === 'function' ? () => registry.roots() : null,
+  });
+}
+
+function stopScheduleExecutor(schedule) {
+  if (schedule && typeof schedule.stop === 'function') schedule.stop();
+}
+
+const ok = (value) => ({ result: { ok: true, value } });
+const fail = (code, message) => ({ result: { ok: false, error: { code, message } } });
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** callSessions 把业务参数放在 payload 里，外面那层只是 rpcId / method。 */
+function payloadOf(args) {
+  let value = args;
+  if (value && value.payload && typeof value.payload === 'object') value = value.payload;
+  // host-bridge 的 wire 参数包一层 request；嵌套进 payload 时也照样拆开。
+  if (value && value.request && typeof value.request === 'object' && !Array.isArray(value.request)) value = value.request;
+  if (value && typeof value === 'object' && value.rpcId === undefined) return value;
+  return {};
+}
+
+/**
+ * App 的答案形状（selected + custom）折成适配器要的扁平值：自定义文本优先，其次单选，
+ * 最后多选数组。表单里的布尔/数字由适配器自己按字段类型转换。
+ */
+function interactionValues(answers) {
+  const values = {};
+  for (const answer of Array.isArray(answers) ? answers : []) {
+    if (!answer || typeof answer.id !== 'string') continue;
+    const custom = typeof answer.custom === 'string' ? answer.custom : '';
+    const selected = Array.isArray(answer.selected) ? answer.selected.filter((item) => typeof item === 'string') : [];
+    if (custom) values[answer.id] = custom;
+    else if (selected.length === 1) values[answer.id] = selected[0];
+    else if (selected.length > 1) values[answer.id] = selected;
+    else values[answer.id] = '';
+  }
+  return values;
+}
+
+const SEARCH_QUERY_MAX_CODE_UNITS = 500;
+const SEARCH_RESULT_LIMIT = 20;
+const SEARCH_SNIPPET_MAX_CODE_POINTS = 240;
+
+/**
+ * ACP v2 透传但在主会话流里没有 App 帧的类型：明确丢弃，不 note、不广播。
+ * 计划走投影的 todos（见 /session/projections），子 Agent 走 parentSessionId 的独立子会话流，
+ * 模型菜单走 /session/models，其余的 reduceFrame（app/src/hooks/streamFrame.ts）根本没有 case。
+ */
+const DROP_V2_UPDATE_TYPES = new Set([
+  'plan_update', 'plan_removed', 'subagent_update', 'notice',
+  'config_option_update', 'session_message', 'session_message_chunk', 'replay_complete',
+  'terminal_update', 'terminal_output_chunk',
+]);
+
+/** 与移动端同口径：去 NUL、去首尾空白，按码元截到 500 且不劈开代理对。 */
+function sanitizeSearchQuery(value) {
+  const cleaned = String(value == null ? '' : value).replace(/\0/g, '').trim();
+  if (cleaned.length <= SEARCH_QUERY_MAX_CODE_UNITS) return cleaned;
+  let end = SEARCH_QUERY_MAX_CODE_UNITS;
+  const last = cleaned.charCodeAt(end - 1);
+  const next = cleaned.charCodeAt(end);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  return cleaned.slice(0, end);
+}
+
+/** 码元下标 → 码点下标，避免截取窗口从代理对中间切开。 */
+function codePointIndexAt(text, unitIndex) {
+  let index = 0;
+  for (let i = 0; i < unitIndex && i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+/** ACP 的停止原因折成移动端认得的三种收尾语义。 */
+function turnReasonKind(value) {
+  const raw = typeof value === 'string' ? value.toLowerCase() : '';
+  if (raw === 'cancel' || raw === 'cancelled' || raw === 'canceled' || raw === 'abort' || raw === 'aborted') return 'cancelled';
+  if (raw === 'error' || raw === 'failed' || raw === 'refusal') return 'error';
+  return 'end_turn';
+}
+
+/** 一条事件里最后可见的文本；会话列表的预览与重启恢复共用同一口径。 */
+function textOfEvent(event) {
+  if (!event || typeof event !== 'object' || !event.data) return '';
+  if (event.type === 'assistant/chunk') {
+    const chunk = event.data.chunk;
+    return chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string' ? chunk.text : '';
+  }
+  const message = event.type === 'user/message' ? event.data : event.data.message;
+  if (!message || !Array.isArray(message.content)) return '';
+  return message.content
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+}
+
+/** 按 cwd 反查登记过的工作区 id。 */
+function workspaceIdOf(cwd, registry) {
+  if (!cwd || !registry || typeof registry.list !== 'function') return '';
+  const target = path.resolve(String(cwd));
+  const items = registry.list().items || [];
+  const found = items.find((item) => item && typeof item.path === 'string' && path.resolve(item.path) === target);
+  return found ? String(found.workspaceId || '') : '';
+}
+
+/** 把 ACP 侧报上来的项目根登记成桌面工作区；已有登记或无效目录都跳过。 */
+async function syncAcpProjects(acp, registry, { refresh = true } = {}) {
+  if (!acp || !registry || typeof registry.register !== 'function') return;
+  let projects = typeof acp.projects === 'function' ? acp.projects() : [];
+  if (refresh && (!Array.isArray(projects) || projects.length === 0)
+    && typeof acp.listSessions === 'function') {
+    try { await acp.listSessions(); } catch { /* 取不到不影响已有工作区 */ }
+    projects = typeof acp.projects === 'function' ? acp.projects() : [];
+  }
+  for (const project of Array.isArray(projects) ? projects : []) {
+    if (!project || typeof project !== 'object') continue;
+    const name = typeof project.name === 'string' ? project.name : '';
+    const paths = Array.isArray(project.paths) ? project.paths : [];
+    for (const root of paths) {
+      if (typeof root !== 'string' || !root) continue;
+      try { registry.register({ path: root, title: name }); } catch { /* 重复或不可登记都跳过 */ }
+    }
+  }
+}
+
+/**
+ * 从工具结果里挑出声明交付的本地路径：只认 path / filePath / file_path 键上的字符串。
+ * 绝对路径直接收；相对路径只有落在某个已登记根内才收。这里只读路径字符串，
+ * 绝不创建目录、也不往用户仓库写任何文件。
+ */
+function filePathsIn(value, roots) {
+  const found = [];
+  const accept = (raw) => {
+    if (typeof raw !== 'string') return;
+    const text = raw.trim();
+    if (!text || text.includes('\0')) return;
+    let target = null;
+    if (path.isAbsolute(text)) {
+      target = path.resolve(text);
+    } else {
+      for (const root of roots) {
+        if (typeof root !== 'string' || !path.isAbsolute(root)) continue;
+        const base = path.resolve(root);
+        const resolved = path.resolve(base, text);
+        if (resolved === base || resolved.startsWith(`${base}${path.sep}`)) { target = resolved; break; }
+      }
+    }
+    if (target && !found.includes(target)) found.push(target);
+  };
+  const walk = (node, key) => {
+    if (typeof node === 'string') {
+      if (key === 'path' || key === 'filePath' || key === 'file_path') accept(node);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, key);
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    for (const [childKey, child] of Object.entries(node)) walk(child, childKey);
+  };
+  walk(value, '');
+  return found;
+}
+
+/**
+ * 把 ACP 的会话与流式更新折成插件认识的"会话摘要 + 带序号的事件流"。
+ *
+ * 落盘历史负责跨重启恢复序号与轮号；本进程只留正在攒的那一轮草稿。
+ */
+function createSessionMirror(acp, store = null, catalog = null, imageStore = null, registry = null, interactionBroker = null) {
+  const events = new Map();
+  const meta = new Map();
+  const titles = new Map();
+  const turns = new Map();
+  const activeAssistant = new Map();
+  const presentedSeen = new Map();
+  const selections = new Map();
+  const usages = new Map();
+  let seq = 0;
+  // 实时订阅者：note() 落盘后按会话广播，events.mux 就从这里拿帧，不再轮询历史。
+  const eventListeners = new Set();
+  // ACP 权限请求按 rpcId（即 ACP 的 request id）记账，轮尾与取消时补结算帧。
+  const pendingApprovals = new Map();
+  const approvalFrames = new Map();
+  const approvalSummaries = new Map();
+  let approvalSettledListener = null;
+
+  const publish = (sessionId, entry) => {
+    for (const listener of [...eventListeners]) {
+      try { listener(sessionId, entry); } catch { /* 单个订阅者出错不影响落盘 */ }
+    }
+  };
+
+  /** 只上实时流、不进历史的信号（标题变化由投影给历史，重复落一份会画两遍）。 */
+  const broadcastOnly = (sessionId, event) => {
+    publish(sessionId, { seq: ++seq, time: Date.now(), ...event });
+  };
+
+  const rootsOf = () => {
+    const roots = new Set();
+    // 登记过的工作区优先：工具结果里的相对路径是相对会话工作区写的。
+    if (registry && typeof registry.roots === 'function') {
+      for (const root of registry.roots()) {
+        if (typeof root === 'string' && path.isAbsolute(root)) roots.add(path.resolve(root));
+      }
+    }
+    const sessionRows = typeof acp.sessions === 'function' ? acp.sessions()
+      : (Array.isArray(acp.sessions) ? acp.sessions : []);
+    for (const item of sessionRows || []) {
+      if (typeof item.cwd === 'string' && path.isAbsolute(item.cwd)) roots.add(path.resolve(item.cwd));
+    }
+    roots.add(process.cwd());
+    return [...roots];
+  };
+
+  // 重启后从落盘事件接着数：事件序号撞号会让插件按 seq 去重时把新消息当旧的丢掉。
+  if (store && typeof store.list === 'function' && typeof store.read === 'function') {
+    try {
+      for (const rawId of store.list()) {
+        const sessionId = String(rawId);
+        const result = store.read(sessionId, { maxMessages: 50 });
+        const persisted = Array.isArray(result?.events) ? result.events : [];
+        let lastText = '';
+        let updatedAt = 0;
+        for (const entry of persisted) {
+          if (Number.isFinite(entry?.seq)) seq = Math.max(seq, entry.seq);
+          if (Number.isFinite(entry?.time)) updatedAt = Math.max(updatedAt, entry.time);
+          if (Number.isFinite(entry?.data?.turn)) {
+            turns.set(sessionId, Math.max(turns.get(sessionId) || 0, entry.data.turn));
+          }
+          const text = textOfEvent(entry);
+          if (text) lastText = text;
+        }
+        events.set(sessionId, []);
+        meta.set(sessionId, { updatedAt, running: false, lastMessage: lastText });
+      }
+    } catch {
+      // 坏掉的落盘索引不该让整个会话镜像起不来。
+    }
+  }
+
+  const touch = (sessionId, running) => {
+    const current = meta.get(sessionId) || {};
+    meta.set(sessionId, { ...current, updatedAt: Date.now(), running: running === true });
+  };
+
+  /** 本进程事件与落盘事件按 seq 合成一份：重启后本进程是空的，反之下盘可能慢一步。 */
+  const historyOf = (sessionId) => {
+    const bySeq = new Map();
+    for (const entry of events.get(sessionId) || []) {
+      if (Number.isFinite(entry?.seq)) bySeq.set(entry.seq, entry);
+    }
+    if (store && typeof store.read === 'function') {
+      try {
+        const persisted = store.read(sessionId, { maxMessages: 5000 });
+        for (const entry of Array.isArray(persisted?.events) ? persisted.events : []) {
+          if (Number.isFinite(entry?.seq) && !bySeq.has(entry.seq)) bySeq.set(entry.seq, entry);
+        }
+      } catch {
+        // 坏索引不该让分叉与检索整体失败。
+      }
+    }
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  };
+
+  const usageOf = (sessionId) => usages.get(sessionId) || {
+    uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
+  };
+
+  /** ACP 各版本用量字段名不一，按常见别名累加；没有用量就留四个 0。 */
+  const addUsage = (sessionId, usage) => {
+    if (!usage || typeof usage !== 'object') return;
+    const number = (value) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+    const current = usageOf(sessionId);
+    usages.set(sessionId, {
+      uncachedInputTokens: current.uncachedInputTokens + number(usage.uncachedInputTokens ?? usage.inputTokens ?? usage.promptTokens),
+      cacheReadTokens: current.cacheReadTokens + number(usage.cacheReadTokens ?? usage.cacheReadInputTokens),
+      cacheWriteTokens: current.cacheWriteTokens + number(usage.cacheWriteTokens ?? usage.cacheWriteInputTokens),
+      outputTokens: current.outputTokens + number(usage.outputTokens ?? usage.completionTokens),
+    });
+  };
+
+  const note = (sessionId, event, persist = true) => {
+    const list = events.get(sessionId) || [];
+    const entry = { seq: ++seq, time: Date.now(), ...event };
+    list.push(entry);
+    events.set(sessionId, list);
+    touch(sessionId, event.type === 'turn/start');
+    const text = textOfEvent(entry);
+    if (text) {
+      const current = meta.get(sessionId) || {};
+      const value = event.type === 'assistant/chunk' ? `${current.lastMessage || ''}${text}` : text;
+      meta.set(sessionId, { ...current, lastMessage: value });
+    }
+    if (persist && store) store.append(sessionId, entry);
+    publish(sessionId, entry);
+    return entry;
+  };
+
+  const activeOf = (sessionId, messageId) => {
+    let active = activeAssistant.get(sessionId);
+    if (!active) {
+      active = { turn: turns.get(sessionId) || 0, step: 1, textIndex: 0, textBlock: null, content: [] };
+      activeAssistant.set(sessionId, active);
+    }
+    if (messageId) active.messageId = String(messageId);
+    return active;
+  };
+
+  /** 整段助手消息在收尾时落定，排在它这一轮所有增量之后。 */
+  const settleAssistant = (sessionId) => {
+    const active = activeAssistant.get(sessionId);
+    if (!active) return null;
+    activeAssistant.delete(sessionId);
+    const content = active.content.filter((block) => block.type !== 'text' || block.text !== '');
+    if (!content.length) return null;
+    return note(sessionId, {
+      type: 'assistant/message',
+      data: { turn: active.turn, step: active.step, message: { id: active.messageId || `a-${seq}`, role: 'assistant', content } },
+    });
+  };
+
+  const endTurn = (sessionId, stopReason, error) => {
+    settleAssistant(sessionId);
+    if (interactionBroker) interactionBroker.cancelSession(sessionId, 'turn-ended');
+    // server.js 先于本订阅拿到 respond，桌面端作答不会经过上面的包装；轮尾统一收卡。
+    for (const [rpcId, sid] of [...pendingApprovals]) if (sid === sessionId) settleApproval(rpcId, 'unavailable');
+    note(sessionId, {
+      type: 'turn/end',
+      data: {
+        turn: turns.get(sessionId) || 0,
+        reason: { kind: turnReasonKind(stopReason), ...(error ? { error } : {}) },
+      },
+    });
+  };
+
+  const onUpdate = ({ sessionId, update }) => {
+    if (!sessionId || !update || !events.has(sessionId)) return;
+    if (update.sessionUpdate === 'agent_message_chunk') {
+      const content = update.content || {};
+      if (content.type === 'image') {
+        const mediaType = String(content.mediaType || content.mimeType || 'image/png');
+        const base64 = typeof content.data === 'string'
+          ? content.data.replace(/^data:[^,]*base64,/, '').replace(/\s+/g, '')
+          : '';
+        const bytes = Buffer.isBuffer(content.data) ? content.data
+          : (base64 ? Buffer.from(base64, 'base64') : null);
+        let block = null;
+        if (imageStore && bytes && bytes.length) {
+          const saved = imageStore.put(bytes, mediaType);
+          if (saved.ok) {
+            imageStore.ref(saved.id, sessionId);
+            const dims = imageStore.dims(saved.id) || {};
+            block = {
+              type: 'image',
+              mediaType: saved.mediaType,
+              attachment: {
+                attachmentId: saved.id,
+                mediaType: saved.mediaType,
+                bytes: saved.bytes,
+                ...(dims.width ? { width: dims.width } : {}),
+                ...(dims.height ? { height: dims.height } : {}),
+              },
+            };
+          }
+        }
+        if (!block) block = { type: 'image', mediaType, data: base64 };
+        const active = activeOf(sessionId, update.messageId);
+        active.textBlock = null;
+        active.textIndex += 1;
+        active.content.push(block);
+        touch(sessionId, false);
+        return;
+      }
+      const text = String(content.text ?? '');
+      if (!text) return;
+      const active = activeOf(sessionId, update.messageId);
+      if (!active.textBlock) {
+        active.textBlock = { type: 'text', text: '' };
+        active.content.push(active.textBlock);
+      }
+      active.textBlock.text += text;
+      const step = Number.isFinite(update.step) ? update.step : active.step;
+      note(sessionId, {
+        type: 'assistant/chunk',
+        data: { turn: turns.get(sessionId) || 0, step, chunk: { type: 'text-delta', index: active.textIndex, text } },
+      });
+      touch(sessionId, false);
+      return;
+    }
+    if (update.sessionUpdate === 'tool_call') {
+      const toolCall = update.toolCall || {};
+      const active = activeOf(sessionId);
+      active.textBlock = null;
+      active.textIndex += 1;
+      active.content.push({
+        type: 'tool-call',
+        id: String(toolCall.id ?? toolCall.toolCallId ?? ''),
+        name: String(toolCall.name || ''),
+        arguments: typeof toolCall.arguments === 'string' ? toolCall.arguments : JSON.stringify(toolCall.arguments ?? {}),
+      });
+      // 旧形状留着兼容老插件；App 认的是上面这块 tool-call 与下面的 tool/result。
+      note(sessionId, { type: 'tool/call', data: { toolCall } }, false);
+      touch(sessionId, false);
+    } else if (update.sessionUpdate === 'tool_call_update') {
+      const callId = String(update.toolCallId ?? update.toolCall?.id ?? '');
+      const status = String(update.status || '');
+      const isError = /error|fail|reject|cancel/i.test(status);
+      const parts = [];
+      for (const item of Array.isArray(update.content) ? update.content : []) {
+        if (item && item.type === 'content' && typeof item.text === 'string') parts.push({ type: 'text', text: item.text });
+      }
+      if (!parts.length && update.rawOutput != null) {
+        const text = typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput);
+        if (text) parts.push({ type: 'text', text });
+      }
+      note(sessionId, {
+        type: 'tool/result',
+        data: {
+          toolCallId: callId,
+          status,
+          message: { source: { callId }, content: parts, isError },
+          ...(isError ? { error: { code: 'tool-error' } } : {}),
+        },
+      });
+      const paths = filePathsIn({ result: update.result, content: update.content, rawOutput: update.rawOutput }, rootsOf());
+      if (paths.length) {
+        const seen = presentedSeen.get(sessionId) || new Set();
+        const turn = turns.get(sessionId) || 0;
+        const files = [];
+        for (const file of paths) {
+          const key = `${turn}:${file}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          files.push({ path: file, name: path.basename(file) });
+        }
+        if (files.length) {
+          presentedSeen.set(sessionId, seen);
+          note(sessionId, { type: 'deliverables/presented', data: { turn, callId, files } });
+        }
+      }
+      touch(sessionId, false);
+      return;
+    }
+    // v2 压缩事件：App 认 compaction/start|end|summary，但三样都要求 data.compactionId。
+    // 载荷真的带 id 才产帧；没有就宁可不产，绝不编一个 App 对不上号的空壳 id。
+    if (update.sessionUpdate === 'compaction_update') {
+      const id = String(update.compactionId ?? update.id ?? '');
+      if (!id) return;
+      const state = String(update.state ?? update.status ?? '').toLowerCase();
+      if (state === 'running' || state === 'active' || state === 'start' || state === 'started') {
+        note(sessionId, {
+          type: 'compaction/start',
+          data: { compactionId: id, turn: turns.get(sessionId) || 0 },
+        }, false);
+      } else if (/^(done|complete|completed|end|ended|fail|failed|error)$/.test(state)) {
+        const error = update.error ? String(update.error.message || update.error) : '';
+        note(sessionId, {
+          type: 'compaction/end',
+          data: { compactionId: id, turn: turns.get(sessionId) || 0, ...(error ? { error } : {}) },
+        }, false);
+      }
+      return;
+    }
+    if (update.sessionUpdate === 'compaction_summary_chunk') {
+      const id = String(update.compactionId ?? update.id ?? '');
+      if (!id) return;
+      const part = String(update.content?.text ?? update.text ?? update.delta ?? '');
+      const summary = `${approvalSummaries.get(sessionId) || ''}${part}`;
+      if (summary) {
+        approvalSummaries.set(sessionId, summary);
+        note(sessionId, {
+          type: 'compaction/summary',
+          data: { compactionId: id, summary, counts: update.counts },
+        }, false);
+      }
+      return;
+    }
+    // 其余 v2 透传类型在主会话事件流里没有 App 帧：明确丢弃（见 DROP_V2_UPDATE_TYPES 注释）。
+    if (DROP_V2_UPDATE_TYPES.has(update.sessionUpdate)) return;
+  };
+
+  const isV2 = () => Number(acp.protocolVersion) === 2;
+  const seenV2ToolCalls = new Set();
+  const v2Sessions = new Set();
+  const replaceV2Message = (sessionId, item) => {
+    const list = events.get(sessionId) || [];
+    const id = String(item.messageId || '');
+    const found = list.find((entry) => String(entry.data?.message?.id || entry.data?.id || '') === id);
+    const message = item.message || { id, role: item.sessionUpdate === 'user_message' ? 'user' : 'assistant' };
+    const merged = { ...message, id, content: Array.isArray(item.content) ? item.content : (message.content || []) };
+    if (found) {
+      const active = activeAssistant.get(sessionId);
+      const hasLiveDraft = active && String(active.messageId || active.data?.message?.id || '') === id;
+      if (hasLiveDraft) {
+        // 同一 id 的草稿增量已经推过实时帧：就地改旧 seq 手机收不到终局，草稿会一直挂着
+        // 和这条消息画两遍。补一条新序号的落定消息，App 按 turn/step 收掉草稿。
+        activeAssistant.delete(sessionId);
+        note(sessionId, {
+          type: 'assistant/message',
+          data: { turn: active.turn, step: active.step, message: merged },
+        });
+        return;
+      }
+      if (found.data.message) found.data.message = merged;
+      else found.data = merged;
+      found.time = Date.now();
+      if (store && typeof store.replace === 'function') {
+        store.replace(sessionId, found.seq, { ...found, data: found.data, time: found.time });
+      }
+      return;
+    }
+    const type = item.sessionUpdate === 'user_message' ? 'user/message' : 'assistant/message';
+    note(sessionId, { type, data: type === 'user/message' ? merged : { message: merged } });
+    const active = activeAssistant.get(sessionId);
+    if (active && String(active.messageId || active.data?.message?.id || '') === id) activeAssistant.delete(sessionId);
+  };
+  const dispatchUpdate = ({ sessionId, update }) => {
+    if (!isV2() || !update || typeof update !== 'object') {
+      onUpdate({ sessionId, update });
+      return;
+    }
+    v2Sessions.add(sessionId);
+    for (const item of normalizeV2Update(update, sessionId)) {
+      if (item.sessionUpdate === 'turn_state') {
+        if (item.state === 'idle') endTurn(sessionId, item.stopReason, item.error);
+        continue;
+      }
+      if (item.replace) {
+        replaceV2Message(sessionId, item);
+        continue;
+      }
+      if (item.sessionUpdate === 'tool_call_update' && item.toolCallId) {
+        const key = `${sessionId}:${item.toolCallId}`;
+        if (!seenV2ToolCalls.has(key)) {
+          seenV2ToolCalls.add(key);
+          onUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCall: { id: item.toolCallId, name: item.name, arguments: item.rawInput },
+            },
+          });
+        }
+      }
+      onUpdate({ sessionId, update: item });
+    }
+  };
+  acp.on('update', dispatchUpdate);
+
+  /**
+   * ACP 的 session/request_permission 在 acpClient 上以 'permission' 事件出现，server.js 的
+   * Tauri SSE 已经在听，但镜像历史与移动 API 都没有它。这里从同一事件取数据，折成 App
+   * 认识的 approval/requested（rpcId 用 ACP 请求 id，options 折成 questions 行），让手机
+   * 在对的会话里看到可回答的卡。不碰 server.js，也不把宿主内部字段带上线路。
+   */
+  const onPermission = (request) => {
+    if (!request || typeof request !== 'object') return;
+    const sessionId = String(request.sessionId || '');
+    const rpcId = String(request.id ?? '');
+    if (!sessionId || !rpcId) return;
+    if (!events.has(sessionId)) events.set(sessionId, []);
+    const options = Array.isArray(request.options) ? request.options : [];
+    const questions = options.map((option, index) => ({
+      id: String(option?.optionId ?? option?.id ?? `option-${index + 1}`),
+      question: String(option?.name ?? option?.label ?? option?.description ?? option?.kind ?? `选项 ${index + 1}`),
+    })).filter((item) => item.id && item.question);
+    const toolName = String(request.toolCall?.name ?? request.toolName ?? request.title ?? '');
+    const command = String(request.command ?? request.toolCall?.command ?? '');
+    const reason = String(request.reason ?? request.description ?? '');
+    const data = {
+      id: rpcId,
+      approvalId: rpcId,
+      rpcId,
+      sessionId,
+      ...(toolName ? { toolName } : {}),
+      ...(reason ? { reason } : {}),
+      ...(command ? { command } : {}),
+      ...(questions.length ? { questions } : {}),
+    };
+    pendingApprovals.set(rpcId, sessionId);
+    const frame = { type: 'approval/requested', rpcId, sessionId, approvalId: rpcId, ...data, data };
+    approvalFrames.set(rpcId, frame);
+    note(sessionId, frame, false);
+    // 答复走 server.js 的 /api/permissions/:id；这里只负责补一张结算帧把手机上的卡收掉。
+    const respond = request.respond;
+    if (typeof respond === 'function') {
+      request.respond = (...args) => {
+        // args[0] 是交给 ACP 的 optionId；拒绝与取消不能报成批准。
+        const optionId = String(args?.[0] ?? '');
+        const outcome = /reject|deny|decline|refuse|cancel/i.test(optionId) ? 'rejected' : 'approved';
+        settleApproval(rpcId, outcome);
+        return respond(...args);
+      };
+    }
+  };
+  const settleApproval = (rpcId, outcome) => {
+    const sessionId = pendingApprovals.get(rpcId);
+    if (!sessionId) return;
+    pendingApprovals.delete(rpcId);
+    approvalFrames.delete(rpcId);
+    if (typeof approvalSettledListener === 'function') approvalSettledListener(rpcId);
+    note(sessionId, {
+      type: 'approval/resolved',
+      rpcId,
+      sessionId,
+      approvalId: rpcId,
+      data: { id: rpcId, approvalId: rpcId, sessionId, outcome },
+    }, false);
+  };
+  const onPermissionCancelled = (event) => {
+    if (event && event.id != null) settleApproval(String(event.id), 'cancelled');
+  };
+  if (typeof acp.on === 'function') {
+    acp.on('permission', onPermission);
+    acp.on('permission-cancelled', onPermissionCancelled);
+  }
+
+  const api = {
+    async list() {
+      // 还没选 Agent / ACP 断线时，会话列表按空返回：手机那头的工作区仍然能出来，
+      // 不能因为一台设备暂时没有 Agent 就把整张列表打成 500。
+      let result;
+      try {
+        result = await acp.listSessions();
+        await syncAcpProjects(acp, registry, { refresh: false });
+      } catch {
+        return { sessions: [] };
+      }
+      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+      const snapshot = registry && typeof registry.list === 'function' ? registry.list() : null;
+      const items = sessions.map((item) => {
+        const sessionId = String(item.sessionId || '');
+        const title = String(item.title || '');
+        if (title) titles.set(sessionId, title);
+        const cwd = String(item.cwd || '');
+        const current = meta.get(sessionId) || {};
+        const approvalCard = [...approvalFrames.values()].find((frame) => frame.sessionId === sessionId) || null;
+        const questionCard = interactionBroker && typeof interactionBroker.pendingCard === 'function'
+          ? interactionBroker.pendingCard(sessionId)
+          : null;
+        const pendingInteraction = approvalCard ? 'approval' : questionCard ? 'question' : '';
+        const pendingCard = approvalCard || questionCard;
+        return {
+          sessionId,
+          title,
+          cwd,
+          workspaceId: String(item.workspaceId || workspaceIdOf(cwd, registry) || ''),
+          running: current.running === true,
+          blank: false,
+          lastMessage: String(current.lastMessage || ''),
+          updatedAt: current.updatedAt || 0,
+          ...(pendingInteraction ? { pendingInteraction } : {}),
+          ...(pendingCard ? { pendingCard } : {}),
+          projections: { values: { title } },
+        };
+      });
+      return ok({
+        items,
+        ...(snapshot ? {
+          revision: snapshot.revision,
+          emptyConfirmed: snapshot.emptyConfirmed === true,
+          generatedAt: snapshot.generatedAt,
+          archivedSessionIds: registry && typeof registry.archivedSessionIds === 'function' ? registry.archivedSessionIds() : [],
+          pinnedSessionIds: registry && typeof registry.pinnedSessionIds === 'function' ? registry.pinnedSessionIds() : [],
+        } : {}),
+      });
+    },
+
+    async history(args) {
+      const { sessionId, maxMessages = 50, beforeSeq } = payloadOf(args);
+      if (store) {
+        const result = store.read(sessionId, { maxMessages, beforeSeq });
+        return ok({ events: result.events, hasMore: result.hasMore });
+      }
+      const all = events.get(sessionId) || [];
+      const size = Number.isFinite(maxMessages) && maxMessages > 0 ? maxMessages : 50;
+      const window = all.slice(-size);
+      return ok({ events: window, hasMore: window.length < all.length });
+    },
+
+    async prompt(args) {
+      const { sessionId, content } = payloadOf(args);
+      const blocks = Array.isArray(content) ? content : [];
+      let acpBlocks;
+      try {
+        acpBlocks = normalizeImageBlocks(blocks, imageStore);
+      } catch (error) {
+        return fail('bad-image-block', error.message);
+      }
+      for (const block of blocks) {
+        if (block && block.type === 'image' && block.uploadId && imageStore) imageStore.ref(block.uploadId, sessionId);
+      }
+      const userContent = acpBlocks.map((block) => {
+        if (block.type === 'text') return { type: 'text', text: String(block.text ?? '') };
+        const matched = /^data:([^;,]+);base64,([\s\S]*)$/.exec(String(block.data || ''));
+        const mimeType = String(block.mimeType || matched?.[1] || 'image/png');
+        const base64 = matched ? matched[2] : String(block.data || '');
+        if (!imageStore || !base64) return { type: 'image', data: base64, mimeType };
+        const saved = imageStore.put(Buffer.from(base64, 'base64'), mimeType);
+        if (!saved.ok) return { type: 'image', data: base64, mimeType };
+        imageStore.ref(saved.id, sessionId);
+        const dims = imageStore.dims(saved.id) || {};
+        return {
+          type: 'image',
+          attachment: {
+            attachmentId: saved.id,
+            mediaType: saved.mediaType,
+            bytes: saved.bytes,
+            ...(dims.width ? { width: dims.width } : {}),
+            ...(dims.height ? { height: dims.height } : {}),
+          },
+        };
+      });
+      const turn = (turns.get(sessionId) || 0) + 1;
+      turns.set(sessionId, turn);
+      if (!events.has(sessionId)) {
+        events.set(sessionId, []);
+        // 没见过的会话先恢复一次，否则跨重启的首条消息没有上下文。
+        if (typeof acp.loadSession === 'function') {
+          try { await acp.loadSession({ sessionId }); } catch { /* 新会话本来就没有可恢复内容 */ }
+        }
+      }
+      note(sessionId, { type: 'turn/start', data: { turn } });
+      note(sessionId, {
+        type: 'user/message',
+        data: {
+          id: `u-${seq}`,
+          role: 'user',
+          content: userContent,
+          source: { kind: 'user' },
+        },
+      });
+      let result;
+      try {
+        result = await acp.prompt(sessionId, acpBlocks);
+      } catch (error) {
+        // v2 的 idle state_update 已经收尾，这里再收一次会重复轮次边界。
+        if (!isV2()) endTurn(sessionId, 'error', { message: String(error?.message || error || '') });
+        throw error;
+      }
+      addUsage(sessionId, result?.usage);
+      if (!isV2()) endTurn(sessionId, result?.stopReason);
+      return ok({});
+    },
+
+    async models(args) {
+      const { sessionId } = payloadOf(args);
+      const id = String(sessionId || '');
+      const value = catalog ? catalog.sessionModels(id) : {};
+      // ACP 的 configOptions / modes 才是真实模型目录；本地 JSON 只是离线兜底。
+      const readOptions = () => (id && typeof acp.configOptions === 'function' ? acp.configOptions(id) : null);
+      let options = readOptions();
+      if (id && typeof acp.loadSession === 'function'
+        && (!options || !Array.isArray(options.groups) || options.groups.length === 0)) {
+        try { await acp.loadSession({ sessionId: id }); } catch { /* 会话可能还没落盘，目录仍可走全局缓存 */ }
+        options = readOptions();
+      }
+      let live = typeof acp.models === 'function' ? acp.models() : null;
+      if (typeof acp.listSessions === 'function'
+        && (!options || !Array.isArray(options.groups) || options.groups.length === 0)
+        && (!live || !Array.isArray(live.groups) || live.groups.length === 0)) {
+        try { await acp.listSessions(); } catch { /* 目录拿不到时继续走本地兜底 */ }
+        live = typeof acp.models === 'function' ? acp.models() : null;
+        if (id) options = readOptions();
+      }
+      const sourceGroups = (options && Array.isArray(options.groups) && options.groups.length > 0)
+        ? options.groups
+        : (live && Array.isArray(live.groups) && live.groups.length > 0)
+          ? live.groups
+          : value.groups;
+      const groups = (Array.isArray(sourceGroups) ? sourceGroups : []).map((group) => ({
+        ...group,
+        id: group.id || group.provider,
+        name: group.name || group.displayName,
+      }));
+      const selectionFromGroups = (modelId, optionView) => {
+        const wanted = String(modelId || '');
+        for (const group of groups) {
+          const found = (Array.isArray(group.models) ? group.models : []).find((model) => model.id === wanted);
+          if (!found) continue;
+          let effort = '';
+          const entries = optionView && Array.isArray(optionView.configOptions) ? optionView.configOptions : [];
+          for (const entry of entries) {
+            const label = `${entry?.id || ''} ${entry?.category || ''} ${entry?.type || ''}`;
+            if (!/effort|thought/i.test(label)) continue;
+            const candidate = String(entry?.currentValue ?? entry?.value ?? '');
+            if (candidate) effort = candidate;
+          }
+          if (!effort && found.reasoning && typeof found.reasoning.defaultEffort === 'string') {
+            effort = found.reasoning.defaultEffort;
+          }
+          return {
+            provider: String(group.id || group.provider || ''),
+            model: wanted,
+            ...(effort ? { reasoningEffort: effort } : {}),
+          };
+        }
+        return { provider: '', model: wanted };
+      };
+      let current = selections.get(id) || (options && options.current) || (live && live.current) || null;
+      if (typeof current === 'string') current = selectionFromGroups(current, options);
+      if (!current && value.defaultModel && typeof value.defaultModel === 'object') current = value.defaultModel;
+      if (!current && groups.length > 0) {
+        const first = groups[0];
+        const firstModel = Array.isArray(first.models) ? first.models[0] : null;
+        if (firstModel && firstModel.id) current = selectionFromGroups(firstModel.id, options);
+      }
+      const defaultModel = current && typeof current === 'object' ? current : (value.defaultModel || null);
+      const groupProviders = groups.map((group) => String(group.id || group.provider || '')).filter(Boolean);
+      const hostProviders = Array.isArray(value.routableProviders) ? value.routableProviders : [];
+      // 静态目录的可路由名单与 ACP 实时分组可能来自两套 id 命名空间（deepseek vs codex）：
+      // 完全不相交时按实时分组走，有交集时仍保留宿主名单的过滤语义。
+      const disjoint = hostProviders.length > 0 && groupProviders.length > 0
+        && !groupProviders.some((provider) => hostProviders.includes(provider));
+      const routableProviders = hostProviders.length > 0 && !disjoint ? hostProviders : groupProviders;
+      return ok({
+        current,
+        defaultModel,
+        default: defaultModel || value.default || null,
+        routable: groups.length > 0 || value.routable === true,
+        routableProviders,
+        groups,
+        failures: Array.isArray(value.failures) ? value.failures : [],
+      });
+    },
+
+    async attachment(args) {
+      const { attachment } = payloadOf(args);
+      const id = String(attachment?.attachmentId || '');
+      const found = imageStore && id ? imageStore.get(id) : null;
+      if (!found) return fail('attachment-not-found', '这张图片已经不在本机缓存里');
+      const dims = imageStore.dims(id) || {};
+      return ok({
+        attachment: {
+          ...attachment,
+          mediaType: found.mediaType,
+          bytes: found.bytes,
+          ...(dims.width ? { width: dims.width } : {}),
+          ...(dims.height ? { height: dims.height } : {}),
+        },
+        data: found.data.toString('base64'),
+      });
+    },
+
+    /** /api/sessions/:id/prompt 是直接打 ACP 的本机入口，也要在插件的历史里留下同一轮。 */
+    noteExternalPromptStart(sessionId, text) {
+      if (!events.has(sessionId)) events.set(sessionId, []);
+      const turn = (turns.get(sessionId) || 0) + 1;
+      turns.set(sessionId, turn);
+      note(sessionId, { type: 'turn/start', data: { turn } });
+      note(sessionId, {
+        type: 'user/message',
+        data: {
+          id: `u-${seq}`,
+          role: 'user',
+          content: [{ type: 'text', text: String(text || '') }],
+          source: { kind: 'user' },
+        },
+      });
+    },
+
+    noteExternalPromptEnd(sessionId, stopReason) {
+      if (!isV2()) endTurn(sessionId, stopReason);
+    },
+
+    async cancel(args) {
+      const { sessionId } = payloadOf(args);
+      await acp.cancel(sessionId);
+      // v2 的 idle state_update 才是收尾点，这里再写一条会重复轮次边界。
+      if (isV2()) settleAssistant(sessionId);
+      else if (turns.has(sessionId)) endTurn(sessionId, 'cancelled');
+      else settleAssistant(sessionId);
+      touch(sessionId, false);
+      return ok({});
+    },
+
+    async load(args) {
+      const { sessionId, cwd } = payloadOf(args);
+      if (isV2()) resetV2EventState(sessionId);
+      if (!events.has(sessionId)) events.set(sessionId, []);
+      if (typeof acp.loadSession === 'function') await acp.loadSession({ sessionId, cwd });
+      return ok({ sessionId });
+    },
+
+    async create(args) {
+      const { cwd, workspaceId } = payloadOf(args);
+      let target = typeof cwd === 'string' && cwd ? cwd : undefined;
+      if (!target && workspaceId && registry && typeof registry.byId === 'function') {
+        const found = registry.byId(String(workspaceId));
+        if (found && found.ok && found.item && typeof found.item.path === 'string') target = found.item.path;
+      }
+      const created = await acp.newSession({ cwd: target });
+      const sessionId = String(created?.sessionId || '');
+      if (isV2()) resetV2EventState(sessionId);
+      events.set(sessionId, []);
+      meta.set(sessionId, { updatedAt: Date.now(), running: false, lastMessage: '' });
+      return ok({ sessionId });
+    },
+
+    async rename(args) {
+      const { sessionId, title } = payloadOf(args);
+      await acp.setTitle(sessionId, title);
+      titles.set(sessionId, String(title));
+      // 标题变化也要走实时流：侧栏与手机聊天页都认 session/title。标题本体在投影里，
+      // 这里只推信号，不重复落一条历史。
+      if (events.has(sessionId)) broadcastOnly(sessionId, { type: 'session/title', data: { title: String(title) } });
+      return ok({ title: String(title) });
+    },
+
+    /** ACP 声明了 session/fork 就交给它；没声明时本地派生，历史只写本机落盘。 */
+    async fork(args) {
+      const payload = payloadOf(args);
+      const sourceId = String(payload.sessionId || '');
+      const rows = typeof acp.sessions === 'function' ? acp.sessions() : (Array.isArray(acp.sessions) ? acp.sessions : []);
+      const source = (Array.isArray(rows) ? rows : []).find((item) => item && String(item.sessionId || '') === sourceId) || {};
+      const request = {
+        sessionId: sourceId,
+        ...(payload.atSeq !== undefined && payload.atSeq !== null ? { atSeq: payload.atSeq } : {}),
+        ...(payload.increaseTitle !== undefined ? { increaseTitle: payload.increaseTitle } : {}),
+      };
+      const canFork = typeof acp.forkSession === 'function'
+        && (typeof acp.can !== 'function' || acp.can('session/fork') !== false);
+      if (canFork) {
+        try {
+          const forked = await acp.forkSession(request);
+          const newId = String(forked?.sessionId || '');
+          events.set(newId, []);
+          meta.set(newId, { updatedAt: Date.now(), running: false, lastMessage: '' });
+          return ok({ sessionId: newId });
+        } catch {
+          // 能力声明缺失或 Agent 没实现：退回本地派生。
+        }
+      }
+      const created = await acp.newSession({ cwd: source.cwd || undefined });
+      const newId = String(created?.sessionId || '');
+      events.set(newId, []);
+      meta.set(newId, { updatedAt: Date.now(), running: false, lastMessage: '' });
+      if (turns.has(sourceId)) turns.set(newId, turns.get(sourceId));
+      const sourceHistory = historyOf(sourceId);
+      // 外部落盘的事件不经过 note：先把它纳入序号，复制出来才不会和老事件撞号。
+      for (const entry of sourceHistory) if (Number.isFinite(entry.seq)) seq = Math.max(seq, entry.seq);
+      const copied = sourceHistory.filter((entry) => payload.atSeq === undefined || payload.atSeq === null || entry.seq <= payload.atSeq);
+      for (const entry of copied) note(newId, { type: entry.type, data: entry.data });
+      return ok({ sessionId: newId });
+    },
+
+    /** 扫本机全部会话的 user / assistant 正文，命中数优先、同分按最新事件。 */
+    async search(args) {
+      const query = sanitizeSearchQuery(payloadOf(args).query);
+      if (!query) return ok({ items: [], hasMore: false });
+      const needle = query.toLowerCase();
+      const ids = new Set();
+      if (store && typeof store.list === 'function') {
+        try {
+          for (const id of store.list()) ids.add(String(id));
+        } catch {
+          // 坏索引就只搜本进程见过的会话。
+        }
+      }
+      for (const id of events.keys()) ids.add(String(id));
+      const matched = [];
+      for (const id of ids) {
+        let best = null;
+        for (const entry of historyOf(id)) {
+          if (entry.type !== 'user/message' && entry.type !== 'assistant/message' && entry.type !== 'assistant/chunk') continue;
+          const text = textOfEvent(entry);
+          if (!text) continue;
+          const lower = text.toLowerCase();
+          const count = lower.split(needle).length - 1;
+          if (count < 1) continue;
+          if (!best || count > best.count || (count === best.count && entry.seq > best.seq)) {
+            best = { count, seq: entry.seq, text, at: lower.indexOf(needle) };
+          }
+        }
+        if (best) matched.push({ sessionId: id, ...best });
+      }
+      matched.sort((a, b) => b.count - a.count || b.seq - a.seq
+        || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+      const items = matched.slice(0, SEARCH_RESULT_LIMIT).map(({ sessionId, text, at }) => {
+        const points = Array.from(text);
+        const center = codePointIndexAt(text, at);
+        const start = Math.max(0, Math.min(center - 60, points.length - SEARCH_SNIPPET_MAX_CODE_POINTS));
+        return { sessionId, snippet: points.slice(start, start + SEARCH_SNIPPET_MAX_CODE_POINTS).join('') };
+      });
+      return ok({ items, hasMore: matched.length > items.length });
+    },
+
+    /** 会话级模型选择：ACP 门控通过才落，成功后刷新 models 与投影里的当前视图。 */
+    async selectModel(args) {
+      const payload = payloadOf(args);
+      const sessionId = String(payload.sessionId || '');
+      const provider = typeof payload.provider === 'string' ? payload.provider.trim() : '';
+      const model = typeof payload.model === 'string' ? payload.model.trim() : '';
+      if (!sessionId || !provider || !model) return fail('bad-request', '需要 { sessionId, provider, model }');
+      const selected = {
+        provider,
+        model,
+        ...(payload.reasoningEffort ? { reasoningEffort: String(payload.reasoningEffort) } : {}),
+      };
+      const canSelect = typeof acp.setModel === 'function'
+        && (typeof acp.can !== 'function' || acp.can('session/set_model') !== false);
+      if (!canSelect) return fail('backend-unavailable', '这台电脑的宿主不支持切换模型（session/set_model）');
+      try {
+        await acp.setModel({ sessionId, ...selected });
+      } catch (error) {
+        return fail('backend-unavailable', `切换模型失败: ${error && error.message ? error.message : String(error)}`);
+      }
+      selections.set(sessionId, selected);
+      return ok({ selected: { ...selected } });
+    },
+
+    async projections(args) {
+      const sessionId = String(payloadOf(args).sessionId || '');
+      const entries = historyOf(sessionId);
+      const usage = usageOf(sessionId);
+      const options = sessionId && typeof acp.configOptions === 'function' ? acp.configOptions(sessionId) : null;
+      const contextWindow = Number.isFinite(options?.contextWindow) ? options.contextWindow
+        : Number.isFinite(options?.maxContextTokens) ? options.maxContextTokens : 0;
+      const pressureTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
+      let messageChars = 0;
+      for (const entry of entries) messageChars += Array.from(textOfEvent(entry)).length;
+      let planEvent = null;
+      for (const entry of entries) {
+        if (entry.type === 'plan' || entry.type === 'plan/updated'
+          || (entry.data && entry.data.plan && typeof entry.data.plan === 'object')) planEvent = entry;
+      }
+      const rawPlan = planEvent ? (planEvent.data?.plan || planEvent.data) : null;
+      const active = Boolean(rawPlan && rawPlan.active === true);
+      const pending = rawPlan && typeof rawPlan.pending === 'boolean' ? rawPlan.pending : undefined;
+      const plan = { active, ...(pending === undefined ? {} : { pending }) };
+      const selected = selections.get(sessionId)
+        || (options && options.current && typeof options.current === 'object' ? options.current : null);
+      return ok({
+        asOfSeq: entries.length ? entries.at(-1).seq : 0,
+        values: {
+          title: titles.get(sessionId) || '',
+          tokenUsage: { ...usage },
+          sessionStats: {
+            turns: turns.get(sessionId) || 0,
+            steps: entries.filter((entry) => entry.type === 'assistant/chunk' || entry.type === 'assistant/message').length,
+            llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
+          },
+          contextPressure: { contextWindow, pressureTokens, projectedTokens: pressureTokens },
+          contextBreakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: Math.round(messageChars / 4) },
+          plan,
+          planMode: { ...plan },
+          modelSelection: { next: selected || null, lastUsed: selected || null },
+          imageLimits: {
+            maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
+            maxImagesPerMessage: 20,
+            maxMessageImageBytes: DEFAULT_MAX_TOTAL_BYTES,
+            maxImagePixels: 64_000_000,
+            maxImageDimension: 8192,
+            mediaTypes: [...ALLOWED_MEDIA_TYPES],
+          },
+        },
+        // ACP 更新没有逐轮耗时字段；这几个值保持 0，并在此说明来源，不用时间戳拼数字。
+        statsSource: {
+          llmMs: 'ACP 事件没有 LLM 耗时字段，保持 0',
+          toolMs: 'ACP 工具事件没有耗时字段，保持 0',
+          ttftMs: 'ACP 没有 step/start 边界，推导不出首字延迟，保持 0',
+          ttftSteps: 'ACP 没有 step/start 边界，无可用步数，保持 0',
+          decodeMs: 'ACP 没有逐字时间戳差，保持 0',
+          decodeTokens: 'ACP 没有单独的解码 token 计数，保持 0',
+          turns: '本进程 turn/start 计数',
+          steps: '本进程 assistant/chunk 与 assistant/message 事件条数',
+          tokenUsage: 'ACP prompt 返回的 usage 四桶累加',
+        },
+      });
+    },
+
+    /** 本进程目录、见过的会话目录和登记过的工作区，共同构成路径白名单的根。 */
+    roots() {
+      return rootsOf();
+    },
+
+    dispose() {
+      acp.off('update', dispatchUpdate);
+      if (typeof acp.off === 'function') {
+        acp.off('permission', onPermission);
+        acp.off('permission-cancelled', onPermissionCancelled);
+      }
+      eventListeners.clear();
+      pendingApprovals.clear();
+      approvalSummaries.clear();
+      for (const sessionId of v2Sessions) disposeV2EventState(sessionId);
+      v2Sessions.clear();
+    },
+  };
+  // 这两个是桌面端内部接口，不给手机的网关会话白名单新增动词：属性不可枚举，
+  // 但 events.mux 直接按属性名取得到。
+  Object.defineProperties(api, {
+    subscribe: {
+      enumerable: false,
+      value: (listener) => {
+        if (typeof listener !== 'function') return () => {};
+        eventListeners.add(listener);
+        return () => eventListeners.delete(listener);
+      },
+    },
+    publishExternal: {
+      enumerable: false,
+      value: (sessionId, frame) => {
+        const id = String(sessionId || '');
+        if (!id || !frame || typeof frame !== 'object') return;
+        if (!events.has(id)) events.set(id, []);
+        note(id, frame, false);
+      },
+    },
+    settleApproval: {
+      enumerable: false,
+      value: (rpcId, optionId) => {
+        const outcome = /reject|deny|decline|refuse|cancel/i.test(String(optionId || ''))
+          ? 'rejected'
+          : 'approved';
+        settleApproval(String(rpcId), outcome);
+      },
+    },
+    setApprovalSettledListener: {
+      enumerable: false,
+      value: (listener) => {
+        approvalSettledListener = typeof listener === 'function' ? listener : null;
+      },
+    },
+    snapshot: {
+      enumerable: false,
+      value: (sessionId) => {
+        const active = activeAssistant.get(sessionId);
+        const current = meta.get(sessionId) || {};
+        return {
+          turn: active ? active.turn : (turns.get(sessionId) || 0),
+          step: active ? active.step : 0,
+          running: current.running === true || Boolean(active),
+          streaming: Boolean(active),
+        };
+      },
+    },
+  });
+  return api;
+}
+
+/**
+ * events.mux 帧源。外包帧是 { payload: { type:'session/event', sessionId, event } }，
+ * 与插件 stream.js 的会话流同一口径：它按 sessionId 收窄、按 event.seq 去重续传，
+ * 逐字增量不带 seq 也能直接上屏。设备级（payload 没 sessionId）只推清单相关信号、
+ * 审批/提问帧和正文水位信号，别的宿主内部数据一律不转发。
+ */
+const DEVICE_EVENT_TYPES = new Set([
+  'turn/start', 'turn/end', 'user/message', 'assistant/message', 'assistant/chunk',
+  'session/title', 'session/disposed',
+]);
+const ANSWERABLE_FRAME_TYPES = new Set([
+  'approval/requested', 'approval/asked', 'approval/resolved', 'approval/decided',
+  'question/requested', 'question/resolved',
+]);
+
+/** 取消信号统一入口；abort 时立刻解订阅，别把订阅者留在镜像里等 GC。 */
+function onAbort(signal, handler) {
+  if (!signal) return () => {};
+  signal.addEventListener('abort', handler, { once: true });
+  if (signal.aborted) handler();
+  return () => signal.removeEventListener('abort', handler);
+}
+
+/**
+ * 订阅 → 帧队列的通用泵。首帧可以是异步取的形状（设备级清单基线要先读一次镜像），
+ * 订阅在取首帧之前就建立，期间的实时事件排队等首帧写完，不会漏。
+ */
+async function* eventFrames({ signal, subscribe, opening, transform }) {
+  const queue = [];
+  let wake = null;
+  let ended = Boolean(signal && signal.aborted);
+  let unsubscribe = () => {};
+  const release = () => { const resolve = wake; wake = null; if (resolve) resolve(); };
+  const finish = () => { ended = true; unsubscribe(); release(); };
+  const detach = onAbort(signal, finish);
+  if (ended) { detach(); return; }
+  unsubscribe = typeof subscribe === 'function' ? subscribe((value) => {
+    if (ended || (signal && signal.aborted)) return;
+    const frame = transform(value);
+    if (!frame) return;
+    queue.push(frame);
+    release();
+  }) : () => {};
+  try {
+    if (opening && !ended) {
+      const first = typeof opening === 'function' ? opening() : opening;
+      const resolved = first && typeof first.then === 'function' ? await first : first;
+      if (Array.isArray(resolved)) {
+        for (const frame of resolved) if (frame && !ended) yield frame;
+      } else if (resolved && !ended) {
+        yield resolved;
+      }
+    }
+    while (!ended && !(signal && signal.aborted)) {
+      while (queue.length && !ended) yield queue.shift();
+      if (ended || (signal && signal.aborted)) break;
+      await new Promise((resolve) => { wake = resolve; });
+    }
+  } finally {
+    unsubscribe();
+    detach();
+  }
+}
+
+async function* muxFrames(args, signal, source, interactionBroker = null) {
+  const payload = payloadOf(args);
+  const sessionId = typeof payload.sessionId === 'string' && payload.sessionId ? payload.sessionId : '';
+  const subscribe = source && typeof source.subscribe === 'function' ? source.subscribe.bind(source) : null;
+  if (sessionId) {
+    // 中途进会话：先补一份本轮事实让 turn 号有着落；正文与草稿由 history 回放负责，不重放。
+    const snap = source && typeof source.snapshot === 'function' ? source.snapshot(sessionId) : null;
+    const opening = [];
+    if (snap && (snap.running || snap.streaming) && snap.turn > 0) {
+      opening.push({
+        payload: {
+          type: 'session/event',
+          sessionId,
+          event: { type: 'turn/start', time: Date.now(), data: { turn: snap.turn } },
+        },
+      });
+    }
+    if (interactionBroker && typeof interactionBroker.pendingFrames === 'function') {
+      for (const frame of interactionBroker.pendingFrames(sessionId)) {
+        opening.push({ payload: { type: 'session/event', sessionId, event: frame } });
+      }
+    }
+    yield* eventFrames({
+      signal,
+      // 镜像订阅回调是 (sessionId, entry) 两个参数；这里只把 entry 交给帧转换。
+      subscribe: subscribe ? (listener) => subscribe((__sid, entry) => listener(entry)) : null,
+      opening,
+      transform: (entry) => {
+        if (!entry || typeof entry !== 'object') return null;
+        if ((entry.sessionId || sessionId) !== sessionId) return null;
+        // tool/call 只为老插件留着；App 不认它，正文里的 tool-call 块才是唯一一张卡。
+        if (entry.type === 'tool/call') return null;
+        return { payload: { type: 'session/event', sessionId, event: entry } };
+      },
+    });
+  }
+  // 设备级：会话清单基线 + 清单相关信号。正文帧由插件自己的水位/补发链处理。
+  const opening = source && typeof source.list === 'function'
+    ? (async () => {
+        try {
+          const listed = await source.list();
+          const value = listed && listed.result && listed.result.value;
+          const items = value && Array.isArray(value.items) ? value.items : [];
+          if (!items.length) return null;
+          return { payload: { type: 'session/summary', items } };
+        } catch {
+          return null;
+        }
+      })
+    : null;
+  yield* eventFrames({
+    signal,
+    subscribe: subscribe ? (listener) => subscribe((sid, entry) => listener([sid, entry])) : null,
+    opening,
+    transform: ([sid, entry]) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const type = String(entry.type || '');
+      if (ANSWERABLE_FRAME_TYPES.has(type)) return { payload: entry };
+      if (type === 'session/summary' || type === 'session/queue' || type === 'session/projection' || type === 'session/jobs') {
+        return { payload: entry };
+      }
+      if (DEVICE_EVENT_TYPES.has(type)) {
+        return { payload: { type: 'session/event', sessionId: String(sid || ''), event: entry } };
+      }
+      return null;
+    },
+  });
+}
+
+async function* hostFrames(signal, workspaceRegistry) {
+  const snapshot = workspaceRegistry && typeof workspaceRegistry.list === 'function' ? workspaceRegistry.list() : null;
+  if (snapshot && !(signal && signal.aborted)) {
+    yield {
+      payload: {
+        type: 'host/workspace',
+        items: Array.isArray(snapshot.items) ? snapshot.items : [],
+        ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
+        ...(snapshot.emptyConfirmed === undefined ? {} : { emptyConfirmed: snapshot.emptyConfirmed === true }),
+        ...(snapshot.generatedAt === undefined ? {} : { generatedAt: snapshot.generatedAt }),
+      },
+    };
+  }
+  // 工作区改动由插件自己的清单轮询收；这里不转发任何宿主内部结构，只保持流到取消。
+  if (!signal || signal.aborted) return;
+  await new Promise((resolve) => {
+    const done = () => { signal.removeEventListener('abort', done); resolve(); };
+    onAbort(signal, done);
+  });
+}
+
+/** 宿主 apiProxy 的最小形状：成功要回 {result:{ok:true,value}}。 */
+function createApiProxy(sessions, roots, catalog = null, workspace = null, workspaceBridge = null, eventSource = null, syncWorkspace = null, interactionBroker = null) {
+  /** bridge 的方法是同步信封；只转真正存在的函数，缺方法一律结构化失败，绝不调到 undefined。 */
+  const bridged = (namespace, method, fn, shape) => (...args) => {
+    try {
+      const out = fn(...args);
+      if (out && typeof out === 'object' && Object.prototype.hasOwnProperty.call(out, 'result')) {
+        return shape && out.result.ok === true ? { result: { ok: true, value: shape(out.result.value) } } : out;
+      }
+      return ok(shape ? shape(out) : out);
+    } catch (error) {
+      return fail('backend-unavailable', `工作区后端调用失败: ${namespace}.${String(method)}: ${error.message}`);
+    }
+  };
+  const unavailable = (namespace, method) => async () => fail('backend-unavailable', `后端还没接上: ${namespace}.${String(method)}`);
+
+  return new Proxy({}, {
+    get(_, namespace) {
+      if (namespace === 'respond') {
+        return (message) => {
+          const envelope = isObject(message) ? message : {};
+          const value = isObject(envelope.result?.value) ? envelope.result.value : {};
+          const answers = isObject(value.answer) && Array.isArray(value.answer.answers) ? value.answer.answers : null;
+          if (!interactionBroker || !answers) return { accepted: false, reason: 'not-pending' };
+          return interactionBroker.answer({
+            rpcId: envelope.rpcId,
+            sessionId: value.sessionId,
+            answers,
+          });
+        };
+      }
+      if (namespace === 'agentPresets') {
+        // 桌面端没有「子代理预设」目录：列表按空返回，页面显示「没有预设」而不是报接口不可用；
+        // 读取/选择这类需要预设文件的操作仍如实报不可用，不自造内容。
+        return {
+          list: async () => ok({ agents: [] }),
+          read: unavailable('agentPresets', 'read'),
+          select: unavailable('agentPresets', 'select'),
+        };
+      }
+      if (namespace === 'interactions') {
+        return {
+          pendingCard: (sessionId) => (interactionBroker ? interactionBroker.pendingCard(String(sessionId || '')) : null),
+          pending: (sessionId) => (interactionBroker ? interactionBroker.pendingFor(String(sessionId || '')) : []),
+        };
+      }
+      if (namespace === 'sessions') {
+        return new Proxy(sessions || {}, {
+          get(target, method) {
+            if (typeof target[method] === 'function') return target[method];
+            return unavailable('sessions', method);
+          },
+        });
+      }
+      if (namespace === 'workspace') {
+        const base = {
+          list: async () => {
+            if (typeof syncWorkspace === 'function') {
+              try { await syncWorkspace(); } catch { /* 同步失败仍回已有登记 */ }
+            }
+            const snapshot = workspace && typeof workspace.list === 'function' ? workspace.list() : null;
+            return ok({
+              items: snapshot && Array.isArray(snapshot.items)
+                ? snapshot.items
+                : roots().map((item) => ({ path: item })),
+              archivedSessionIds: workspace && typeof workspace.archivedSessionIds === 'function' ? workspace.archivedSessionIds() : [],
+              pinnedSessionIds: workspace && typeof workspace.pinnedSessionIds === 'function' ? workspace.pinnedSessionIds() : [],
+            });
+          },
+          // 只读三件：清单、按 id 查、归档/置顶会话 id，都取自已实例化的工作区登记。
+          byId: async (args) => {
+            const workspaceId = String(payloadOf(args).workspaceId || '');
+            const found = workspace && typeof workspace.byId === 'function' ? workspace.byId(workspaceId) : null;
+            if (found && found.ok === true && found.item) return ok(found.item);
+            return fail('not-found', `工作区不存在: ${workspaceId}`);
+          },
+          archivedSessionIds: async () => ok(
+            workspace && typeof workspace.archivedSessionIds === 'function' ? workspace.archivedSessionIds() : [],
+          ),
+          pinnedSessionIds: async () => ok(
+            workspace && typeof workspace.pinnedSessionIds === 'function' ? workspace.pinnedSessionIds() : [],
+          ),
+        };
+        const readOnlyNames = new Set(['byId', 'archivedSessionIds', 'pinnedSessionIds']);
+        if (workspaceBridge && typeof workspaceBridge === 'object') {
+          return new Proxy(base, {
+            get(target, method) {
+              if (readOnlyNames.has(method)) return target[method];
+              const fn = workspaceBridge[method];
+              if (typeof fn === 'function') {
+                const callBridge = bridged('workspace', method, fn.bind(workspaceBridge));
+                if (method === 'list') {
+                  // bridge 盖掉了 base.list 里的同步：列清单前先补一次 ACP 项目根登记，
+                  // 同步失败只记过、仍回已有登记，不让整个工作区列表跟着挂掉。
+                  return async (...args) => {
+                    if (typeof syncWorkspace === 'function') {
+                      try { await syncWorkspace(); } catch { /* 同步失败仍回已有登记 */ }
+                    }
+                    return callBridge(...args);
+                  };
+                }
+                return callBridge;
+              }
+              if (typeof target[method] === 'function') return target[method];
+              return unavailable('workspace', method);
+            },
+          });
+        }
+        // 写操作不能由手机触发；但缺方法必须结构化返回，不能让插件调到 undefined 变成 500。
+        return new Proxy(base, {
+          get(target, method) {
+            if (typeof target[method] === 'function') return target[method];
+            return unavailable('workspace', method);
+          },
+        });
+      }
+      if (namespace === 'host') {
+        return new Proxy({}, {
+          get(__, method) {
+            const fn = workspaceBridge && (method === 'listDirectory' || method === 'createDirectory')
+              ? workspaceBridge[method]
+              : null;
+            if (typeof fn === 'function') {
+              // bridge 的 createDirectory 回路径字符串，与网关 directoryPicker 一致；
+              // apiProxy.host 这条老协议按移动路由契约回 { path }。
+              const shape = method === 'createDirectory' ? (value) => ({ path: value }) : null;
+              return bridged('host', method, fn.bind(workspaceBridge), shape);
+            }
+            return unavailable('host', method);
+          },
+        });
+      }
+      if (namespace === 'llm') {
+        return {
+          providers: async () => ok(catalog ? catalog.providers() : { providers: [] }),
+          models: async () => {
+            const value = catalog ? catalog.models() : { groups: [] };
+            return ok({
+              ok: true,
+              groups: (Array.isArray(value.groups) ? value.groups : []).map((group) => ({
+                ...group,
+                id: group.id || group.provider,
+                name: group.name || group.displayName,
+              })),
+              ...(value.revision === undefined ? {} : { revision: value.revision }),
+            });
+          },
+        };
+      }
+      if (namespace === 'events') {
+        const source = eventSource || (sessions && typeof sessions.subscribe === 'function' ? sessions : null);
+        return {
+          mux: (args, requestSignal) => muxFrames(args, requestSignal, source, interactionBroker),
+          host: (__args, requestSignal) => hostFrames(requestSignal, workspace),
+        };
+      }
+      return new Proxy({}, {
+        get(__, method) {
+          return unavailable(String(namespace), method);
+        },
+      });
+    },
+  });
+}
+
+async function create({ dir, pkg, shell, id }) {
+  const stamp = `${Date.now()}-${Math.random()}`;
+  const services = shell.services || (shell.services = {});
+  const dataDir = process.env.DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh-desktop');
+  const acp = services.acpClient || null;
+  // 语音识别服务跟桌面壳同生命周期，换代不重建；未配置时插件会如实回不可用。
+  const speechToText = services.speechToText || (services.speechToText = createSpeechToText({
+    packageDir: dir,
+    configPath: path.join(dataDir, 'voice.json'),
+    logger: shell.logger || console,
+  }));
+  // 服务跨代复用，但 provider 必须跟着当前包目录走。
+  if (typeof speechToText.setPackageDir === 'function') speechToText.setPackageDir(dir);
+
+  const historyStore = services.historyStore || (services.historyStore = createHistoryStore({ dir: path.join(dataDir, 'history') }));
+  const imageStore = services.imageStore || (services.imageStore = createDesktopImageStore({ dir: path.join(dataDir, 'images') }));
+  const modelCatalog = services.modelCatalog || (services.modelCatalog = createModelCatalog({
+    configPath: path.join(dataDir, 'model-catalog.json'),
+    acp,
+  }));
+  // 定时任务与网页版入口跟桌面壳同生命周期，换代只复用同一实例。
+  const scheduleService = services.schedule || (services.schedule = createDesktopScheduleService({
+    configPath: path.join(dataDir, 'schedule.json'),
+  }));
+  const hostWebService = services.hostWeb || (services.hostWeb = createHostWebService({}));
+  const registry = services.desktopWorkspaceRegistry || (services.desktopWorkspaceRegistry = createWorkspaceRegistry({
+    configPath: path.join(dataDir, 'workspaces.json'),
+    initialRoots: [process.cwd()],
+  }));
+  if (!services.workspaceRegistry) {
+    services.workspaceRegistry = {
+      list: () => registry.list().items.map((item) => ({ id: item.workspaceId, ...item })),
+      byId: (workspaceId) => registry.byId(String(workspaceId || '')),
+      roots: () => registry.roots(),
+      get archivedSessionIds() { return registry.archivedSessionIds(); },
+      get pinnedSessionIds() { return registry.pinnedSessionIds(); },
+    };
+  }
+  const pluginInventory = services.pluginInventory || (services.pluginInventory = createPluginInventory({
+    configPath: path.join(dataDir, 'plugins.json'),
+    packagesDir: path.resolve(process.cwd(), '.dsh-desktop', 'packages'),
+  }));
+  // 网关可能在镜像建好之前创建；先给它一张可变会话表，镜像就绪后再填进去。
+  const gatewaySessions = services.gatewaySessions || {};
+  if (!services.typertGateway) {
+    services.typertGateway = createGatewayShim(pluginInventory, gatewaySessions, null, () => directoryPicker);
+  }
+  const hostCapabilities = services.hostCapabilities || (services.hostCapabilities = createHostCapabilities({
+    workspaceRegistry: services.workspaceRegistry,
+    modelCatalog,
+    pluginInventory,
+    imageStore,
+    typertGateway: services.typertGateway,
+    llm: services.llm,
+    schedule: scheduleService,
+  }));
+
+  // 工作区写桥接是可选模块：没装上时下面所有写动词都走结构化的 backend-unavailable。
+  let workspaceBridge = null;
+  try {
+    const { createWorkspaceBridge } = require('./workspace-bridge.js');
+    if (typeof createWorkspaceBridge === 'function') workspaceBridge = createWorkspaceBridge({ registry });
+  } catch {
+    // 模块还没落盘，保留只读能力即可，不能调到 undefined。
+  }
+
+  // 目录浏览与建子目录门面：路径校验与落盘形状全交给 bridge，与插件自带 browse 对齐。
+  const directoryPicker = workspaceBridge && typeof workspaceBridge.listDirectory === 'function'
+    ? {
+        capability: () => ({ kind: 'browse' }),
+        list: (payload) => workspaceBridge.listDirectory(payload),
+        createDirectory: (payload) => workspaceBridge.createDirectory(payload),
+      }
+    : null;
+  services.directoryPicker = directoryPicker;
+  if (typeof hostCapabilities.setService === 'function') {
+    hostCapabilities.setService('directoryPicker', directoryPicker);
+  }
+
+  // 配对模块必须在任何插件模块加载之前设好数据目录：凭据库的路径在模块加载时定死。
+  let pairing = null;
+  try {
+    const pairingModule = require('./dsh-pairing.js');
+    pairingModule.prepareDataDir(dataDir);
+    pairing = pairingModule.loadRuntime({ dir });
+    const state = pairing.core.loadState();
+    // 局域网端口只在桌面自己分配了（≥1024）时采纳；插件宿主接管后这一格归插件的 sidecar，
+    // 不能再把 0 写进状态——插件侧对 <1024 的端口直接拒收，局域网就永远起不来。
+    const envLanPort = Number(process.env.DSH_DESKTOP_LAN_PORT || 0) || 0;
+    if (envLanPort >= 1024) state.lanPort = envLanPort;
+    // 一台电脑对外多台设备：手机看到的名字就是槽位名，不是机器主机名。
+    if (process.env.DSH_DESKTOP_DEVICE_NAME) state.name = process.env.DSH_DESKTOP_DEVICE_NAME;
+    // 插件宿主接管网络时，启用状态归插件（sidecar / 隧道都由它起）；旧适配层那条自己开
+    // 局域网桥的老路才需要把它按下去，否则重启后远程控制会被无端关掉。
+    if (process.env.DSH_DESKTOP_PLUGIN_HOST !== '1') state.enabled = false;
+    pairing.state = state;
+    if (!services.pairingManager) {
+      const { createPairingManager } = require('./pairing-manager.js');
+      services.pairingManager = createPairingManager({
+        runtime: pairing,
+        state,
+        credentials: pairing.credentials,
+        core: pairing.core,
+        logger: shell.logger || console,
+      });
+    }
+  } catch (error) {
+    process.stderr.write(`桌面端配对能力未装载: ${error.message}\n`);
+  }
+
+  const { registerMobileRoutes } = await import(
+    `${pathToFileURL(path.join(dir, 'lib', 'routes', 'mobile-api.js')).href}?v=${stamp}`
+  );
+  const { createGuarded } = await import(
+    `${pathToFileURL(path.join(dir, 'lib', 'mobile', 'guarded.js')).href}?v=${stamp}`
+  );
+  const { authOutcome } = await import(
+    `${pathToFileURL(path.join(dir, 'lib', 'mobile', 'auth.js')).href}?v=${stamp}`
+  );
+
+  const interactionBroker = services.interactionBroker || null;
+  const mirror = acp ? createSessionMirror(acp, historyStore, modelCatalog, imageStore, registry, interactionBroker) : null;
+  if (mirror) {
+    const originalRoots = mirror.roots.bind(mirror);
+    mirror.roots = () => [...new Set([...registry.roots(), ...originalRoots()])];
+    services.sessionMirror = mirror;
+    Object.assign(gatewaySessions, mirror);
+    if (interactionBroker && typeof interactionBroker.setPublisher === 'function') {
+      interactionBroker.setPublisher((sessionId, frame) => mirror.publishExternal(sessionId, frame));
+    }
+    services.settleApproval = (rpcId, optionId) => mirror.settleApproval(rpcId, optionId);
+    if (typeof mirror.setApprovalSettledListener === 'function') {
+      mirror.setApprovalSettledListener((rpcId) => {
+        if (typeof services.clearApproval === 'function') services.clearApproval(rpcId);
+      });
+    }
+  }
+  // 厂商适配器→核心的通用交互请求。中间层负责挂起与补卡，这里只做 ACP 回包。
+  const interactionIds = new Map();
+  const onAcpInteraction = (request) => {
+    const respond = request && typeof request.respond === 'function' ? request.respond : null;
+    if (!respond) return;
+    const sessionId = String(request.sessionId || '');
+    const questions = Array.isArray(request.questions) ? request.questions : [];
+    if (!interactionBroker || !sessionId || questions.length === 0) {
+      respond({ outcome: 'declined', reason: 'unsupported' });
+      return;
+    }
+    const acpId = String(request.id ?? '');
+    const promise = interactionBroker.ask({
+      sessionId,
+      questions,
+      timeoutMs: Number(request.timeoutMs) || 0,
+    });
+    if (acpId) interactionIds.set(acpId, promise.rpcId);
+    promise.then((result) => {
+      if (acpId) interactionIds.delete(acpId);
+      if (result.outcome === 'answered') {
+        respond({ outcome: 'submitted', values: interactionValues(result.answers) });
+      } else {
+        respond({
+          outcome: result.outcome,
+          ...(result.reason ? { reason: result.reason } : {}),
+        });
+      }
+    }, () => {
+      if (acpId) interactionIds.delete(acpId);
+      respond({ outcome: 'declined', reason: 'failed' });
+    });
+  };
+  const onAcpInteractionCancelled = (event) => {
+    if (!event || event.id == null) return;
+    const rpcId = interactionIds.get(String(event.id));
+    if (rpcId) interactionBroker.cancel(rpcId);
+  };
+  const onAcpExit = () => {
+    if (interactionBroker && typeof interactionBroker.cancelAll === 'function') {
+      interactionBroker.cancelAll('disconnected');
+    }
+  };
+  if (acp && typeof acp.on === 'function') {
+    acp.on('interaction', onAcpInteraction);
+    acp.on('interaction-cancelled', onAcpInteractionCancelled);
+    acp.on('exit', onAcpExit);
+  }
+  // 执行器挂在跨代复用的 schedule 实例上：换代只刷新这里的注入，不重建目录或定时器。
+  startScheduleExecutor(scheduleService, { acp, mirror, registry });
+  const ctx = {
+    get: (name) => hostCapabilities.get(name) || services[name] || null,
+    speechToText,
+    logger: shell.logger || console,
+    webServer: {
+      port: Number(process.env.DSH_DESKTOP_PORT || 0) || 0,
+      host: '127.0.0.1',
+      register() {},
+      registerUpgrade() {},
+    },
+    apiProxy: createApiProxy(
+      mirror,
+      mirror ? () => mirror.roots() : registry.roots,
+      modelCatalog,
+      registry,
+      workspaceBridge,
+      mirror,
+      () => syncAcpProjects(acp, registry, { refresh: true }),
+      interactionBroker,
+    ),
+  };
+  services.apiProxy = ctx.apiProxy;
+  // 升级请求发生在注册之后，给外壳留一个“当前代上下文”的取值口，换代后自然指向新代。
+  services.currentContext = ctx;
+  // 预览/mux/语音升级流由核心服务的单例提供；这里只发布它需要的本机依赖。
+  const presented = (req) => {
+    const header = req && req.headers && req.headers['x-dsh-device-credential'];
+    if (typeof header === 'string' && header.trim()) return header.trim();
+    const auth = req && req.headers && req.headers.authorization ? String(req.headers.authorization) : '';
+    return auth.replace(/^Bearer\s+/i, '').trim();
+  };
+  const upgradeOutcome = (req) => {
+    const outcome = authOutcome(req);
+    if (outcome && outcome.record) req.__dshRecord = outcome.record;
+    return outcome;
+  };
+  let upgradePermission = null;
+  let permModule = null;
+  try {
+    permModule = await import(
+      `${pathToFileURL(path.join(dir, 'lib', 'mobile', 'permissions.js')).href}?v=${stamp}`
+    );
+    if (pairing && typeof permModule.createUpgradePermission === 'function') {
+      upgradePermission = permModule.createUpgradePermission({
+        credentials: pairing.credentials,
+        instanceId: pairing.state.instanceId,
+        presentedCredential: presented,
+      });
+    }
+  } catch { /* 权限模块缺失时升级流仍会明确失败，不影响普通会话 */ }
+  services.upgradeDeps = {
+    authorized: (req) => upgradeOutcome(req).ok === true,
+    recordOf: (req) => upgradeOutcome(req).record || null,
+    protectedPorts: () => [
+      Number(process.env.DSH_DESKTOP_PORT || 0) || 0,
+      Number(process.env.DSH_DESKTOP_LAN_PORT || 0) || 0,
+    ].filter(Boolean),
+    ownWebPort: () => Number(process.env.DSH_DESKTOP_PORT || 0) || 0,
+    ownWebHost: () => '127.0.0.1',
+    instanceId: pairing ? pairing.state.instanceId : '',
+    credentials: pairing ? pairing.credentials : null,
+    speechToText,
+    permission: upgradePermission,
+    resolvePermission: permModule ? permModule.resolvePermission : null,
+    hasPermission: permModule ? permModule.hasPermission : null,
+  };
+
+  const routes = [];
+  const upgrades = [];
+  const deps = {
+    registerRoute: (route) => {
+      routes.push(route.path);
+      if (typeof shell.registerGenerationRoute === 'function') {
+        shell.registerGenerationRoute(id, {
+          ...route,
+          handler: (req, res) => route.handler(req, res),
+        });
+      }
+    },
+    registerUpgradeRoute: (route) => {
+      upgrades.push(route.path);
+      if (typeof shell.registerGenerationUpgrade === 'function') {
+        shell.registerGenerationUpgrade(id, route);
+      }
+    },
+    guarded: createGuarded(ctx, authOutcome, null, pairing ? pairing.guardedExtras(pairing, pairing.state, pairing.credentials) : {}),
+    state: pairing ? pairing.state : { enabled: false, relayUrl: null, instanceId: '', pairingCode: '', pairingTicket: '', pairingPolicy: 'code' },
+    hostMetadata: () => ({}),
+    getSidecarSnapshot: () => ({}),
+    safeLanCandidates: pairing ? pairing.lanCandidates : () => [],
+    safeIpv6Candidates: pairing ? pairing.ipv6Candidates : () => [],
+    lanPortInUse: () => Number(process.env.DSH_DESKTOP_LAN_PORT || 0) || 0,
+    // 预览升级由核心服务的单例提供；这里只做委托，换代不会摘掉已建立的流。
+    preview: {
+      handleUpgrade: (req, socket, head) => {
+        const servicesRef = shell.services || {};
+        const upgrade = servicesRef.hostUpgrades;
+        if (upgrade && upgrade.preview && typeof upgrade.preview.handleUpgrade === 'function') {
+          return upgrade.preview.handleUpgrade(req, socket, head);
+        }
+        socket.end('HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      },
+    },
+    hostWeb: hostWebService.handle,
+    muxOwnedByShell: true,
+    getVoiceContext: () => ctx,
+  };
+
+  registerMobileRoutes(pairing ? pairing.buildMobileDeps(deps, pairing, pairing.state) : deps);
+
+  return {
+    version: String(pkg.version || '0.0.0'),
+    async health() {
+      return {
+        ok: true,
+        plugin: pkg.name,
+        version: pkg.version,
+        routes: routes.length,
+        upgrades: upgrades.length,
+        acp: Boolean(acp),
+      };
+    },
+    async dispose() {
+      if (acp && typeof acp.off === 'function') {
+        acp.off('interaction', onAcpInteraction);
+        acp.off('interaction-cancelled', onAcpInteractionCancelled);
+        acp.off('exit', onAcpExit);
+      }
+      if (mirror) mirror.dispose();
+      stopScheduleExecutor(scheduleService);
+      if (typeof shell.unregisterGeneration === 'function') shell.unregisterGeneration(id);
+    },
+  };
+}
+
+module.exports = { create, createSessionMirror, createApiProxy, startScheduleExecutor, stopScheduleExecutor };

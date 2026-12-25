@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 2026-12-18：macOS 权限说明。系统弹窗必须有一次，但要说清楚为什么；
+     本地网络与局域网发现（bonjour）在启动时就会用到，不能等用户操作到一半才弹。 -->
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>用于让手机在同一局域网里发现并连接这台电脑。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_dsh-mobile._tcp</string>
+  </array>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>用于读取你放在外接磁盘上的项目与会话文件。</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>用于读取你放在网络卷上的项目与会话文件。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>用于读取桌面上的项目文件。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>用于读取文稿目录里的项目文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>用于读取下载目录里的文件。</string>
+</dict>
+</plist>

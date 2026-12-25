@@ -1,0 +1,902 @@
+[
+  {
+    "id": "agy",
+    "name": "Antigravity CLI",
+    "icon": "antigravity-color",
+    "bin": "agy",
+    "files": []
+  },
+  {
+    "id": "aionui",
+    "name": "AionUi",
+    "icon": "aionui",
+    "files": []
+  },
+  {
+    "id": "air",
+    "name": "JetBrains Air",
+    "icon": "air",
+    "bin": "",
+    "files": [
+      "Library/Application Support/JetBrains/Air",
+      ".config/JetBrains/Air"
+    ]
+  },
+  {
+    "id": "air-ide",
+    "name": "Air (JetBrains IDEs)",
+    "icon": "air",
+    "bin": "",
+    "files": [
+      ".jetbrains/acp.json"
+    ]
+  },
+  {
+    "id": "alma",
+    "name": "Alma",
+    "icon": "alma",
+    "bin": "",
+    "files": [
+      ".local/share/alma"
+    ]
+  },
+  {
+    "id": "ante",
+    "name": "Ante",
+    "icon": "generic",
+    "bin": "ante",
+    "files": [
+      ".ante/catalog.json"
+    ]
+  },
+  {
+    "id": "antigravity",
+    "name": "Antigravity",
+    "icon": "antigravity-color",
+    "files": []
+  },
+  {
+    "id": "aside",
+    "name": "Aside",
+    "icon": "aside",
+    "bin": "aside",
+    "files": [
+      ".aside/u/0/settings.json"
+    ]
+  },
+  {
+    "id": "astrbot",
+    "name": "AstrBot",
+    "icon": "astrbot",
+    "bin": "astrbot",
+    "files": [
+      ".astrbot"
+    ]
+  },
+  {
+    "id": "atomcode",
+    "name": "AtomCode",
+    "icon": "atomcode",
+    "bin": "atomcode",
+    "files": [
+      ".atomcode/config.toml"
+    ]
+  },
+  {
+    "id": "avibe",
+    "name": "Avibe",
+    "icon": "avibe",
+    "bin": "",
+    "files": [
+      ".avibe/config/config.json",
+      ".vibe_remote"
+    ]
+  },
+  {
+    "id": "bub",
+    "name": "Bub",
+    "icon": "bub",
+    "bin": "",
+    "files": [
+      ".bub"
+    ]
+  },
+  {
+    "id": "cherrystudio",
+    "name": "Cherry Studio",
+    "icon": "cherrystudio-color",
+    "files": []
+  },
+  {
+    "id": "cindy",
+    "name": "Cindy",
+    "icon": "cindy",
+    "files": []
+  },
+  {
+    "id": "claude",
+    "name": "Claude Code",
+    "icon": "claudecode-color",
+    "bin": "claude",
+    "files": [
+      ".claude/settings.json"
+    ]
+  },
+  {
+    "id": "claude-desktop",
+    "name": "Claude Desktop",
+    "icon": "claude-color",
+    "bin": "",
+    "files": [
+      ".config"
+    ]
+  },
+  {
+    "id": "claudecodehaha",
+    "name": "cc-haha (Claude Code Haha)",
+    "icon": "cc-haha",
+    "bin": "",
+    "files": [
+      ".claude"
+    ]
+  },
+  {
+    "id": "cline",
+    "name": "Cline",
+    "icon": "cline",
+    "bin": "cline",
+    "files": [
+      ".cline/data/settings/providers.json"
+    ]
+  },
+  {
+    "id": "codebuddy",
+    "name": "CodeBuddy",
+    "icon": "codebuddy-color",
+    "bin": "codebuddy",
+    "files": [
+      ".codebuddy/models.json"
+    ]
+  },
+  {
+    "id": "codex",
+    "name": "Codex",
+    "icon": "codex-color",
+    "bin": "codex",
+    "files": [
+      ".codex/config.toml"
+    ]
+  },
+  {
+    "id": "commandcode",
+    "name": "Command Code",
+    "icon": "commandcode",
+    "bin": "command-code",
+    "files": [
+      ".commandcode/settings.json"
+    ]
+  },
+  {
+    "id": "copilot",
+    "name": "Copilot CLI",
+    "icon": "githubcopilot",
+    "bin": "copilot",
+    "files": [
+      ".copilot/settings.json"
+    ]
+  },
+  {
+    "id": "copilot-app",
+    "name": "GitHub Copilot",
+    "icon": "copilot-app",
+    "bin": "",
+    "files": [
+      ".copilot"
+    ]
+  },
+  {
+    "id": "craft-agents",
+    "name": "Craft Agents",
+    "icon": "craft-agents-color",
+    "bin": "",
+    "files": [
+      ".craft-agent/config.json"
+    ]
+  },
+  {
+    "id": "crush",
+    "name": "Crush",
+    "icon": "crush",
+    "bin": "crush",
+    "files": [
+      ".config/crush/crush.json"
+    ]
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor CLI",
+    "icon": "cursor",
+    "bin": "cursor-agent",
+    "files": [
+      ".cursor/cli-config.json"
+    ]
+  },
+  {
+    "id": "deeptutor",
+    "name": "DeepTutor",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".config"
+    ]
+  },
+  {
+    "id": "devecocode",
+    "name": "DevEco Code",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".config/deveco/deveco.json",
+      ".config/deveco/deveco.jsonc"
+    ]
+  },
+  {
+    "id": "devin",
+    "name": "Devin",
+    "icon": "devin",
+    "bin": "devin",
+    "files": [
+      ".config/devin/config.json"
+    ]
+  },
+  {
+    "id": "dim",
+    "name": "Dim",
+    "icon": "dim-color",
+    "bin": "dima",
+    "files": []
+  },
+  {
+    "id": "droid",
+    "name": "Droid",
+    "icon": "factory",
+    "bin": "droid",
+    "files": [
+      ".factory/settings.json"
+    ]
+  },
+  {
+    "id": "dsh",
+    "name": "DeepSeek Harness",
+    "icon": "deepseek-color",
+    "bin": "",
+    "files": [
+      ".dsh/.env",
+      ".dsh/.credentials.yaml",
+      ".dsh/config.yaml"
+    ]
+  },
+  {
+    "id": "empryo",
+    "name": "Empryo",
+    "icon": "empryo-color",
+    "bin": "empryo",
+    "files": [
+      ".empryo/config.json"
+    ]
+  },
+  {
+    "id": "feynman",
+    "name": "Feynman",
+    "icon": "feynman",
+    "bin": "",
+    "files": [
+      ".feynman/agent/settings.json"
+    ]
+  },
+  {
+    "id": "fx",
+    "name": "fx",
+    "icon": "fx",
+    "bin": "",
+    "files": [
+      ".fx/settings.json"
+    ]
+  },
+  {
+    "id": "gemini",
+    "name": "Gemini CLI",
+    "icon": "geminicli-color",
+    "bin": "gemini",
+    "files": [
+      ".gemini/settings.json",
+      ".gemini/.env"
+    ]
+  },
+  {
+    "id": "goose",
+    "name": "Goose",
+    "icon": "goose",
+    "bin": "goose",
+    "files": [
+      ".config/goose/config.yaml"
+    ]
+  },
+  {
+    "id": "grok-app",
+    "name": "Grok App",
+    "icon": "grok",
+    "bin": "",
+    "files": [
+      "Library/Application Support/com.grokapp.grok-app",
+      ".grok-app"
+    ]
+  },
+  {
+    "id": "grokbuildcli",
+    "name": "Grok Build CLI",
+    "icon": "grok",
+    "bin": "",
+    "files": [
+      ".grok/config.toml"
+    ]
+  },
+  {
+    "id": "hanako",
+    "name": "OpenHanako",
+    "icon": "hanako",
+    "bin": "",
+    "files": [
+      ".hanako/provider-catalog.json"
+    ]
+  },
+  {
+    "id": "hermes",
+    "name": "Hermes Agent",
+    "icon": "hermes",
+    "bin": "hermes",
+    "files": [
+      ".hermes/config.yaml"
+    ]
+  },
+  {
+    "id": "infinitary",
+    "name": "Infinitary",
+    "icon": "infinitary-color",
+    "files": []
+  },
+  {
+    "id": "jcode",
+    "name": "jcode",
+    "icon": "jcode",
+    "bin": "jcode",
+    "files": [
+      ".jcode"
+    ]
+  },
+  {
+    "id": "jetbrains",
+    "name": "Copilot (JetBrains)",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".config/github-copilot"
+    ]
+  },
+  {
+    "id": "juggler",
+    "name": "Juggler",
+    "icon": "juggler",
+    "bin": "",
+    "files": [
+      ".juggler",
+      ".config/juggler"
+    ]
+  },
+  {
+    "id": "kigi",
+    "name": "Kigi",
+    "icon": "kigi",
+    "bin": "",
+    "files": [
+      ".kigi/config.toml"
+    ]
+  },
+  {
+    "id": "kimi",
+    "name": "Kimi Code",
+    "icon": "kimi",
+    "bin": "kimi",
+    "files": [
+      ".kimi/config.toml"
+    ]
+  },
+  {
+    "id": "kirocrew",
+    "name": "Kiro Crew",
+    "icon": "generic",
+    "bin": "",
+    "files": [
+      ".kiro/crew/config.json"
+    ]
+  },
+  {
+    "id": "kun",
+    "name": "Kun",
+    "icon": "kun",
+    "bin": "",
+    "files": [
+      ".kun/data/model-connections.v2.json"
+    ]
+  },
+  {
+    "id": "liveagent",
+    "name": "LiveAgent",
+    "icon": "liveagent-color",
+    "bin": "",
+    "files": [
+      ".liveagent/data-dir.json",
+      ".liveagent"
+    ]
+  },
+  {
+    "id": "lody",
+    "name": "Lody",
+    "icon": "lody",
+    "bin": "",
+    "files": []
+  },
+  {
+    "id": "magpie",
+    "name": "magpie",
+    "icon": "magpie",
+    "files": []
+  },
+  {
+    "id": "mimocode",
+    "name": "MiMo Code",
+    "icon": "mimocode",
+    "bin": "",
+    "files": [
+      ".config/mimocode/mimocode.json",
+      ".config/mimocode/mimocode.jsonc"
+    ]
+  },
+  {
+    "id": "minimax-code",
+    "name": "MiniMax Code",
+    "icon": "minimax-color",
+    "bin": "mcode",
+    "files": [
+      ".minimax/config.yaml"
+    ]
+  },
+  {
+    "id": "miniq",
+    "name": "miniQ",
+    "icon": "miniq-color",
+    "bin": "miniq",
+    "files": [
+      ".local/share/miniq/settings.json"
+    ]
+  },
+  {
+    "id": "mistralvibe",
+    "name": "Mistral Vibe",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".vibe"
+    ]
+  },
+  {
+    "id": "morph",
+    "name": "Mister Morph",
+    "icon": "mistermorph-color",
+    "bin": "",
+    "files": [
+      ".morph/config.yaml"
+    ]
+  },
+  {
+    "id": "mothx",
+    "name": "MothX",
+    "icon": "mothx",
+    "bin": "mothx",
+    "files": [
+      ".mothx/settings.json"
+    ]
+  },
+  {
+    "id": "muse",
+    "name": "Muse Code",
+    "icon": "meta-color",
+    "bin": "muse",
+    "files": [
+      ".mu/agent/settings.json",
+      ".kyrn/agent",
+      ".mu"
+    ]
+  },
+  {
+    "id": "nanobot",
+    "name": "nanobot",
+    "icon": "nanobot-color",
+    "bin": "",
+    "files": [
+      ".nanobot/config.json"
+    ]
+  },
+  {
+    "id": "newmax",
+    "name": "NewMax",
+    "icon": "generic",
+    "bin": "",
+    "files": [
+      ".newmax"
+    ]
+  },
+  {
+    "id": "nextaitranslator",
+    "name": "NextAI Translator",
+    "icon": "nextai-translator",
+    "bin": "",
+    "files": [
+      ".config"
+    ]
+  },
+  {
+    "id": "nowledge-mem",
+    "name": "Nowledge Mem",
+    "icon": "nowledge-mem",
+    "bin": "",
+    "files": [
+      "Library/Application Support/co.nowledge.mem.desktop"
+    ]
+  },
+  {
+    "id": "obsidian",
+    "name": "Obsidian",
+    "icon": "obsidian",
+    "bin": "",
+    "files": [
+      "Library/Application Support/obsidian"
+    ]
+  },
+  {
+    "id": "oi",
+    "name": "oi",
+    "icon": "oi",
+    "bin": "",
+    "files": [
+      ".config/oi"
+    ]
+  },
+  {
+    "id": "omoai",
+    "name": "OmO (omo-ai)",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".omo/agent/settings.json"
+    ]
+  },
+  {
+    "id": "omp",
+    "name": "omp",
+    "icon": "omp",
+    "bin": "omp",
+    "files": [
+      ".omp/agent/config.yml"
+    ]
+  },
+  {
+    "id": "openbot",
+    "name": "OpenBot",
+    "icon": "openbot",
+    "bin": "",
+    "files": [
+      ".config"
+    ]
+  },
+  {
+    "id": "openchamber",
+    "name": "OpenChamber",
+    "icon": "openchamber",
+    "bin": "openchamber",
+    "files": [
+      ".config/openchamber/preferences.json"
+    ]
+  },
+  {
+    "id": "openclaw",
+    "name": "OpenClaw",
+    "icon": "openclaw",
+    "bin": "openclaw",
+    "files": [
+      ".openclaw",
+      ".openclaw-<profile>"
+    ]
+  },
+  {
+    "id": "opencode",
+    "name": "OpenCode",
+    "icon": "opencode",
+    "bin": "",
+    "files": [
+      ".config/opencode/opencode.json",
+      ".config/opencode/opencode.jsonc"
+    ]
+  },
+  {
+    "id": "opencodereview",
+    "name": "Open Code Review",
+    "icon": "open-code-review",
+    "bin": "",
+    "files": [
+      ".opencodereview/config.json"
+    ]
+  },
+  {
+    "id": "openmausbot",
+    "name": "OpenMausBot",
+    "icon": "openmausbot-color",
+    "bin": "",
+    "files": [
+      ".openmausbot/config.json"
+    ]
+  },
+  {
+    "id": "openpencil",
+    "name": "OpenPencil",
+    "icon": "generic",
+    "bin": "",
+    "files": [
+      ".config"
+    ]
+  },
+  {
+    "id": "orca",
+    "name": "Orca",
+    "icon": "orca",
+    "files": []
+  },
+  {
+    "id": "paimon",
+    "name": "Paimon",
+    "icon": "paimon",
+    "bin": "paimon",
+    "files": [
+      ".config/paimon/config.json"
+    ]
+  },
+  {
+    "id": "paseo",
+    "name": "Paseo",
+    "icon": "paseo",
+    "files": []
+  },
+  {
+    "id": "pencil",
+    "name": "Pencil",
+    "icon": "generic",
+    "files": []
+  },
+  {
+    "id": "penguin",
+    "name": "PenguinHarness",
+    "icon": "penguin-color",
+    "bin": "penguin",
+    "files": [
+      ".penguin/data/default_project/.project_config.toml"
+    ]
+  },
+  {
+    "id": "pi-desktop",
+    "name": "PI-Desktop",
+    "icon": "pi-desktop",
+    "bin": "",
+    "files": [
+      ".pi/agent/settings.json"
+    ]
+  },
+  {
+    "id": "popagent",
+    "name": "PopAgent",
+    "icon": "popagent",
+    "bin": "",
+    "files": []
+  },
+  {
+    "id": "primeagent",
+    "name": "Prime Agent",
+    "icon": "prime-agent",
+    "bin": "",
+    "files": [
+      ".prime/agent/settings.json"
+    ]
+  },
+  {
+    "id": "qodercli",
+    "name": "Qoder (CLI)",
+    "icon": "qoder",
+    "bin": "",
+    "files": [
+      ".qoder/settings.json"
+    ]
+  },
+  {
+    "id": "qodercncli",
+    "name": "Qoder CN (CLI)",
+    "icon": "qoder",
+    "bin": "",
+    "files": [
+      ".qoder-cn/settings.json"
+    ]
+  },
+  {
+    "id": "qwen",
+    "name": "Qwen Code",
+    "icon": "qwen-color",
+    "bin": "qwen",
+    "files": [
+      ".qwen/settings.json"
+    ]
+  },
+  {
+    "id": "qwenpaw",
+    "name": "QwenPaw",
+    "icon": "qwenpaw",
+    "bin": "qwenpaw",
+    "files": [
+      ".qwenpaw/workspaces/<agent>",
+      ".copaw",
+      ".qwenpaw"
+    ]
+  },
+  {
+    "id": "raycast",
+    "name": "Raycast",
+    "icon": "raycast",
+    "bin": "",
+    "files": [
+      ".config/raycast/ai/providers.yaml"
+    ]
+  },
+  {
+    "id": "reasonix",
+    "name": "Reasonix Studio",
+    "icon": "reasonix-color",
+    "bin": "reasonix",
+    "files": []
+  },
+  {
+    "id": "shelley",
+    "name": "Shelley",
+    "icon": "shelley-color",
+    "bin": "shelley",
+    "files": [
+      ".config/shelley/shelley.sock"
+    ]
+  },
+  {
+    "id": "snow",
+    "name": "Snow CLI",
+    "icon": "snow",
+    "bin": "snow",
+    "files": [
+      ".snow/profiles/magpie.json"
+    ]
+  },
+  {
+    "id": "stepcode",
+    "name": "StepCode",
+    "icon": "stepfun",
+    "bin": "step",
+    "files": [
+      ".stepcode/config.toml"
+    ]
+  },
+  {
+    "id": "t3code",
+    "name": "T3 Code",
+    "icon": "t3code",
+    "bin": "",
+    "files": [
+      ".t3/userdata/settings.json"
+    ]
+  },
+  {
+    "id": "tinycast",
+    "name": "Tinycast",
+    "icon": "tinycast",
+    "bin": "",
+    "files": []
+  },
+  {
+    "id": "tuanjiecowork",
+    "name": "Tuanjie Cowork",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".codely/settings.json"
+    ]
+  },
+  {
+    "id": "vscodechat",
+    "name": "VS Code",
+    "icon": "",
+    "bin": "",
+    "files": [
+      "Library/Application Support/Code/User/settings.json",
+      ".config/Code/User"
+    ]
+  },
+  {
+    "id": "vscodeinsiderschat",
+    "name": "VS Code Insiders",
+    "icon": "",
+    "bin": "",
+    "files": []
+  },
+  {
+    "id": "vscodiumchat",
+    "name": "VSCodium",
+    "icon": "",
+    "bin": "",
+    "files": []
+  },
+  {
+    "id": "workbuddy",
+    "name": "WorkBuddy",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".workbuddy/models.json"
+    ]
+  },
+  {
+    "id": "workbuddyai",
+    "name": "WorkBuddy AI",
+    "icon": "",
+    "bin": "",
+    "files": [
+      ".workbuddy-ai/models.json"
+    ]
+  },
+  {
+    "id": "wox",
+    "name": "Wox",
+    "icon": "wox",
+    "bin": "",
+    "files": [
+      ".wox/.userdata.location",
+      ".wox/wox-user"
+    ]
+  },
+  {
+    "id": "zcode",
+    "name": "ZCode",
+    "icon": "zcode",
+    "bin": "",
+    "files": [
+      ".zcode/v2/provider_config.json"
+    ]
+  },
+  {
+    "id": "zed",
+    "name": "Zed",
+    "icon": "zed",
+    "bin": "",
+    "files": [
+      ".config/zed/settings.json"
+    ]
+  },
+  {
+    "id": "zoo-code",
+    "name": "Zoo Code",
+    "icon": "zoo-code",
+    "bin": "",
+    "files": []
+  }
+]

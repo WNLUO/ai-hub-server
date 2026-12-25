@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.dsh-desktop/
+*.log
+src-tauri/resources/
+release/
+*.tsbuildinfo
+pnpm-workspace.yaml

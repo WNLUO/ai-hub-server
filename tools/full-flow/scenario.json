@@ -1,0 +1,17 @@
+{
+  "protocolVersion": 1,
+  "turns": [
+    {
+      "text": "这是全流程测试的第一条确定回复。",
+      "tool": { "title": "读取工作区目录", "kind": "execute" },
+      "permission": true,
+      "deniedText": "审批被拒绝，本轮未执行工具。"
+    },
+    {
+      "text": "这是第二条确定回复，用于验证多轮与会话切换。"
+    },
+    {
+      "text": "这是第三条确定回复。"
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+@import 'tailwindcss';
+@import '@appica/ui-react/styles.css';
+@source '../../node_modules/@appica/ui-react/dist';
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+/* 顶部导航在窄屏横向滚动时不带动整页回弹 */
+.shell-nav-scroll {
+  overscroll-behavior-x: contain;
+}
+
+/* 面板副本用到的滚动条样式，跟插件面板同一份。 */
+.hscroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.hscroll:hover {
+  scrollbar-color: rgba(148, 163, 184, 0.5) transparent;
+}
+.hscroll::-webkit-scrollbar {
+  height: 6px;
+}
+.hscroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.hscroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+.hscroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.5);
+}
+.hvscroll {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.hvscroll:hover {
+  scrollbar-color: rgba(148, 163, 184, 0.5) transparent;
+}
+.hvscroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.hvscroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.hvscroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+.hvscroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.5);
+}
+[data-slot='toast'] {
+  background-color: var(--background);
+  color: var(--foreground);
+  border-color: var(--border-overlay, var(--border));
+  isolation: isolate;
+}
