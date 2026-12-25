@@ -1,0 +1,204 @@
+# 桌面端发版：在本仓跑（标准跑者免费且不限时长），源码、安装包与更新清单都在本仓。
+# 手动触发：Actions → Desktop release → Run workflow。
+#
+# 需要的 Secrets：
+#   TAURI_SIGNING_PRIVATE_KEY   更新包签名私钥
+#   APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY
+#   APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID
+name: Desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（与 tauri.conf.json 一致）
+        required: true
+        default: '0.1.0'
+      channel:
+        description: 渠道
+        type: choice
+        options: [beta, stable]
+        default: beta
+      publish:
+        description: 是否发布到本仓 release
+        type: boolean
+        default: false
+      only:
+        description: 只构建某一个 target（调试用，留空=全部）
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: 规划矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          node -e '
+            const all = [
+              { target: "darwin-aarch64", os: "macos-26", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
+              { target: "darwin-x86_64", os: "macos-15-intel", platform: "darwin", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
+              { target: "windows-x86_64", os: "windows-latest", platform: "win32", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
+              { target: "windows-aarch64", os: "windows-11-arm", platform: "win32", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
+              { target: "linux-x86_64", os: "ubuntu-22.04", platform: "linux", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "appimage,deb" },
+              { target: "linux-aarch64", os: "ubuntu-22.04-arm", platform: "linux", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "appimage,deb" },
+            ];
+            const only = process.env.ONLY || "";
+            const rows = only ? all.filter((row) => row.target === only) : all;
+            if (!rows.length) { console.error("没有这个 target: " + only); process.exit(1); }
+            process.stdout.write("matrix=" + JSON.stringify({ include: rows }) + "\n");
+          ' >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+    steps:
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: 缓存内置运行时与 npm 安装
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.dsh-desktop/build-cache
+            ~/.npm
+          key: desktop-stage-${{ matrix.target }}-${{ hashFiles('scripts/stage-package.mjs', 'package.json') }}
+          restore-keys: |
+            desktop-stage-${{ matrix.target }}-
+
+      - name: 缓存 Rust 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+
+      - name: 安装 Linux 构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf unzip
+
+      - name: 核对版本号
+        run: |
+          node -e "const c=require('./src-tauri/tauri.conf.json'); if(c.version!=='${{ inputs.version }}'){console.error('版本是 '+c.version+'，与输入不一致'); process.exit(1)}"
+
+      - name: 安装桌面端依赖
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: 导入 macOS 签名证书
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p actions "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p actions "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k actions "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+      - name: 打包内置运行时
+        run: node scripts/stage-package.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+
+      - name: 预签内置的原生二进制
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        run: |
+          find src-tauri/resources -type f -print0 \
+            | xargs -0 -P 4 -I % sh -c '
+                if /usr/bin/file -b "$1" | grep -q "Mach-O"; then
+                  /usr/bin/codesign --force --timestamp --options runtime \
+                    --entitlements src-tauri/entitlements.plist \
+                    --sign "$APPLE_SIGNING_IDENTITY" "$1"
+                fi
+              ' _ %
+
+      - name: 构建安装包与更新包
+        working-directory: source
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.triple }}
+        run: |
+          if [ -n "$BUILD_TARGET" ]; then rustup target add "$BUILD_TARGET"; fi
+          # 更新端点固定指向本机服务，渠道是应用内设置，安装包不再区分 beta / stable。
+          pnpm tauri build ${BUILD_TARGET:+--target "$BUILD_TARGET"} --bundles ${{ matrix.bundles }}
+
+      - name: 收集产物
+        run: node scripts/ci-collect.mjs --target ${{ matrix.target }} --version ${{ inputs.version }} --bundle-dir ${{ matrix.bundle_dir }} --out artifacts/${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: artifacts/${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    name: 发布
+    if: inputs.publish && inputs.only == ''
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.channel == 'beta' && 'desktop-beta' || 'desktop-latest' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 合成更新清单
+        run: |
+          node scripts/build-manifest.mjs \
+            --dir artifacts --version "${{ inputs.version }}" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG" \
+            --out artifacts/latest.json
+
+      - name: 建 release 并上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server $TAG" --notes "桌面端更新入口（内容随发版覆盖）"
+          find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber
+          # 固定 tag 只留当前一版：历史安装包已在版本 tag 留档，留在此处只会让每次发版堆出几 GB。
+          find artifacts -type f ! -name 'meta.json' -printf '%f\n' | sort -u > "$RUNNER_TEMP/keep.txt"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
+            | while IFS=$'\t' read -r id name; do
+                grep -Fxq "$name" "$RUNNER_TEMP/keep.txt" || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
+              done
+          gh release view "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server ${{ inputs.version }}" --notes "桌面端 ${{ inputs.version }}"
+          find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --clobber
