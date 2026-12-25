@@ -71,10 +71,10 @@ function localized(text, base, originBase) {
   return originBase ? text.split(originBase).join(base) : text;
 }
 
-function sshOptions(keyFile, knownFile, node) {
+function sshOptions(keyFile, knownFile, node, forScp = false) {
   const args = ['-i', keyFile, '-o', 'StrictHostKeyChecking=yes',
     '-o', `UserKnownHostsFile=${knownFile}`];
-  if (node.port) args.push('-p', String(node.port));
+  if (node.port) args.push(forScp ? '-P' : '-p', String(node.port));
   return args;
 }
 
@@ -158,7 +158,7 @@ async function main() {
         await execFileAsync('npx', ['--yes', 'wrangler', 'r2', 'object', 'put',
           `${BUCKET}/d/server/${name}`, '--file', file, '--remote'], { maxBuffer: 8 * 1024 * 1024 });
       } else {
-        const args = sshOptions(keyFile, knownFile, target.node);
+        const args = sshOptions(keyFile, knownFile, target.node, true);
         await execFileAsync('scp', [...args, file,
           `${target.node.user}@${target.node.host}:${target.node.data}/desktop/server/${name}`],
         { maxBuffer: 8 * 1024 * 1024 });
