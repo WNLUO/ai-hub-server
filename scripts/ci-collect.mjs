@@ -185,11 +185,11 @@ export function packNpmCore({ pluginRoot, outDir, version, target, run = execFil
 function findInstaller({ bundleDir, target, version, outDir, run }) {
   const files = walk(bundleDir)
   if (target.startsWith('darwin')) {
-    const appDir = walkDirs(bundleDir).find((dir) => dir.endsWith('.app'))
-    if (!appDir) throw new Error('没有找到 macOS 的 .app 产物')
-    const name = `AI-HUB-Server-${version}-${target}.zip`
+    const dmg = files.find((file) => file.endsWith('.dmg'))
+    if (!dmg) throw new Error('没有找到 macOS 的 .dmg 产物')
+    const name = `AI-HUB-Server-${version}-${target}.dmg`
     const file = path.join(outDir, name)
-    run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appDir, file])
+    fs.copyFileSync(dmg, file)
     return { name, file, sha256: sha256(file) }
   }
   if (target.startsWith('windows')) {

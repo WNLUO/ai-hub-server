@@ -16,7 +16,7 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD= \
 node scripts/release-desktop.mjs --github --platform
 ```
 
-脚本做三件事：前端构建 → 把 Node 运行时、core、装好依赖的插件装进 `src-tauri/resources` → Tauri 打包并生成更新签名。产物在 `release/`：zip、`.app.tar.gz`、`.sig`、`latest.json`、校验和。
+脚本做三件事：前端构建 → 把 Node 运行时、core、装好依赖的插件装进 `src-tauri/resources` → Tauri 打包并生成更新签名。产物在 `release/`：dmg、`.app.tar.gz`、`.sig`、`latest.json`、校验和。
 
 更新地址默认就是本仓 `desktop-latest` 那个 tag 的下载基址；要换地址时用 `DESKTOP_UPDATE_BASE_URL` 覆盖。脚本把它写进 `latest.json`，也在构建时覆盖 updater 的端点 —— 仓库里的 `tauri.conf.json` 不带任何占位地址，构建出来的包一定指向本次真实地址。上传时确保 `.app.tar.gz` 与 `.sig` 同目录。
 
@@ -24,7 +24,7 @@ node scripts/release-desktop.mjs --github --platform
 
 一次发版产出的东西各去三处，版本号与内容必须是同一份：
 
-1. **本机**：`release/` 里的 zip（安装包）、`AI-HUB-Server-<版本>.app.tar.gz` 与 `.sig`（更新包）、`latest.json`（更新清单）、`checksums.txt`。
+1. **本机**：`release/` 里的 dmg / exe / AppImage（安装包）、`AI-HUB-Server-<版本>.app.tar.gz` 与 `.sig`（更新包）、`latest.json`（更新清单）、`checksums.txt`。
 2. **本仓 Releases**（`WNLUO/ai-hub-server`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
    - `desktop-v<版本>`：zip、tar.gz、sig、latest.json、checksums，留档，不再改动；
    - `desktop-latest`：只留当前一版的更新包、签名、清单、核心包与安装包，每次发版覆盖并清掉旧资产 —— 这是 updater 的固定地址，永远指向最新一版。

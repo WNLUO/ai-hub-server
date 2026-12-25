@@ -48,8 +48,8 @@ jobs:
         run: |
           node -e '
             const all = [
-              { target: "darwin-aarch64", os: "macos-15", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
-              { target: "darwin-x86_64", os: "macos-15-intel", platform: "darwin", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
+              { target: "darwin-aarch64", os: "macos-15", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "dmg,app" },
+              { target: "darwin-x86_64", os: "macos-15-intel", platform: "darwin", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "dmg,app" },
               { target: "windows-x86_64", os: "windows-latest", platform: "win32", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
               { target: "windows-aarch64", os: "windows-11-arm", platform: "win32", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
               { target: "linux-x86_64", os: "ubuntu-22.04", platform: "linux", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "appimage,deb" },
@@ -156,6 +156,24 @@ jobs:
           if [ -n "$BUILD_TARGET" ]; then rustup target add "$BUILD_TARGET"; fi
           # 更新端点固定指向本机服务，渠道是应用内设置，安装包不再区分 beta / stable。
           pnpm tauri build ${BUILD_TARGET:+--target "$BUILD_TARGET"} --bundles ${{ matrix.bundles }}
+
+      - name: 公证并装订 macOS 产物
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)
+          DMG=$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)
+          [ -n "$APP" ] && [ -n "$DMG" ]
+          for FILE in "$APP" "$DMG"; do
+            xcrun notarytool submit "$FILE" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            xcrun stapler staple "$FILE"
+          done
+          # 公证后的 .app 有变化，重打更新包并重新签名，保证自动更新验签通过。
+          TAR=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' -print -quit)
+          rm -f "$TAR" "$TAR.sig"
+          tar -czf "$TAR" -C "$(dirname "$APP")" "$(basename "$APP")"
+          ./node_modules/.bin/tauri signer sign --app-version "${{ inputs.version }}" "$TAR"
 
       - name: 收集产物
         run: node scripts/ci-collect.mjs --target ${{ matrix.target }} --version ${{ inputs.version }} --bundle-dir ${{ matrix.bundle_dir }} --out artifacts/${{ matrix.target }}
