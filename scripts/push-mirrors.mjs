@@ -152,6 +152,18 @@ async function main() {
         `mkdir -p ${target.node.data}/desktop/server`), { maxBuffer: 8 * 1024 * 1024 });
     }
 
+    // 节点磁盘有限，只留本次清单引用的版本；历史包在 GitHub release 留档。
+    const keep = [...new Set(plans.filter((p) => p.target.node).map((p) => p.name))]
+      .sort()
+      .flatMap((name) => ['!', '-name', `'${name}'`])
+      .join(' ');
+    for (const target of TARGETS) {
+      if (!target.node) continue;
+      await execFileAsync('ssh', sshArgs(keyFile, knownFile, target.node,
+        `cd ${target.node.data}/desktop/server && find . -maxdepth 1 -type f \\( -name 'AI-HUB-Server-*' -o -name 'AI-HUB-Core-*' \\) ${keep} -delete`),
+      { maxBuffer: 8 * 1024 * 1024 });
+    }
+
     console.log(`推送 ${plans.length} 个文件到 ${TARGETS.map((t) => t.id).join(', ')}`);
     await pool(plans, 4, async ({ target, name, file }) => {
       if (!target.node) {
