@@ -115,7 +115,6 @@ jobs:
           node -e "const c=require('./src-tauri/tauri.conf.json'); if(c.version!=='${{ inputs.version }}'){console.error('版本是 '+c.version+'，与输入不一致'); process.exit(1)}"
 
       - name: 安装桌面端依赖
-        working-directory: source
         run: pnpm install --frozen-lockfile
 
       - name: 导入 macOS 签名证书
@@ -149,7 +148,6 @@ jobs:
               ' _ %
 
       - name: 构建安装包与更新包
-        working-directory: source
         shell: bash
         env:
           BUILD_TARGET: ${{ matrix.triple }}
