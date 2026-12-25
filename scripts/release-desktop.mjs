@@ -13,7 +13,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { packNpmCore } from './ci-collect.mjs';
 import { mergePlatforms } from './build-manifest.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -154,24 +153,16 @@ const manifestPath = path.join(outDir, 'latest.json');
 fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 fs.writeFileSync(path.join(outDir, 'checksums.txt'), `${sha256}  ${path.basename(zipPath)}\n`);
 
-// 桌面核心服务（随包插件）也单独出一份本平台的核心包与清单：桌面端自动更新核心时只认它。
-const pluginRoot = path.join(desktopRoot, 'src-tauri', 'resources', 'plugin');
+// 完整核心包（Node + core + dist + plugin）：桌面端自动更新只认这份，外壳不再自更新。
+const resourcesDir = path.join(desktopRoot, 'src-tauri', 'resources');
+const pluginRoot = path.join(resourcesDir, 'plugin');
 const corePluginDir = path.join(pluginRoot, 'node_modules', 'dsh-mobile-plugin');
 const coreVersion = String(JSON.parse(fs.readFileSync(path.join(corePluginDir, 'package.json'), 'utf8')).version || '');
 if (!coreVersion) throw new Error('随包核心没有版本号');
 const coreName = `AI-HUB-Core-${coreVersion}-darwin-aarch64.tar.gz`;
 const corePath = path.join(outDir, coreName);
-run('tar', ['-czf', corePath, '-C', pluginRoot, '--exclude', 'node_modules/.bin', 'node_modules']);
+run('tar', ['-czf', corePath, '-C', path.dirname(resourcesDir), '--exclude', 'resources/plugin/node_modules/.bin', 'resources']);
 const coreSha = sh('shasum', ['-a', '256', corePath]).split(/\s+/)[0];
-const npmCore = process.env.DESKTOP_CORE_NPM_READY === '1'
-  ? packNpmCore({
-    pluginRoot,
-    outDir,
-    version: coreVersion,
-    target: 'darwin-aarch64',
-    run: (program, argv) => execFileSync(program, argv, { cwd: desktopRoot }),
-  })
-  : null;
 const coreUrl = `${baseUrl}/${coreName}`;
 const coreManifest = {
   version: coreVersion,
@@ -181,7 +172,7 @@ const coreManifest = {
     'darwin-aarch64': {
       url: coreUrl,
       sha256: coreSha,
-      sources: [{ url: coreUrl, sha256: coreSha }, ...(npmCore ? [{ url: npmCore.url, sha256: npmCore.sha256 }] : [])],
+      sources: [{ url: coreUrl, sha256: coreSha }],
     },
   },
 };
@@ -192,7 +183,7 @@ if (github) {
   const tag = `desktop-v${version}`;
   const repoArgs = releaseRepo ? ['-R', releaseRepo] : [];
   run('gh', ['release', 'create', tag, zipPath, path.join(outDir, 'latest.json'),
-    path.join(outDir, tarName), path.join(outDir, sigName), corePath, ...(npmCore ? [path.join(outDir, npmCore.name)] : []), coreManifestPath, ...repoArgs,
+    path.join(outDir, tarName), path.join(outDir, sigName), corePath, coreManifestPath, ...repoArgs,
     '--title', `AI-HUB Server ${version}`, '--notes', `桌面端 ${version}`]);
   // 固定 tag 里只放更新要用的三件（tar.gz、sig、latest.json），git 版本的安装包留在版本 tag。
   let hasLatestTag = false;
@@ -227,7 +218,7 @@ if (github) {
     }
   }
   run('gh', ['release', 'upload', latestTag, path.join(outDir, tarName), path.join(outDir, sigName),
-    path.join(outDir, 'latest.json'), corePath, ...(npmCore ? [path.join(outDir, npmCore.name)] : []), coreManifestPath, '--clobber', ...repoArgs]);
+    path.join(outDir, 'latest.json'), corePath, coreManifestPath, '--clobber', ...repoArgs]);
 }
 
 if (platformSync) {

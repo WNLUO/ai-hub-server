@@ -1,10 +1,11 @@
-<!-- 2026-12-24：桌面端分发与更新说明。外壳自更新与内置服务更新是两条线，别混。 -->
+<!-- 2026-12-25：外壳只装一次、永久常驻；后续发版只发完整核心包，静默换代。 -->
 # 桌面端分发与更新
 
-两条更新线，分开做：
+用户只装一次：从 0.1.16 起外壳不再自更新、不重启，只按数据目录指针启动核心子进程并照看它。之后每次发版走一条线：
 
-- **桌面核心服务（移动端插件）**：随桌面端安装包带一份出厂版；桌面端从自己的桌面发布源（与外壳同一个发布仓、同一个渠道 tag 下的 `core.json` 与按平台打好的核心包）检查、下载、换代，**不重启外壳**，不走 npm。默认开，每 6 小时一次；装包失败保留旧版本。
-- **桌面外壳**：Tauri 自更新，签名清单走 updater 端点。外壳更新必须替换二进制，Tauri 安装后重启一次窗口；所以外壳要尽量薄，逻辑都在服务里。
+- **完整核心包**：把 Node、core、前端 `dist` 和装好依赖的插件打成平台资源包，`core.json` 列出地址与 sha256。桌面端按渠道静默检查、下载校验、解压进版本目录并原子切指针，然后核心子进程退出、外壳按新指针拉起并刷新窗口。装包失败保持旧指针，不影响当前版本。
+
+外壳安装包固定留在 `desktop-v0.1.16` 与 `desktop-latest`；后续发版用工作流的 `mode: core`，只上传新核心包和新 `core.json`，不碰外壳安装包与 `latest.json`。
 
 ## 出包
 
@@ -16,9 +17,9 @@ TAURI_SIGNING_PRIVATE_KEY_PASSWORD= \
 node scripts/release-desktop.mjs --github --platform
 ```
 
-脚本做三件事：前端构建 → 把 Node 运行时、core、装好依赖的插件装进 `src-tauri/resources` → Tauri 打包并生成更新签名。产物在 `release/`：dmg、`.app.tar.gz`、`.sig`、`latest.json`、校验和。
+脚本做三件事：前端构建 → 把 Node 运行时、core、前端 `dist`、装好依赖的插件装进 `src-tauri/resources` → Tauri 打包。产物在 `release/`：dmg、`.app.tar.gz`、`.sig`、`latest.json`、核心包、校验和。
 
-更新地址默认就是本仓 `desktop-latest` 那个 tag 的下载基址；要换地址时用 `DESKTOP_UPDATE_BASE_URL` 覆盖。脚本把它写进 `latest.json`，也在构建时覆盖 updater 的端点 —— 仓库里的 `tauri.conf.json` 不带任何占位地址，构建出来的包一定指向本次真实地址。上传时确保 `.app.tar.gz` 与 `.sig` 同目录。
+核心清单地址默认就是本仓固定 tag 的下载基址；要换地址时用 `DESKTOP_UPDATE_BASE_URL` 覆盖。`latest.json` 只留给 0.1.15 及更早版本最后一次升到 0.1.16 使用；新外壳不查它。
 
 ## 文件放在哪
 
@@ -27,7 +28,7 @@ node scripts/release-desktop.mjs --github --platform
 1. **本机**：`release/` 里的 dmg / exe / AppImage（安装包）、`AI-HUB-Server-<版本>.app.tar.gz` 与 `.sig`（更新包）、`latest.json`（更新清单）、`checksums.txt`。
 2. **本仓 Releases**（`WNLUO/ai-hub-server`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
    - `desktop-v<版本>`：zip、tar.gz、sig、latest.json、checksums，留档，不再改动；
-   - `desktop-latest`：只留当前一版的更新包、签名、清单、核心包与安装包，每次发版覆盖并清掉旧资产 —— 这是 updater 的固定地址，永远指向最新一版。
+   - `desktop-latest`：保留 0.1.16 外壳安装包与 `latest.json` 不再覆盖；每次核心发版只更新 `core.json` 与各平台完整核心包。这是核心清单的固定地址。
 3. **分发平台**：只放 zip 安装包，按应用记录 + 版本上传、渠道 `stable-arm64`、`is_latest`。
 
 更新源就取固定 tag 的下载基址：
@@ -36,7 +37,7 @@ node scripts/release-desktop.mjs --github --platform
 https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest
 ```
 
-update 端点固定是本机服务，它按应用里的渠道设置去取上面两个 tag 里的 `latest.json`；清单里的 `url` 指向同一个 tag 下的 tar.gz。beta 与 stable 共用同一份安装包，应用里切换渠道即可。**本仓必须是公开的**：源码、安装包与更新清单都在这里匿名获取。
+核心清单端点固定是本机服务，它按应用里的渠道设置去取 `desktop-latest` / `desktop-beta` 的 `core.json`；beta 与 stable 共用同一份外壳安装包，应用里切换渠道即可。**本仓必须是公开的**：源码、安装包与核心清单都在这里匿名获取。
 
 ## 分发平台
 
@@ -68,7 +69,7 @@ node scripts/sync-platform.mjs --dir release --dry-run
 
 ## 签名与公证
 
-- 外壳更新：`tauri signer generate` 生成的私钥（默认 `~/.dsh-desktop/updater.key`）与 `tauri.conf.json` 里的公钥配对；私钥不进仓库，丢了就再也发不出能被识别的更新。
+- 外壳更新：0.1.16 之后不再签发外壳更新包，旧的签名私钥只用于把 0.1.15 及更早版本升到 0.1.16。
 - 应用签名：脚本会自动从钥匙串挑一把 `Developer ID Application` 证书，也可以用 `APPLE_SIGNING_IDENTITY` 指定；Tauri 打包时直接签好（hardened runtime 已开）。
 - 公证：设置 `APPLE_ID`、`APPLE_APP_PASSWORD`（应用专用密码）、`APPLE_TEAM_ID` 后工作流对最终 `.dmg` 跑 `notarytool submit --wait` 并 `stapler staple`；Tauri 生成的 `.app.tar.gz` 更新包保留原签名不动。
 - 没有证书时仍能出包，但只能本机测试；测试机每启动一次系统都可能重新问权限。
@@ -81,10 +82,8 @@ node scripts/sync-platform.mjs --dir release --dry-run
 { "version": "0.1.1", "pub_date": "...", "platforms": { "darwin-aarch64": { "signature": "...", "url": "...tar.gz" } } }
 ```
 
-核心服务不再从 npm 查版本或执行 npm 装包。每次桌面端发布时，发布流程把随包插件按平台打成 `AI-HUB-Core-<插件版本>-<平台>.tar.gz`；同一个固定 tag 下的 `core.json` 在平台项里列出地址与 sha256（旧格式仍然兼容），清单先直连 GitHub、失败或超时再依次回退镜像。桌面端按渠道取这份清单，按版本大小比较：只有清单里更高的版本才会下载，按源顺序逐条尝试并校验对应 sha256，解到版本目录并原子换指针。清单项带 `sources` 时按「GitHub 直连 → GitHub 镜像 → npm 官方源 → npm 镜像」回退，每条源的首个候选 60 秒、镜像 5 分钟，单条源格式不对只丢掉它，不连累其它源；npm 平台包解包后多一层 `package/`，客户端一并兼容。装好的核心落在桌面数据目录 `~/.dsh-desktop/packages`，不放进 `.app`，应用升级不会连带清掉；启动时外壳和核心适配层用同一套择新规则（装过的新版优先，应用整体升级后随包那份更新则用随包的），所以在线更新的版本跨重启仍然有效。旧版桌面从 npm 装过的指针不再参与启动择新。
-
-npm 备源 `dsh-mobile-core-<平台>` 与清单元数据 `dsh-mobile-core-manifest` 由 `DESKTOP_CORE_NPM_READY=1` 控制，只有打开时出包才额外打 npm 平台包并把第二条源写进 `core.json`。这些平台包走账号令牌发布，2026-12-20 账号因 FRP 平台包被判恶意而只读冻结期间不要开，清单里就不会出现还不存在的包地址，GitHub 主源与镜像照常工作（主插件走 OIDC 可信发布，不受这条冻结影响）；账号恢复后带这个开关发一次桌面端，再跑 `node tools/publish-core-npm.mjs --dir <产物目录> --manifest <core.json>`，把各平台核心包和清单一起发上 npm。客户端查找清单时先 GitHub 后 npm，任一可用就能更新，不必改客户端。
+核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz` 含完整的 `resources/`（Node、core、dist、plugin），版本号沿用随包插件版本，与 0.5.222 及之前连续。固定 tag 下的 `core.json` 在平台项里列出地址与 sha256；清单先直连 GitHub、失败或超时再依次回退镜像。桌面端按渠道取清单，只有版本更高才下载，校验 sha256 后解到 `~/.dsh-desktop/versions` 下的版本目录，原子写 `current-resources.json`，再退出核心子进程让外壳按新指针拉起；界面检测到服务版本变化自动刷新，全程不重装、不重启外壳。
 
 多线路（2026-12-23）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。每次桌面发版在本仓挂完资产后，本机按 [发版后的同步](desktop-release-sync.md) 推镜像并同步分发平台；线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
 
-外壳更新查到新版本后先弹窗说明需要重启，用户点「立即更新」才下载安装；装完再让用户点「立即重启」，不会在用户没同意时重启。外壳更新清单与更新包下载同样支持 GitHub 镜像回退。Windows 上核心服务不再弹出黑色控制台窗口，日志写到桌面数据目录的 `core.log`。
+旧版 0.1.15 及更早的外壳仍按 `latest.json` 升到 0.1.16 这一次，之后永久不再需要外壳更新。Windows 上核心服务不再弹出黑色控制台窗口，日志写到桌面数据目录的 `core.log`。

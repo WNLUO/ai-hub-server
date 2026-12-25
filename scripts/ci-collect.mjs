@@ -4,12 +4,13 @@
 // 2026-12-22：同时把随包的桌面核心服务（移动端插件）打成本平台的核心包，供桌面端自己的
 // 核心更新使用；核心包和安装包走同一个发布 tag，不再从 npm 查版或装包。
 // 2026-12-23：另外打一份 npm 平台包 tgz 作为备源，两份各自算 sha256 写进 meta.core.npm。
+// 2026-12-25：核心包改成完整的 resources（Node + core + dist + plugin），外壳不再自更新；
+// 支持只收核心包（coreOnly），后续发版不必重编 Rust 外壳。
 // 用法：node scripts/ci-collect.mjs --target darwin-aarch64 --version 0.1.0 --out artifacts/darwin-aarch64
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -98,28 +99,30 @@ export function resolveBundleDir(given) {
   return given;
 }
 
-export function collect({ bundleDir: givenBundleDir, version, target, outDir, run = execFileSync }) {
+export function collect({ bundleDir: givenBundleDir, version, target, outDir, run = execFileSync, coreOnly = false }) {
   const info = TARGETS[target]
   if (!info) throw new Error(`未知的 target ${target}`)
   const bundleDir = resolveBundleDir(givenBundleDir)
   const files = walk(bundleDir)
   const sigs = files.filter((file) => file.endsWith('.sig'))
-  if (!sigs.length) throw new Error(`在 ${bundleDir} 里没找到任何更新签名（*.sig）`)
+  if (!coreOnly && !sigs.length) throw new Error(`在 ${bundleDir} 里没找到任何更新签名（*.sig）`)
   fs.mkdirSync(outDir, { recursive: true })
 
   const entries = []
-  for (const sig of sigs) {
-    const bundle = sig.slice(0, -'.sig'.length)
-    if (!fs.existsSync(bundle)) continue
-    const name = `AI-HUB-Server-${version}-${target}${suffixOf(bundle)}`
-    const targetFile = path.join(outDir, name)
-    fs.copyFileSync(bundle, targetFile)
-    fs.copyFileSync(sig, `${targetFile}.sig`)
-    entries.push({ name, bundle: targetFile, signature: fs.readFileSync(sig, 'utf8').trim() })
+  if (!coreOnly) {
+    for (const sig of sigs) {
+      const bundle = sig.slice(0, -'.sig'.length)
+      if (!fs.existsSync(bundle)) continue
+      const name = `AI-HUB-Server-${version}-${target}${suffixOf(bundle)}`
+      const targetFile = path.join(outDir, name)
+      fs.copyFileSync(bundle, targetFile)
+      fs.copyFileSync(sig, `${targetFile}.sig`)
+      entries.push({ name, bundle: targetFile, signature: fs.readFileSync(sig, 'utf8').trim() })
+    }
+    if (!entries.length) throw new Error('有签名文件，但对应的更新包一个都不在')
   }
-  if (!entries.length) throw new Error('有签名文件，但对应的更新包一个都不在')
 
-  const installer = findInstaller({ bundleDir, target, version, outDir, run })
+  const installer = coreOnly ? null : findInstaller({ bundleDir, target, version, outDir, run })
   const core = collectCore({ target, outDir, run })
   const meta = {
     target,
@@ -134,10 +137,10 @@ export function collect({ bundleDir: givenBundleDir, version, target, outDir, ru
   return meta
 }
 
-/** 把随包核心打成当前平台可用的 tar.gz，并另打一份 npm 平台包作为备源。 */
+/** 把完整的随包 resources 打成当前平台可用的核心包，sha256 写进 meta.core。 */
 function collectCore({ target, outDir, run }) {
-  const pluginRoot = path.join(ROOT, 'src-tauri', 'resources', 'plugin')
-  const pluginDir = path.join(pluginRoot, 'node_modules', 'dsh-mobile-plugin')
+  const resourcesDir = path.join(ROOT, 'src-tauri', 'resources')
+  const pluginDir = path.join(resourcesDir, 'plugin', 'node_modules', 'dsh-mobile-plugin')
   if (!fs.existsSync(path.join(pluginDir, 'package.json'))) {
     throw new Error(`没有找到随包核心：${pluginDir}（先跑 stage-package）`)
   }
@@ -145,41 +148,11 @@ function collectCore({ target, outDir, run }) {
   if (!coreVersion) throw new Error('随包核心没有版本号')
   const name = `AI-HUB-Core-${coreVersion}-${target}.tar.gz`
   const file = path.join(outDir, name)
-  // .bin 里是一堆指向包的符号链接，运行时用不到；去掉后 Windows 解包也不用处理符号链接。
-  run('tar', ['-czf', file, '-C', pluginRoot, '--exclude', 'node_modules/.bin', 'node_modules'])
-  return {
-    name,
-    version: coreVersion,
-    sha256: sha256(file),
-    ...(process.env.DESKTOP_CORE_NPM_READY === '1'
-      ? { npm: packNpmCore({ pluginRoot, outDir, version: coreVersion, target, run }) }
-      : {}),
+  if (!fs.existsSync(path.join(resourcesDir, 'dist', 'index.html'))) {
+    throw new Error('随包资源缺少前端 dist（先跑 pnpm build 与 stage-package）')
   }
-}
-
-/** 把同一份随包核心打成 npm 平台包 tgz（顶层 package/，内含完整 node_modules），供桌面端备源下载。 */
-export function packNpmCore({ pluginRoot, outDir, version, target, run = execFileSync }) {
-  const npmPackage = `dsh-mobile-core-${target.replace(/_/g, '-')}`
-  const npmName = `${npmPackage}-${version}.tgz`
-  const npmFile = path.join(outDir, npmName)
-  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-core-npm-'))
-  try {
-    const pkgDir = path.join(stage, 'package')
-    fs.mkdirSync(pkgDir, { recursive: true })
-    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({
-      name: npmPackage,
-      version,
-      description: `Desktop core service bundle for ${target}`,
-      license: 'MIT',
-      os: target.startsWith('darwin') ? 'darwin' : target.startsWith('windows') ? 'win32' : 'linux',
-      cpu: target.endsWith('aarch64') ? 'arm64' : 'x64',
-    }, null, 2) + '\n')
-    fs.cpSync(path.join(pluginRoot, 'node_modules'), path.join(pkgDir, 'node_modules'), { recursive: true, dereference: true })
-    run('tar', ['-czf', npmFile, '-C', stage, 'package'])
-  } finally {
-    fs.rmSync(stage, { recursive: true, force: true })
-  }
-  return { name: npmName, package: npmPackage, url: `https://registry.npmjs.org/${npmPackage}/-/${npmName}`, sha256: sha256(npmFile) }
+  run('tar', ['-czf', file, '-C', path.dirname(resourcesDir), '--exclude', 'resources/plugin/node_modules/.bin', 'resources'])
+  return { name, version: coreVersion, sha256: sha256(file) }
 }
 
 function findInstaller({ bundleDir, target, version, outDir, run }) {
@@ -217,6 +190,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.error('用法：node scripts/ci-collect.mjs --target darwin-aarch64 --version 0.1.0 --out <目录>')
     process.exit(2)
   }
-  const meta = collect({ bundleDir, version, target, outDir })
-  console.log(`已收集 ${target}：${meta.bundles.map((item) => item.name).join(', ')}；安装包 ${meta.installer.name}`)
+  const coreOnly = process.argv.includes('--core-only')
+  const meta = collect({ bundleDir, version, target, outDir, coreOnly })
+  console.log(`已收集 ${target}：${meta.bundles.map((item) => item.name).join(', ') || '无外壳包'}；核心包 ${meta.core.name}`)
 }

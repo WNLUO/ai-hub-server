@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI-HUB Server",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "identifier": "com.dsh.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "AI-HUB Server",
         "width": 900,
         "height": 640,
@@ -36,7 +37,7 @@
     "resources": [
       "resources/**/*"
     ],
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "macOS": {
       "infoPlist": "Info.plist",
       "hardenedRuntime": true,
@@ -47,18 +48,6 @@
         "appPosition": { "x": 180, "y": 170 },
         "applicationFolderPosition": { "x": 480, "y": 170 }
       }
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDNzc2RkYxNTJEMUYxRUYKUldUdjhkRlM4VzkzWFB5aDB1d3poeUdXYWpyRHpIS2J1Q01nWWh0Smlkc1l5YlNSODhTa2FuRkkK",
-      "windows": {
-        "installMode": "passive"
-      },
-      "endpoints": [
-        "http://127.0.0.1:37811/api/update/manifest"
-      ],
-      "dangerousInsecureTransportProtocol": true
     }
   }
 }

@@ -20,6 +20,7 @@
 // 2026-12-24：桌面端插件宿主启动即保证远程控制与局域网开启，配对不再要求用户先手动翻开关。
 // 2026-12-24：加 Cursor / Grok Build 桌面端共享守护进程适配器，随槽位只起共享后端。
 // 2026-12-24：加 Claude 桌面端本机跨会话消息适配器。
+// 2026-12-25：桌面外壳改用完整核心包静默换代（core-update），外壳不再自更新或重启。
 
 const http = require('node:http');
 const net = require('node:net');
@@ -47,6 +48,7 @@ const {
 const { createUpgradeDispatcher } = require('./upgrade-dispatcher.js');
 const { createPackageLink } = require('./package-generation-link.js');
 const { createHeadlessCoreUpdater } = require('./headless-update.js');
+const { createCoreUpdater } = require('./core-update.js');
 const { createHostUpgradeServices } = require('./host-upgrade-services.js');
 const { createAgentLauncher } = require('./agent-launcher.js');
 const { createDiagnostics } = require('./diagnostics.js');
@@ -967,7 +969,9 @@ function createServer({ deps = {}, mode } = {}) {
 
   // 服务自动更新：只换代内置插件包（sidecar / 隧道跟着换），外壳不重启。
   const autoUpdate = { config: readAutoUpdateConfig(), timer: null, running: false, lastCheckedAt: 0, lastResult: null, lastError: null, bundledVersion: bundledPluginVersion };
-  const headlessUpdater = process.env.DSH_DESKTOP_PLUGIN_HOST === '1'
+  // 无头服务器没有父进程句柄；桌面外壳启动核心时一定带 DSH_DESKTOP_PARENT_PID。
+  const headlessMode = process.env.DSH_DESKTOP_PLUGIN_HOST === '1' && !process.env.DSH_DESKTOP_PARENT_PID;
+  const headlessUpdater = headlessMode
     ? createHeadlessCoreUpdater({
       resourcesDir: path.resolve(__dirname, '..', '..'),
       dataHome: dataHome(),
@@ -975,6 +979,14 @@ function createServer({ deps = {}, mode } = {}) {
         await fetchDesktopLines().catch(() => null);
         return coreManifestUrls();
       },
+      logger: (text) => process.stderr.write(`${text}\n`),
+    })
+    : null;
+  const coreUpdater = process.env.DSH_DESKTOP_PLUGIN_HOST === '1' && !headlessMode
+    ? createCoreUpdater({
+      resourcesDir: path.resolve(__dirname, '..', '..'),
+      dataHome: dataHome(),
+      manifestUrls: coreManifestUrls,
       logger: (text) => process.stderr.write(`${text}\n`),
     })
     : null;
@@ -1007,6 +1019,26 @@ function createServer({ deps = {}, mode } = {}) {
           autoUpdate.lastResult = { version: swapped.version, restarting: true, at: Date.now() };
           return { ok: true, ...autoUpdate.lastResult };
         }
+      }
+      // 桌面外壳：下载完整核心资源包、切指针后退出子进程，由外壳按新指针拉起；窗口不关。
+      if (coreUpdater) {
+        const plan = await coreUpdater.check();
+        autoUpdate.lastCheckedAt = Date.now();
+        if (plan.ok === false) {
+          autoUpdate.lastError = plan.error;
+          return { ok: false, error: plan.error };
+        }
+        if (plan.available) {
+          const installed = await coreUpdater.install(plan);
+          if (!installed.ok) {
+            autoUpdate.lastError = installed.error;
+            return { ok: false, error: installed.error };
+          }
+          autoUpdate.lastResult = { version: installed.version, restarting: true, at: Date.now() };
+          return { ok: true, ...autoUpdate.lastResult };
+        }
+        autoUpdate.lastResult = { upToDate: true, version: plan.currentVersion, at: autoUpdate.lastCheckedAt };
+        return { ok: true, ...autoUpdate.lastResult };
       }
       const manager = resolveDep('packageManager');
       const checked = manager && typeof manager.check === 'function' ? await manager.check() : null;
@@ -1058,6 +1090,10 @@ function createServer({ deps = {}, mode } = {}) {
     if (!pluginHost || !autoUpdate.config.service) return;
     autoUpdate.timer = setInterval(() => { void runServiceUpdate(); }, autoUpdate.config.intervalMs);
     if (typeof autoUpdate.timer.unref === 'function') autoUpdate.timer.unref();
+    if (coreUpdater) {
+      const first = setTimeout(() => { void runServiceUpdate(); }, 30_000);
+      if (typeof first.unref === 'function') first.unref();
+    }
   }
 
   async function handle(req, res) {

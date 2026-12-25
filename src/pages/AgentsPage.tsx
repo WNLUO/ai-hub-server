@@ -2,10 +2,8 @@
 // 没有适配器的条目（DSH / OpenCode）禁用配对，避免点了之后拉起一个 TUI 卡住。
 // 2026-12-20：列表上方挂通用的设备提示卡，读 /api/host-notice，动作后按返回结果更新。
 // 2026-12-23：桌面端只用独立身份，不再检测或借用用户本机 DSH。
-import { useCallback, useEffect, useState } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
-import { check as checkUpdate } from '@tauri-apps/plugin-updater';
-import { relaunch } from '@tauri-apps/plugin-process';
+// 2026-12-25：外壳不再自更新；界面随核心静默换代自动刷新，不再弹窗要求重启桌面端。
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertDialog,
   AlertDialogClose,
@@ -16,15 +14,6 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@appica/ui-react/alert-dialog';
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@appica/ui-react/dialog';
 import { Button } from '@appica/ui-react/button';
 import { ScrollArea } from '@appica/ui-react/scroll-area';
 import { useToastManager } from '@appica/ui-react/toast';
@@ -42,6 +31,8 @@ import type { HostNotice } from '../api/types';
 import { usePairing } from '../hooks/usePairing';
 
 const SOURCE_LABEL: Record<string, string> = { builtin: '内置', custom: '自定义', registry: '注册表', installed: '本机' };
+const CORE_ORIGIN = 'http://127.0.0.1:37811';
+const SHELL_ORIGINS = new Set(['http://tauri.localhost', 'tauri://localhost']);
 
 function messageOf(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : '操作失败，请稍后重试';
@@ -120,18 +111,12 @@ export function AgentsPage() {
   const toast = useToastManager();
   const [scanning, setScanning] = useState(false);
   const [pairAgent, setPairAgent] = useState<PresetRow | null>(null);
-  const [appVersion, setAppVersion] = useState('');
-  const [updateBusy, setUpdateBusy] = useState(false);
-  const [updateReady, setUpdateReady] = useState(false);
-  const [updateVersion, setUpdateVersion] = useState('');
-  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
-  const [updateInstalling, setUpdateInstalling] = useState(false);
   const [notice, setNotice] = useState<HostNotice | null>(null);
   const [noticeBusy, setNoticeBusy] = useState(false);
   const [serviceVersion, setServiceVersion] = useState('');
-  // 外壳更新渠道：清单由本机服务按渠道代取，切渠道不用换安装包。
+  const lastServiceVersion = useRef('');
+  // 核心更新渠道：清单由本机服务按渠道代取，切渠道不用换安装包。
   const [updateChannel, setUpdateChannel] = useState<'stable' | 'beta'>('stable');
-  const inDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
   const presets = list.data?.presets ?? list.data?.agents ?? [];
 
@@ -141,13 +126,24 @@ export function AgentsPage() {
       .then((response) => response.json())
       .then((body) => { if (alive && body && (body.channel === 'beta' || body.channel === 'stable')) setUpdateChannel(body.channel); })
       .catch(() => { /* 读不到就按稳定版处理 */ });
-    // 内置服务版本给用户一个读数：核心热更后要跟着变，不能停在挂载时那一版。
+    // 内置服务版本给用户一个读数；核心静默换代后刷新页面，界面与后端一起换到新版。
     const loadServiceVersion = () => {
       fetch(apiUrl('/api/health'))
         .then((response) => response.json())
         .then((body) => {
           const version = body && body.generation && typeof body.generation.version === 'string' ? body.generation.version : '';
-          if (alive && version) setServiceVersion(version);
+          if (!alive || !version) return;
+          if (SHELL_ORIGINS.has(window.location.origin)) {
+            window.location.replace(`${CORE_ORIGIN}/`);
+            return;
+          }
+          if (lastServiceVersion.current && lastServiceVersion.current !== version
+            && window.location.origin === CORE_ORIGIN) {
+            window.location.reload();
+            return;
+          }
+          lastServiceVersion.current = version;
+          setServiceVersion(version);
         })
         .catch(() => { /* 读不到就不写 */ });
     };
@@ -164,70 +160,6 @@ export function AgentsPage() {
       .catch(() => { /* 读不到就当没有提示 */ });
     return () => { alive = false; };
   }, []);
-
-  useEffect(() => {
-    if (!inDesktop) return;
-    getVersion().then((version) => setAppVersion(version)).catch(() => { /* 拿不到就不显示 */ });
-  }, [inDesktop]);
-
-  // 启动时静默查一次外壳更新：查到先告诉用户要重启，用户点了才下载安装，不悄悄重启。
-  useEffect(() => {
-    if (!inDesktop) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const update = await checkUpdate();
-        if (!update || !alive) return;
-        setUpdateVersion(update.version);
-        setUpdateDialogOpen(true);
-      } catch {
-        // 更新源没配或网络不通时静默，不影响正常使用。
-      }
-    })();
-    return () => { alive = false; };
-  }, [inDesktop]);
-
-  /** 外壳自更新：检查 → 用户确认 → 下载安装 → 重启窗口。服务更新是另一条线，不经过这里。 */
-  async function handleCheckUpdate() {
-    if (!inDesktop) {
-      toast.add({ title: '仅在桌面应用内可用' });
-      return;
-    }
-    setUpdateBusy(true);
-    try {
-      const update = await checkUpdate();
-      if (!update) {
-        toast.add({ title: '已是最新版本' });
-        return;
-      }
-      setUpdateVersion(update.version);
-      setUpdateDialogOpen(true);
-    } catch (cause) {
-      toast.add({ title: '更新失败', description: messageOf(cause), priority: 'high' });
-    } finally {
-      setUpdateBusy(false);
-    }
-  }
-
-  async function installShellUpdate() {
-    if (updateInstalling) return;
-    setUpdateInstalling(true);
-    try {
-      const update = await checkUpdate();
-      if (!update) {
-        setUpdateDialogOpen(false);
-        toast.add({ title: '已是最新版本' });
-        return;
-      }
-      await update.downloadAndInstall();
-      setUpdateReady(true);
-      setUpdateDialogOpen(true);
-    } catch (cause) {
-      toast.add({ title: '更新失败', description: messageOf(cause), priority: 'high' });
-    } finally {
-      setUpdateInstalling(false);
-    }
-  }
 
   async function handleScan() {
     setScanning(true);
@@ -273,10 +205,9 @@ export function AgentsPage() {
         return;
       }
       setUpdateChannel(next);
-      setUpdateReady(false);
       toast.add({
         title: next === 'beta' ? '已切到测试版' : '已切到稳定版',
-        description: '下次检查更新时按这个渠道取版本',
+        description: '后续新版本会按这个渠道静默生效',
       });
     } catch (cause) {
       toast.add({ title: '切换失败', description: messageOf(cause), priority: 'high' });
@@ -345,57 +276,13 @@ export function AgentsPage() {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
-        <span>AI-HUB Server{appVersion ? ` v${appVersion}` : ''}{serviceVersion ? ` · 服务 v${serviceVersion}` : ''}</span>
+        <span>AI-HUB Server{serviceVersion ? ` · 服务 v${serviceVersion}` : ''}</span>
         <div className="flex items-center gap-1">
           <span className="me-1">更新渠道</span>
           <Button variant={updateChannel === 'stable' ? 'soft' : 'ghost'} size="sm" onClick={() => void switchChannel('stable')}>稳定版</Button>
           <Button variant={updateChannel === 'beta' ? 'soft' : 'ghost'} size="sm" onClick={() => void switchChannel('beta')}>测试版</Button>
         </div>
-        {updateReady ? (
-          <Button variant="soft" size="sm" onClick={() => void relaunch()}>重启以完成更新</Button>
-        ) : (
-          <Button variant="ghost" size="sm" disabled={updateBusy} onClick={() => void handleCheckUpdate()}>
-            {updateBusy ? '检查更新中…' : '检查更新'}
-          </Button>
-        )}
       </div>
-
-      <Dialog
-        open={updateDialogOpen}
-        onOpenChange={(next) => { if (!updateInstalling) setUpdateDialogOpen(next); }}
-      >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{updateReady ? '更新已安装' : `发现新版本${updateVersion ? ` v${updateVersion}` : ''}`}</DialogTitle>
-            <DialogDescription>
-              {updateReady
-                ? '重启桌面端后新版本生效。'
-                : '桌面端外壳需要更新。更新会下载并安装新版本，之后需要重启桌面端；已配对的设备不会受影响。'}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="text-sm text-muted-foreground">
-            {updateInstalling
-              ? '正在下载并安装更新，请稍候…'
-              : updateReady
-                ? '更新已经装好，点“立即重启”即可使用新版本。'
-                : `当前版本${appVersion ? ` v${appVersion}` : ''}，新版本${updateVersion ? ` v${updateVersion}` : ''} 已可用。`}
-          </DialogBody>
-          <DialogFooter>
-            <div className="flex w-full justify-center gap-2">
-              <Button variant="soft" disabled={updateInstalling} onClick={() => setUpdateDialogOpen(false)}>
-                {updateReady ? '稍后重启' : '稍后'}
-              </Button>
-              {updateReady ? (
-                <Button disabled={updateInstalling} onClick={() => void relaunch()}>立即重启</Button>
-              ) : (
-                <Button disabled={updateInstalling} onClick={() => void installShellUpdate()}>
-                  {updateInstalling ? '正在更新…' : '立即更新'}
-                </Button>
-              )}
-            </div>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       <PairDialog
         open={Boolean(pairAgent)}

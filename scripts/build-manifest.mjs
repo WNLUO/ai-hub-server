@@ -3,6 +3,7 @@
 // 2026-12-22：同时合成桌面核心服务的 core.json：每个平台一项核心包地址与 sha256，
 // 桌面端按它自动更新核心，不再从 npm 查版或执行 npm 装包。
 // 2026-12-23：平台项带 sources 数组时列出 GitHub 主源与 npm 备源，各自校验 sha256。
+// 2026-12-25：支持只收核心包（没有外壳更新包时只生成 core.json，不动 latest.json）。
 // 用法：node scripts/build-manifest.mjs --dir artifacts --version 0.1.0 \
 //        --base-url https://github.com/<repo>/releases/download/desktop-latest --out latest.json
 
@@ -37,10 +38,12 @@ export function buildManifest({ artifactsDir, version, baseUrl, notes = '', date
     if (meta.version !== version) throw new Error(`${target} 的产物版本 ${meta.version} 与 ${version} 不一致`)
     // 同一个平台可能同时有 .app.tar.gz 与别的更新包；优先取签名实际对应的那个。
     const bundle = Array.isArray(meta.bundles) ? meta.bundles[0] : null
-    if (!bundle || !bundle.signature) throw new Error(`${target} 缺少更新包或签名`)
-    platforms[meta.target] = {
-      signature: bundle.signature,
-      url: `${base}/${encodeURIComponent(bundle.name)}`,
+    if (bundle) {
+      if (!bundle.signature) throw new Error(`${target} 缺少更新签名`)
+      platforms[meta.target] = {
+        signature: bundle.signature,
+        url: `${base}/${encodeURIComponent(bundle.name)}`,
+      }
     }
     if (meta.installer) checksums.push(`${meta.installer.sha256}  ${meta.installer.name}`)
     if (meta.core) {
@@ -68,17 +71,19 @@ export function buildManifest({ artifactsDir, version, baseUrl, notes = '', date
     }
   }
 
-  if (!Object.keys(platforms).length) throw new Error('没有任何平台的产物，拒绝生成空清单')
+  if (!Object.keys(platforms).length && !Object.keys(corePlatforms).length) {
+    throw new Error('没有任何平台的产物，拒绝生成空清单')
+  }
   const coreManifest = Object.keys(corePlatforms).length
     ? { version: coreVersion, desktopVersion: version, pub_date: date, platforms: corePlatforms }
     : null
   return {
-    manifest: {
+    manifest: Object.keys(platforms).length ? {
       version,
       notes: notes || `AI-HUB Server ${version}`,
       pub_date: date,
       platforms,
-    },
+    } : null,
     coreManifest,
     checksums: checksums.length ? `${checksums.join('\n')}\n` : '',
   }
@@ -102,8 +107,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const notes = notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, 'utf8').trim() : ''
   const { manifest, coreManifest, checksums } = buildManifest({ artifactsDir, version, baseUrl, notes })
-  fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`)
+  if (manifest) fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`)
   if (coreManifest) fs.writeFileSync(path.join(path.dirname(out), 'core.json'), `${JSON.stringify(coreManifest, null, 2)}\n`)
   if (checksums) fs.writeFileSync(path.join(path.dirname(out), 'checksums.txt'), checksums)
-  console.log(`已生成 ${out}${coreManifest ? ' 与 core.json' : ''}：${Object.keys(manifest.platforms).join(', ')}`)
+  const targets = Object.keys(manifest ? manifest.platforms : coreManifest.platforms)
+  console.log(`已生成 ${manifest ? out + (coreManifest ? ' 与 core.json' : '') : 'core.json'}：${targets.join(', ')}`)
 }

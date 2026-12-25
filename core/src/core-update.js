@@ -1,0 +1,201 @@
+'use strict';
+
+// 2026-12-25：桌面端的完整核心静默换代。core.json 指向一份含 Node、core、前端与插件的
+// 资源包；下载校验后解到版本目录、原子切换指针，再让核心子进程退出，由常驻外壳按新指针拉起。
+// 外壳不更新、不重启，用户从安装那一次之后不再走安装流程。
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { compareVersions, targetKey, GITHUB_MIRROR_PREFIXES } = require('./package-manager.js');
+
+const NODE_BIN = process.platform === 'win32' ? 'node.exe' : 'node';
+const MANIFEST_TIMEOUT_MS = 15_000;
+const DOWNLOAD_DIRECT_TIMEOUT_MS = 60_000;
+const DOWNLOAD_MIRROR_TIMEOUT_MS = 300_000;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function timeoutSignal(ms) {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
+function readVersion(dir) {
+  for (const rel of ['plugin/node_modules/dsh-mobile-plugin/package.json', 'package.json', 'version.json']) {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(dir, rel), 'utf8'));
+      if (data && typeof data.version === 'string' && data.version) return data.version;
+    } catch { /* 换下一个位置 */ }
+  }
+  return '0.0.0';
+}
+
+function sourcesOf(entry) {
+  const raw = Array.isArray(entry && entry.sources) && entry.sources.length
+    ? entry.sources
+    : [{ url: entry && entry.url, sha256: entry && entry.sha256 }];
+  return raw
+    .filter((item) => item && /^https?:\/\//.test(String(item.url || '')) && SHA256_RE.test(String(item.sha256 || '')))
+    .map((item) => ({ url: String(item.url), sha256: String(item.sha256).toLowerCase() }));
+}
+
+function candidatesOf(sources) {
+  const list = [];
+  for (const source of sources) {
+    const prefixes = /^https:\/\/github\.com\//.test(source.url)
+      ? ['', ...GITHUB_MIRROR_PREFIXES.map((prefix) => prefix.replace(/\/+$/, '') + '/')]
+      : [''];
+    prefixes.forEach((prefix, index) => {
+      const url = `${prefix}${source.url}`;
+      if (!list.some((item) => item.url === url)) {
+        list.push({ url, sha256: source.sha256, firstOfSource: index === 0 });
+      }
+    });
+  }
+  return list;
+}
+
+function resourceRootOf(dir) {
+  for (const candidate of [dir, path.join(dir, 'resources'), path.join(dir, 'package')]) {
+    if (fs.existsSync(path.join(candidate, 'core', 'src', 'server.js'))
+      && fs.existsSync(path.join(candidate, NODE_BIN))) return candidate;
+  }
+  return '';
+}
+
+function createCoreUpdater({
+  dataHome,
+  resourcesDir,
+  manifestUrls,
+  fetchImpl = globalThis.fetch,
+  runCommand,
+  target = targetKey(),
+  logger = () => {},
+  restart = () => { setTimeout(() => process.exit(0), 300); },
+} = {}) {
+  const home = path.resolve(dataHome);
+  const versionsDir = path.join(home, 'versions');
+  const pointerFile = path.join(home, 'current-resources.json');
+  const log = typeof logger === 'function' ? logger : () => {};
+  const urlsOf = typeof manifestUrls === 'function' ? manifestUrls : () => manifestUrls;
+
+  function currentVersion() {
+    const current = pointer();
+    if (current && current.dir && current.version) {
+      return readVersion(path.resolve(current.dir)) || String(current.version);
+    }
+    return readVersion(path.resolve(resourcesDir));
+  }
+
+  function pointer() {
+    try {
+      return JSON.parse(fs.readFileSync(pointerFile, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchManifest() {
+    const urls = urlsOf() || [];
+    let lastError = null;
+    for (const raw of urls) {
+      const url = String(raw || '');
+      if (!url) continue;
+      const mirrors = /^https:\/\/github\.com\//.test(url)
+        ? ['', ...GITHUB_MIRROR_PREFIXES.map((prefix) => prefix.replace(/\/+$/, '') + '/')]
+        : [''];
+      for (const prefix of mirrors) {
+        try {
+          const response = await fetchImpl(`${prefix}${url}`, {
+            redirect: 'follow',
+            signal: timeoutSignal(MANIFEST_TIMEOUT_MS),
+          });
+          if (!response || response.ok !== true) throw new Error(`HTTP ${response ? response.status : 0}`);
+          const data = await response.json();
+          if (!data || typeof data.version !== 'string' || !data.platforms || typeof data.platforms !== 'object') {
+            throw new Error('核心更新清单格式不对');
+          }
+          return data;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+    }
+    throw new Error(`取不到核心更新清单（${lastError && lastError.message ? lastError.message : '网络不可用'}）`);
+  }
+
+  async function check() {
+    const current = currentVersion();
+    if (!target) return { ok: false, error: `不支持的平台: ${process.platform}-${process.arch}` };
+    try {
+      const manifest = await fetchManifest();
+      const entry = manifest.platforms[target];
+      const sources = sourcesOf(entry);
+      if (!sources.length) throw new Error('核心更新清单里这个平台没有可用的包');
+      const available = compareVersions(manifest.version, current) > 0;
+      return {
+        ok: true,
+        available,
+        currentVersion: current,
+        latestVersion: manifest.version,
+        entry,
+        sources,
+      };
+    } catch (error) {
+      log(`检查核心更新失败: ${error.message}`);
+      return { ok: false, error: error.message };
+    }
+  }
+
+  async function install(plan) {
+    if (!plan || !plan.sources || !plan.sources.length) return { ok: false, error: '没有可下载的核心包' };
+    const version = plan.latestVersion;
+    const candidates = candidatesOf(plan.sources);
+    const installDir = path.join(versionsDir, `AI-HUB-Server@${version}-${Date.now()}-${process.pid}`);
+    const archive = `${installDir}.tar.gz`;
+    let lastError = null;
+    try {
+      fs.mkdirSync(versionsDir, { recursive: true });
+      let buffer = null;
+      for (const candidate of candidates) {
+        try {
+          const response = await fetchImpl(candidate.url, {
+            redirect: 'follow',
+            signal: timeoutSignal(candidate.firstOfSource ? DOWNLOAD_DIRECT_TIMEOUT_MS : DOWNLOAD_MIRROR_TIMEOUT_MS),
+          });
+          if (!response || response.ok !== true) throw new Error(`HTTP ${response ? response.status : 0}`);
+          const body = Buffer.from(await response.arrayBuffer());
+          const digest = crypto.createHash('sha256').update(body).digest('hex');
+          if (digest !== candidate.sha256) throw new Error('核心包校验不通过，可能下载不完整');
+          buffer = body;
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (!buffer) throw new Error(`下载核心包失败（${lastError && lastError.message ? lastError.message : '网络不可用'}）`);
+      fs.writeFileSync(archive, buffer);
+      fs.mkdirSync(installDir, { recursive: true });
+      await runCommand('tar', ['-xzf', archive, '-C', installDir]);
+      const root = resourceRootOf(installDir);
+      if (!root) throw new Error('核心包内容不完整，缺少内置 Node 或 core');
+      const dir = root === installDir ? installDir : path.join(versionsDir, `AI-HUB-Server@${version}-resources-${Date.now()}`);
+      if (root !== installDir) fs.renameSync(root, dir);
+      const pointerTmp = `${pointerFile}.next-${process.pid}`;
+      fs.writeFileSync(pointerTmp, `${JSON.stringify({ version, dir }, null, 2)}\n`, 'utf8');
+      fs.renameSync(pointerTmp, pointerFile);
+      log(`核心已换代到 ${version}，重启核心子进程`);
+      restart();
+      return { ok: true, version, dir, restarting: true };
+    } catch (error) {
+      fs.rmSync(installDir, { recursive: true, force: true });
+      fs.rmSync(archive, { force: true });
+      return { ok: false, error: error.message };
+    }
+  }
+
+  return { check, install, currentVersion, pointer };
+}
+
+module.exports = { createCoreUpdater, readVersion, sourcesOf, candidatesOf, resourceRootOf };

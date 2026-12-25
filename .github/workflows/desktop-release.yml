@@ -19,6 +19,11 @@ on:
         type: choice
         options: [beta, stable]
         default: beta
+      mode:
+        description: shell = 出一次外壳并同步核心；core = 只发完整核心包（外壳不动）
+        type: choice
+        options: [shell, core]
+        default: shell
       publish:
         description: 是否发布到本仓 release
         type: boolean
@@ -119,7 +124,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: 导入 macOS 签名证书
-        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        if: inputs.mode == 'shell' && runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -133,11 +138,15 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k actions "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 
+      - name: 构建前端界面
+        if: inputs.mode == 'core'
+        run: pnpm build
+
       - name: 打包内置运行时
         run: node scripts/stage-package.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
 
       - name: 预签内置的原生二进制
-        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        if: inputs.mode == 'shell' && runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         run: |
           find src-tauri/resources -type f -print0 \
             | xargs -0 -P 4 -I % sh -c '
@@ -149,6 +158,7 @@ jobs:
               ' _ %
 
       - name: 构建安装包与更新包
+        if: inputs.mode == 'shell'
         shell: bash
         env:
           BUILD_TARGET: ${{ matrix.triple }}
@@ -158,7 +168,7 @@ jobs:
           pnpm tauri build ${BUILD_TARGET:+--target "$BUILD_TARGET"} --bundles ${{ matrix.bundles }}
 
       - name: 公证并装订 macOS DMG
-        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        if: inputs.mode == 'shell' && runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -168,7 +178,7 @@ jobs:
           xcrun stapler staple "$DMG"
 
       - name: 收集产物
-        run: node scripts/ci-collect.mjs --target ${{ matrix.target }} --version ${{ inputs.version }} --bundle-dir ${{ matrix.bundle_dir }} --out artifacts/${{ matrix.target }}
+        run: node scripts/ci-collect.mjs --target ${{ matrix.target }} --version ${{ inputs.version }} --bundle-dir ${{ matrix.bundle_dir }} --out artifacts/${{ matrix.target }} ${{ inputs.mode == 'core' && '--core-only' || '' }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -202,13 +212,20 @@ jobs:
         run: |
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server $TAG" --notes "桌面端更新入口（内容随发版覆盖）"
-          find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber
-          # 固定 tag 只留当前一版：历史安装包已在版本 tag 留档，留在此处只会让每次发版堆出几 GB。
-          find artifacts -type f ! -name 'meta.json' -printf '%f\n' | sort -u > "$RUNNER_TEMP/keep.txt"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
-            | while IFS=$'\t' read -r id name; do
-                grep -Fxq "$name" "$RUNNER_TEMP/keep.txt" || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
-              done
-          gh release view "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server ${{ inputs.version }}" --notes "桌面端 ${{ inputs.version }}"
-          find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --clobber
+          if [ "${{ inputs.mode }}" = "core" ]; then
+            # 只发完整核心包与新 core.json；固定外壳安装包与 latest.json 原样留着。
+            gh release upload "$TAG" artifacts/core.json \
+              $(find artifacts -name 'AI-HUB-Core-*.tar.gz' -print) \
+              -R "$GITHUB_REPOSITORY" --clobber
+          else
+            find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber
+            # 固定 tag 只留当前一版：历史安装包已在版本 tag 留档，留在此处只会让每次发版堆出几 GB。
+            find artifacts -type f ! -name 'meta.json' -printf '%f\n' | sort -u > "$RUNNER_TEMP/keep.txt"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
+              | while IFS=$'\t' read -r id name; do
+                  grep -Fxq "$name" "$RUNNER_TEMP/keep.txt" || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
+                done
+            gh release view "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+              gh release create "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server ${{ inputs.version }}" --notes "桌面端 ${{ inputs.version }}"
+            find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --clobber
+          fi

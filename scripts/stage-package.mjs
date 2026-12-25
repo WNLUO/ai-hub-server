@@ -5,6 +5,7 @@
 // 2026-12-20：支持按目标平台/架构取 Node 运行时（macOS / Windows / Linux、x64 / arm64），
 // CI 在各自的原生 runner 上跑，内置的 Node 与插件依赖必须和最终系统一致。
 // 2026-12-24：随包安装完把 profile 的本地 tgz 声明改回版本号，避免无头部署的插件自更新被来源守卫挡住。
+// 2026-12-25：前端 dist 也随包进 resources，完整核心包换代时前端与 core、插件一起静默更换。
 // 用法：node scripts/stage-package.mjs [--dest <目录>] [--platform darwin|win32|linux] [--arch arm64|x64]
 // 依赖：curl / tar / unzip、npm（用一个自包含的 Node 才不会被 Homebrew 的动态库带走）。
 
@@ -148,9 +149,19 @@ function stagePlugin() {
   console.log(`plugin: ${path.basename(pluginDir)}（依赖已装）`);
 }
 
+function stageDist() {
+  const from = path.join(desktopRoot, 'dist');
+  if (!fs.existsSync(path.join(from, 'index.html'))) {
+    throw new Error('缺少前端构建产物 dist/index.html（先跑 pnpm build）');
+  }
+  copyDir(from, path.join(dest, 'dist'));
+  console.log('dist: 前端界面');
+}
+
 fs.rmSync(dest, { recursive: true, force: true });
 fs.mkdirSync(dest, { recursive: true });
 stageNode();
 stageCore();
 stagePlugin();
+stageDist();
 console.log(`打包资源已就绪：${dest}`);

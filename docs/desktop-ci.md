@@ -26,9 +26,9 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 
 ## 渠道
 
-更新端点固定指向本机服务（`http://127.0.0.1:37811/api/update/manifest`），清单由服务按当前
-渠道去本仓取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。渠道是应用里的设置
-（界面底部「更新渠道」），**同一份安装包**，切换后下次检查按新渠道取版本，不需要重装。
+核心清单由本机服务按当前渠道去本仓取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。
+渠道是应用里的设置（界面底部「更新渠道」），**同一份外壳安装包**，切换后下次检查按新渠道取版本。
+`mode=core` 的发版只重编六平台核心包并更新 `core.json`，不动外壳安装包，用户不会重装或重启桌面端。
 
 `--platform` 发到分发平台的安装包也还是同一份；渠道只影响更新来源。
 
@@ -49,10 +49,10 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 
 ## 发一次
 
-1. 先把版本号改到 `src-tauri/tauri.conf.json`（工作流会核对，输入与文件不一致会直接失败）；
-2. 在本仓的 Actions → Desktop release → Run workflow，填版本、渠道、是否发布；
-3. 构建期间在 Actions 里看各条 matrix；
-4. 勾了发布：本仓会出现 `desktop-beta` / `desktop-latest` 与版本 tag，`latest.json` 由各平台的签名与地址合成；同时每个平台产出一份核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz`，`core.json` 列出各平台核心包的地址与 sha256，供桌面端自动更新核心服务；NPM 账号恢复并发布 npm 核心平台包后（主插件的 OIDC 可信发布不受这次账号冻结影响），给工作流设置 `DESKTOP_CORE_NPM_READY=1` 才会把第二条源写进清单，冻结期保持关闭；固定 tag 上传后清掉旧版本资产，只留当前一版，历史版本仍在 `desktop-v<版本>` 留档；
-5. 回本机按 [桌面端发版后的同步](desktop-release-sync.md) 做完镜像推送、平台同步与核对；镜像推送和平台同步互相独立，可以并行跑，核对放在两者之后。
+1. 外壳只需铺底一次（`mode=shell`，版本写进 `src-tauri/tauri.conf.json`，工作流核对输入与文件一致）；之后发版一律选 `mode=core`，不再抬外壳版本；
+2. 在本仓的 Actions → Desktop release → Run workflow，填版本、渠道、模式、是否发布；
+3. 构建期间在 Actions 里看各条 matrix；`mode=core` 只跑前端构建、打包内置运行时和核心包，不编 Rust、不签名公证；
+4. 勾了发布：`mode=core` 把六个平台的完整核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz` 与新 `core.json` 覆盖到渠道 tag，外壳安装包与 `latest.json` 不动；`mode=shell` 还会生成 `latest.json` 与版本 tag 留档；
+5. 回本机按 [桌面端发版后的同步](desktop-release-sync.md) 推镜像并核对（`mode=core` 不必重传外壳安装包到分发平台）。
 
 各平台缓存 pnpm store、npm 安装、内置 Node 运行时与 Cargo 产物，按目标平台分开留最近一版；外壳没改时第二次发版只需增量编译，macOS 预签内置原生二进制也并行执行。

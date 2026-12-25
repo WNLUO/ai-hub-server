@@ -6,7 +6,7 @@
 
 ## 下载安装
 
-六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包在 [本仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server/releases/tag/desktop-latest)，选对应系统的安装包下载即可；历史版本见 [全部 Releases](https://github.com/WNLUO/ai-hub-server/releases)。应用内检查更新走同一发布源，底部「更新渠道」可切换 stable / beta。
+六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包在 [本仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server/releases/tag/desktop-latest)，选对应系统的安装包下载即可；历史版本见 [全部 Releases](https://github.com/WNLUO/ai-hub-server/releases)。装一次之后外壳永久常驻，后续发版由核心静默换代，不弹窗、不重装、不重启；底部「更新渠道」可切换 stable / beta。
 
 ## 这是什么
 
@@ -46,7 +46,7 @@ TAURI_SIGNING_PRIVATE_KEY=~/.dsh-desktop/updater.key pnpm tauri build --bundles 
 node scripts/release-desktop.mjs --github           # 出包 + 更新清单 + 挂 GitHub
 ```
 
-外壳自更新与核心服务更新是两条线：核心服务（随包那份移动端插件）从桌面自己的发布源取按平台打好的核心包，换代不重启窗口；外壳走 Tauri updater，替换二进制后重启一次。核心更新不从 npm 查版或装包，但清单与核心包都有 npm 备源（GitHub 主源失败时自动回退）。分发与签名见 [桌面端分发与更新](docs/desktop-release.md)。随包插件是出厂版本，同版本不会重装。
+外壳不再自更新：它只负责窗口和核心进程生命周期，按数据目录里的指针启动当前版本的核心。每次发版产出一份包含 Node、core、前端和插件的完整核心包，桌面端按 `core.json` 静默下载校验、切版本目录与指针，然后只重启核心子进程、刷新窗口——外壳进程不动，用户不再走安装流程。分发与签名见 [桌面端分发与更新](docs/desktop-release.md)。
 
 ## Agent 发现与运行时
 
@@ -62,7 +62,7 @@ App 不改代码所需的能力已接：会话列表与工作区、发图与附�
 
 ## 安装、换代与数据
 
-核心服务从桌面发布源的核心清单（`core.json`）查版本，下载本平台核心包、校验后装进版本化目录，原子切换指针；装包与换代串成一条动作，换代失败会把指针退回。加入设备时会把当前选中包路径传给子进程；各设备数据目录独立。
+外壳按 `~/.dsh-desktop/current-resources.json` 指向的版本目录启动核心；核心服务从桌面发布源的核心清单（`core.json`）查版本，下载本平台完整资源包、校验后解压进版本化目录并原子切指针，随后退出由外壳按新指针拉起；换代失败保持旧指针。加入设备时会把当前选中包路径传给子进程；各设备数据目录独立。
 
 桌面数据默认在 `~/.dsh-desktop`（`DSH_DESKTOP_HOME` 可改），放状态、凭据、历史、图片、工作区、语音配置与诊断日志，不与 DSH 自己的 `~/.dsh` 混用。语音配置只存 provider 名与凭证，密钥不进日志。
 
