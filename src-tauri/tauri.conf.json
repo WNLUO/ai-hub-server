@@ -37,7 +37,7 @@
     "resources": [
       "resources/**/*"
     ],
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "macOS": {
       "infoPlist": "Info.plist",
       "hardenedRuntime": true,
