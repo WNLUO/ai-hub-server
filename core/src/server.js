@@ -219,7 +219,7 @@ function dataHome() {
 }
 
 /** 外壳的更新渠道：桌面端自己取清单，切换渠道不用换安装包。 */
-const UPDATE_REPO = 'WNLUO/ai-hub-server-releases';
+const UPDATE_REPO = 'WNLUO/ai-hub-server';
 const UPDATE_TAGS = { stable: 'desktop-latest', beta: 'desktop-beta' };
 
 function readUpdateChannel() {

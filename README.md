@@ -1,12 +1,12 @@
 # AI-HUB Server
 
-<!-- 2026-12-25：独立公开源码仓，安装包与更新清单发布在 ai-hub-server-releases。 -->
+<!-- 2026-12-25：独立公开仓，源码、安装包与更新清单都在本仓。 -->
 
 > 独立的社区项目，与深度求索不存在隶属、合作、授权或背书关系。
 
 ## 下载安装
 
-六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包在 [发布仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server-releases/releases/tag/desktop-latest)，选对应系统的安装包下载即可；历史版本见 [全部 Releases](https://github.com/WNLUO/ai-hub-server-releases/releases)。应用内检查更新走同一发布源，底部「更新渠道」可切换 stable / beta。
+六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包在 [本仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server/releases/tag/desktop-latest)，选对应系统的安装包下载即可；历史版本见 [全部 Releases](https://github.com/WNLUO/ai-hub-server/releases)。应用内检查更新走同一发布源，底部「更新渠道」可切换 stable / beta。
 
 ## 这是什么
 

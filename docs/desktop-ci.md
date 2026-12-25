@@ -1,11 +1,11 @@
 <!-- 2026-12-24：补构建缓存与固定标签清理，发版步骤对齐本机同步 SOP。 -->
 # 桌面端的 CI 发版
 
-2026-12-25。桌面端的 CI 跑在公开仓 `WNLUO/ai-hub-server-releases`，直接检出本公开源码仓的 `main`，构建完把安装包、更新包与清单发在发布仓的 release 上。
+2026-12-25。桌面端的 CI 直接在本仓跑（公开仓标准跑者免费且不限时长），构建完把安装包、更新包与清单发在本仓的 release 上。
 
 ## 为什么是手动触发
 
-发版时机由人定，且一次六平台构建要二十来分钟。日常推送不跑，发版时在公开仓的 Actions
+发版时机由人定，且一次六平台构建要二十来分钟。日常推送不跑，发版时在本仓的 Actions
 页面点一次。
 
 ## 构建哪些平台
@@ -27,14 +27,14 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 ## 渠道
 
 更新端点固定指向本机服务（`http://127.0.0.1:37811/api/update/manifest`），清单由服务按当前
-渠道去公开仓取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。渠道是应用里的设置
+渠道去本仓取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。渠道是应用里的设置
 （界面底部「更新渠道」），**同一份安装包**，切换后下次检查按新渠道取版本，不需要重装。
 
 `--platform` 发到分发平台的安装包也还是同一份；渠道只影响更新来源。
 
-## 一次性准备（公开仓的 Secrets）
+## 一次性准备（本仓的 Secrets）
 
-在 `WNLUO/ai-hub-server-releases` 的 Settings → Secrets and variables → Actions 里配置：
+在本仓的 Settings → Secrets and variables → Actions 里配置：
 
 | Secret | 用途 | 必填 |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 ## 发一次
 
 1. 先把版本号改到 `src-tauri/tauri.conf.json`（工作流会核对，输入与文件不一致会直接失败）；
-2. 在公开仓的 Actions → Desktop release → Run workflow，填版本、渠道、是否发布；
+2. 在本仓的 Actions → Desktop release → Run workflow，填版本、渠道、是否发布；
 3. 构建期间在 Actions 里看各条 matrix；
 4. 勾了发布：本仓会出现 `desktop-beta` / `desktop-latest` 与版本 tag，`latest.json` 由各平台的签名与地址合成；同时每个平台产出一份核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz`，`core.json` 列出各平台核心包的地址与 sha256，供桌面端自动更新核心服务；NPM 账号恢复并发布 npm 核心平台包后（主插件的 OIDC 可信发布不受这次账号冻结影响），给工作流设置 `DESKTOP_CORE_NPM_READY=1` 才会把第二条源写进清单，冻结期保持关闭；固定 tag 上传后清掉旧版本资产，只留当前一版，历史版本仍在 `desktop-v<版本>` 留档；
 5. 回本机按 [桌面端发版后的同步](desktop-release-sync.md) 做完镜像推送、平台同步与核对；镜像推送和平台同步互相独立，可以并行跑，核对放在两者之后。

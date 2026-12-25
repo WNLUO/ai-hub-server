@@ -32,7 +32,7 @@ test('六个平台各一项，地址指到同一个固定 tag', () => {
   const { manifest, checksums } = buildManifest({
     artifactsDir: root,
     version: '0.1.0',
-    baseUrl: 'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/',
+    baseUrl: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/',
     notes: '第一版',
   })
   assert.equal(Object.keys(manifest.platforms).length, 6)
@@ -40,7 +40,7 @@ test('六个平台各一项，地址指到同一个固定 tag', () => {
   assert.equal(manifest.notes, '第一版')
   assert.equal(
     manifest.platforms['darwin-x86_64'].url,
-    'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/darwin-x86_64.app.tar.gz',
+    'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/darwin-x86_64.app.tar.gz',
   )
   assert.equal(manifest.platforms['windows-aarch64'].signature, 'sig-windows-aarch64')
   assert.match(checksums, /sha-windows-x86_64 {2}windows-x86_64\.zip/)
@@ -78,14 +78,14 @@ test('核心清单：每个平台一项地址与 sha256，版本取核心自己�
   const { coreManifest } = buildManifest({
     artifactsDir: root,
     version: '0.1.0',
-    baseUrl: 'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/',
+    baseUrl: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/',
   })
   assert.equal(coreManifest.version, '0.5.300')
   assert.equal(coreManifest.desktopVersion, '0.1.0')
   assert.equal(Object.keys(coreManifest.platforms).length, 2)
   assert.equal(
     coreManifest.platforms['darwin-aarch64'].url,
-    'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/AI-HUB-Core-0.5.300-darwin-aarch64.tar.gz',
+    'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/AI-HUB-Core-0.5.300-darwin-aarch64.tar.gz',
   )
   assert.equal(coreManifest.platforms['windows-x86_64'].sha256, 'a'.repeat(64))
 })
@@ -107,10 +107,10 @@ test('核心清单：带 npm 备源时输出 sources 两项，各自 sha256 独�
   const { coreManifest } = buildManifest({
     artifactsDir: root,
     version: '0.1.0',
-    baseUrl: 'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/',
+    baseUrl: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/',
   })
   assert.deepEqual(coreManifest.platforms['darwin-aarch64'].sources, [
-    { url: 'https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/AI-HUB-Core-0.5.300-darwin-aarch64.tar.gz', sha256: 'a'.repeat(64) },
+    { url: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/AI-HUB-Core-0.5.300-darwin-aarch64.tar.gz', sha256: 'a'.repeat(64) },
     { url: 'https://registry.npmjs.org/dsh-mobile-core-darwin-aarch64/-/dsh-mobile-core-darwin-aarch64-0.5.300.tgz', sha256: 'b'.repeat(64) },
   ])
 })

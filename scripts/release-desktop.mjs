@@ -28,7 +28,7 @@ const latestTagFlag = args.indexOf('--latest-tag');
 const latestTag = latestTagFlag >= 0 && args[latestTagFlag + 1] ? args[latestTagFlag + 1] : 'desktop-latest';
 // 发布仓和源码仓分开：源码仓是私有的，release 资产匿名下载不了，所以安装包与更新清单
 // 发到公开的发布仓（可用 DESKTOP_RELEASE_REPO 覆盖）。
-const releaseRepo = process.env.DESKTOP_RELEASE_REPO || 'WNLUO/ai-hub-server-releases';
+const releaseRepo = process.env.DESKTOP_RELEASE_REPO || 'WNLUO/ai-hub-server';
 const DEFAULT_UPDATE_BASE = `https://github.com/${releaseRepo}/releases/download/desktop-latest`;
 const outFlag = args.indexOf('--out');
 const outDir = outFlag >= 0 && args[outFlag + 1]

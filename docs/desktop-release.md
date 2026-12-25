@@ -8,7 +8,7 @@
 
 ## 出包
 
-全平台（macOS Intel/Apple 芯片、Windows x64/arm64、Linux x64/arm64）走发布仓的 GitHub Actions，手动触发，见 [桌面端 CI 发版](desktop-ci.md)。下面这条本机脚本是单平台出包与验签用的，结构没变。
+全平台（macOS Intel/Apple 芯片、Windows x64/arm64、Linux x64/arm64）走本仓的 GitHub Actions，手动触发，见 [桌面端 CI 发版](desktop-ci.md)。下面这条本机脚本是单平台出包与验签用的，结构没变。
 
 ```sh
 TAURI_SIGNING_PRIVATE_KEY=~/.dsh-desktop/updater.key \
@@ -18,14 +18,14 @@ node scripts/release-desktop.mjs --github --platform
 
 脚本做三件事：前端构建 → 把 Node 运行时、core、装好依赖的插件装进 `src-tauri/resources` → Tauri 打包并生成更新签名。产物在 `release/`：zip、`.app.tar.gz`、`.sig`、`latest.json`、校验和。
 
-更新地址默认就是发布仓 `desktop-latest` 那个 tag 的下载基址；要换地址时用 `DESKTOP_UPDATE_BASE_URL` 覆盖。脚本把它写进 `latest.json`，也在构建时覆盖 updater 的端点 —— 仓库里的 `tauri.conf.json` 不带任何占位地址，构建出来的包一定指向本次真实地址。上传时确保 `.app.tar.gz` 与 `.sig` 同目录。
+更新地址默认就是本仓 `desktop-latest` 那个 tag 的下载基址；要换地址时用 `DESKTOP_UPDATE_BASE_URL` 覆盖。脚本把它写进 `latest.json`，也在构建时覆盖 updater 的端点 —— 仓库里的 `tauri.conf.json` 不带任何占位地址，构建出来的包一定指向本次真实地址。上传时确保 `.app.tar.gz` 与 `.sig` 同目录。
 
 ## 文件放在哪
 
 一次发版产出的东西各去三处，版本号与内容必须是同一份：
 
 1. **本机**：`release/` 里的 zip（安装包）、`AI-HUB-Server-<版本>.app.tar.gz` 与 `.sig`（更新包）、`latest.json`（更新清单）、`checksums.txt`。
-2. **GitHub 发布仓**（`WNLUO/ai-hub-server-releases`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
+2. **本仓 Releases**（`WNLUO/ai-hub-server`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
    - `desktop-v<版本>`：zip、tar.gz、sig、latest.json、checksums，留档，不再改动；
    - `desktop-latest`：只留当前一版的更新包、签名、清单、核心包与安装包，每次发版覆盖并清掉旧资产 —— 这是 updater 的固定地址，永远指向最新一版。
 3. **分发平台**：只放 zip 安装包，按应用记录 + 版本上传、渠道 `stable-arm64`、`is_latest`。
@@ -33,10 +33,10 @@ node scripts/release-desktop.mjs --github --platform
 更新源就取固定 tag 的下载基址：
 
 ```
-https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest
+https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest
 ```
 
-update 端点固定是本机服务，它按应用里的渠道设置去取上面两个 tag 里的 `latest.json`；清单里的 `url` 指向同一个 tag 下的 tar.gz。beta 与 stable 共用同一份安装包，应用里切换渠道即可。**发布仓必须是公开的**：安装包与更新清单都在这里匿名下载，源码仓通过 [README](../README.md) 指向它。
+update 端点固定是本机服务，它按应用里的渠道设置去取上面两个 tag 里的 `latest.json`；清单里的 `url` 指向同一个 tag 下的 tar.gz。beta 与 stable 共用同一份安装包，应用里切换渠道即可。**本仓必须是公开的**：源码、安装包与更新清单都在这里匿名获取。
 
 ## 分发平台
 
@@ -85,6 +85,6 @@ node scripts/sync-platform.mjs --dir release --dry-run
 
 npm 备源 `dsh-mobile-core-<平台>` 与清单元数据 `dsh-mobile-core-manifest` 由 `DESKTOP_CORE_NPM_READY=1` 控制，只有打开时出包才额外打 npm 平台包并把第二条源写进 `core.json`。这些平台包走账号令牌发布，2026-12-20 账号因 FRP 平台包被判恶意而只读冻结期间不要开，清单里就不会出现还不存在的包地址，GitHub 主源与镜像照常工作（主插件走 OIDC 可信发布，不受这条冻结影响）；账号恢复后带这个开关发一次桌面端，再跑 `node tools/publish-core-npm.mjs --dir <产物目录> --manifest <core.json>`，把各平台核心包和清单一起发上 npm。客户端查找清单时先 GitHub 后 npm，任一可用就能更新，不必改客户端。
 
-多线路（2026-12-23）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。每次桌面发版在公开仓挂完资产后，本机按 [发版后的同步](desktop-release-sync.md) 推镜像并同步分发平台；线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
+多线路（2026-12-23）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。每次桌面发版在本仓挂完资产后，本机按 [发版后的同步](desktop-release-sync.md) 推镜像并同步分发平台；线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
 
 外壳更新查到新版本后先弹窗说明需要重启，用户点「立即更新」才下载安装；装完再让用户点「立即重启」，不会在用户没同意时重启。外壳更新清单与更新包下载同样支持 GitHub 镜像回退。Windows 上核心服务不再弹出黑色控制台窗口，日志写到桌面数据目录的 `core.log`。

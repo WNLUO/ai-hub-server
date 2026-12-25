@@ -431,7 +431,7 @@ test('桌面更新清单按实测速度选最快线路，不只认能连通的�
   try {
     const target = targetKey(process.platform, process.arch);
     const asset = 'AI-HUB-Server-1.0.0-x.AppImage';
-    const body = { platforms: { [target]: { url: `https://github.com/WNLUO/ai-hub-server-releases/releases/download/desktop-latest/${asset}` } } };
+    const body = { platforms: { [target]: { url: `https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/${asset}` } } };
     await useReachableDownloadUrl(body, ['https://fast.example/d/server']);
     assert.equal(body.platforms[target].url, `https://fast.example/d/server/${asset}`);
   } finally {

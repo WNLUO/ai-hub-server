@@ -7,7 +7,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const SERVER_REPO = 'WNLUO/ai-hub-server-releases'
+const SERVER_REPO = 'WNLUO/ai-hub-server'
 const LATEST_URL = `https://github.com/${SERVER_REPO}/releases/download/desktop-latest/latest.json`
 const R2_BASE = 'https://ai-hub-app-download-r2.uxu.me/d/server'
 const APP_IDS = { macos: '34', windows: '35', linux: '36' }
