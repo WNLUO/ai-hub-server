@@ -48,7 +48,7 @@ jobs:
         run: |
           node -e '
             const all = [
-              { target: "darwin-aarch64", os: "macos-26", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
+              { target: "darwin-aarch64", os: "macos-15", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
               { target: "darwin-x86_64", os: "macos-15-intel", platform: "darwin", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "app" },
               { target: "windows-x86_64", os: "windows-latest", platform: "win32", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
               { target: "windows-aarch64", os: "windows-11-arm", platform: "win32", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
