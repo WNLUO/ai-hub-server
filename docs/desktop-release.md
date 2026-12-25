@@ -23,13 +23,12 @@ node scripts/release-desktop.mjs --github --platform
 
 ## 文件放在哪
 
-一次发版产出的东西各去三处，版本号与内容必须是同一份：
+一次发版产出的东西各去两处，版本号与内容必须是同一份：
 
-1. **本机**：`release/` 里的 dmg / exe / AppImage（安装包）、`AI-HUB-Server-<版本>.app.tar.gz` 与 `.sig`（更新包）、`latest.json`（更新清单）、`checksums.txt`。
-2. **本仓 Releases**（`WNLUO/ai-hub-server`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
+1. **本仓 Releases**（`WNLUO/ai-hub-server`，公开；可用 `DESKTOP_RELEASE_REPO` 覆盖）：两个 tag。
    - `desktop-v<版本>`：zip、tar.gz、sig、latest.json、checksums，留档，不再改动；
    - `desktop-latest`：保留 0.1.16 外壳安装包与 `latest.json` 不再覆盖；每次核心发版只更新 `core.json` 与各平台完整核心包。这是核心清单的固定地址。
-3. **分发平台**：只放 zip 安装包，按应用记录 + 版本上传、渠道 `stable-arm64`、`is_latest`。
+2. **镜像线路**：R2 与自建节点，由发版工作流直接推并核对，不经过本机。
 
 更新源就取固定 tag 的下载基址：
 
@@ -38,34 +37,6 @@ https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest
 ```
 
 核心清单端点固定是本机服务，它按应用里的渠道设置去取 `desktop-latest` / `desktop-beta` 的 `core.json`；beta 与 stable 共用同一份外壳安装包，应用里切换渠道即可。**本仓必须是公开的**：源码、安装包与核心清单都在这里匿名获取。
-
-## 分发平台
-
-平台上已经建好一个应用分组「AI-HUB Server」（产品 slug `ai-hub-server`），下面三条平台记录，和 App 那边「一个应用分组、各平台各自一条记录」是同一个做法：
-
-| 平台 | 包名 | 用途 |
-| --- | --- | --- |
-| macOS | `com.dsh.desktop` | 现在就能发 |
-| Windows | `com.dsh.desktop.windows` | 记录已建，构建还没接 |
-| Linux | `com.dsh.desktop.linux` | 记录已建，构建还没接 |
-
-发版用的上传凭据与三个 App ID 放在 `~/.dsh/desktop/platform.env`（0600）：
-
-```
-DIST_BASE_URL=https://app.wnluo.com
-DIST_API_TOKEN=...
-DIST_APP_ID_MACOS=34
-DIST_APP_ID_WINDOWS=35
-DIST_APP_ID_LINUX=36
-```
-
-`--platform` 把 release 目录里的安装包直接传到对应平台记录（渠道 `stable-arm64` / `stable-x64`、`is_latest`）。平台服务器连不上 GitHub，所以这一步固定在出包这台机器上跑。只补传平台可以单独执行：
-
-```sh
-node scripts/sync-platform.mjs --dir release --dry-run
-```
-
-换一台机器发版时，把这四行配置补上即可；token 由平台后台「API Token」里新建（ci:write）。
 
 ## 签名与公证
 
@@ -84,6 +55,6 @@ node scripts/sync-platform.mjs --dir release --dry-run
 
 核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz` 含完整的 `resources/`（Node、core、dist、plugin），版本号沿用随包插件版本，与 0.5.222 及之前连续。固定 tag 下的 `core.json` 在平台项里列出地址与 sha256；清单先直连 GitHub、失败或超时再依次回退镜像。桌面端按渠道取清单，只有版本更高才下载，校验 sha256 后解到 `~/.dsh-desktop/versions` 下的版本目录，原子写 `current-resources.json`，再退出核心子进程让外壳按新指针拉起；界面检测到服务版本变化自动刷新，全程不重装、不重启外壳。
 
-多线路（2026-12-23）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。每次桌面发版在本仓挂完资产后，本机按 [发版后的同步](desktop-release-sync.md) 推镜像并同步分发平台；线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
+多线路（2026-12-25）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。发版工作流在挂完 GitHub 资产后，直接把本次产物推到 R2 与各自建节点并核对版本，**不再需要本机下载再上传**；`mode=core` 只推新核心包与 `core.json`，不动外壳安装包与 `latest.json`。线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
 
 旧版 0.1.15 及更早的外壳仍按 `latest.json` 升到 0.1.16 这一次，之后永久不再需要外壳更新。Windows 上核心服务不再弹出黑色控制台窗口，日志写到桌面数据目录的 `core.log`。

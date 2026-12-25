@@ -30,7 +30,7 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 渠道是应用里的设置（界面底部「更新渠道」），**同一份外壳安装包**，切换后下次检查按新渠道取版本。
 `mode=core` 的发版只重编六平台核心包并更新 `core.json`，不动外壳安装包，用户不会重装或重启桌面端。
 
-`--platform` 发到分发平台的安装包也还是同一份；渠道只影响更新来源。
+渠道只影响更新来源，安装包与核心包的内容不随渠道改变。
 
 ## 一次性准备（本仓的 Secrets）
 
@@ -44,6 +44,8 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 | `APPLE_CERTIFICATE_PASSWORD` | 导出 p12 时设的密码 | 同上 |
 | `APPLE_SIGNING_IDENTITY` | 例如 `Developer ID Application: …` | 同上 |
 | `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` | 公证用 | 同上 |
+| `MIRROR_SSH_KEY` / `MIRROR_KNOWN_HOSTS` | 推送自建镜像节点的私钥与固定主机公钥 | 镜像同步 |
+| `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | 推送 R2 镜像的凭据 | 镜像同步 |
 
 这些等证书发过来之后一步一步配，配置时会逐项核对。
 
@@ -53,6 +55,6 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 2. 在本仓的 Actions → Desktop release → Run workflow，填版本、渠道、模式、是否发布；
 3. 构建期间在 Actions 里看各条 matrix；`mode=core` 只跑前端构建、打包内置运行时和核心包，不编 Rust、不签名公证；
 4. 勾了发布：`mode=core` 把六个平台的完整核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz` 与新 `core.json` 覆盖到渠道 tag，外壳安装包与 `latest.json` 不动；`mode=shell` 还会生成 `latest.json` 与版本 tag 留档；
-5. 回本机按 [桌面端发版后的同步](desktop-release-sync.md) 推镜像并核对（`mode=core` 不必重传外壳安装包到分发平台）。
+5. 工作流转完最后一步会把本次产物直接推到 R2 与自建节点并核对清单版本，全程不需要本机参与。
 
 各平台缓存 pnpm store、npm 安装、内置 Node 运行时与 Cargo 产物，按目标平台分开留最近一版；外壳没改时第二次发版只需增量编译，macOS 预签内置原生二进制也并行执行。

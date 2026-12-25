@@ -4,9 +4,8 @@
 //   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD  外壳更新签名
 //   APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD                    公证（可选）
 //   GITHUB_TOKEN 或已登录的 gh                                        GitHub release
-//   DIST_BASE_URL / DIST_API_TOKEN / DIST_APP_ID_MACOS                同步分发平台（--platform）
 // 用法：DESKTOP_UPDATE_BASE_URL=https://… node scripts/release-desktop.mjs
-//       [--skip-build] [--github] [--platform] [--latest-tag desktop-latest] [--out 目录]
+//       [--skip-build] [--github] [--latest-tag desktop-latest] [--out 目录]
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,7 +19,6 @@ const desktopRoot = path.resolve(here, '..');
 const args = process.argv.slice(2);
 const skipBuild = args.includes('--skip-build');
 const github = args.includes('--github');
-const platformSync = args.includes('--platform');
 const latestTagFlag = args.indexOf('--latest-tag');
 // 固定 tag：updater 要一个永远不变的地址，所以更新包与 latest.json 每次都覆盖到这里，
 // 版本目录留在各自的 desktop-v<版本> 里，旧版本更新包也不会被删。
@@ -221,11 +219,7 @@ if (github) {
     path.join(outDir, 'latest.json'), corePath, coreManifestPath, '--clobber', ...repoArgs]);
 }
 
-if (platformSync) {
-  run('node', ['scripts/sync-platform.mjs', '--dir', outDir, '--version', version]);
-}
-
 console.log(`\n产物目录：${outDir}`);
 for (const file of fs.readdirSync(outDir)) console.log(`  ${file}`);
 console.log(`\nlatest.json 已指向 ${baseUrl}/latest.json（固定 tag ${latestTag}），tar.gz 与签名一并上传在那里。`);
-console.log('zip 是安装包：分发平台同步用 --platform（需先配好 DIST_* 与 App ID）；其它渠道把本目录整份交给对应上传工具，版本必须一致。');
+console.log('dmg / exe / AppImage 是安装包；镜像线路由发版工作流直接推送。');

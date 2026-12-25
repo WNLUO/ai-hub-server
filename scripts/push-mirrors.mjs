@@ -1,0 +1,180 @@
+#!/usr/bin/env node
+// 2026-12-25：公开仓 CI 内直接把服务端产物推到镜像线路，不再经过本机下载再上传。
+// 用法：node scripts/push-mirrors.mjs --artifacts artifacts --version 0.1.16
+// 凭据来自 Actions Secrets：MIRROR_SSH_KEY / MIRROR_KNOWN_HOSTS /
+// CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID。
+
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const BUCKET = 'dsh-download';
+const TARGETS = [
+  { id: 'r2', base: 'https://ai-hub-app-download-r2.uxu.me/d/server', node: null },
+  { id: 'us', base: 'https://ai-hub-app-download-us-1.uxu.me/d/server',
+    node: { host: '107.175.156.143', user: 'root', port: '', data: '/var/www/dsh-apk' } },
+  { id: 'jp', base: 'https://ai-hub-app-download-jp-1.uxu.me/d/server',
+    node: { host: '64.118.149.38', user: 'root', port: '22', data: '/var/www/dsh-apk' } },
+];
+
+function arg(name, fallback) {
+  const at = process.argv.indexOf(`--${name}`);
+  return at >= 0 && process.argv[at + 1] ? process.argv[at + 1] : fallback;
+}
+
+function collect(artifactsDir, version) {
+  const root = path.resolve(artifactsDir);
+  const files = new Map();
+  const coreManifest = path.join(root, 'core.json');
+  if (!fs.existsSync(coreManifest)) throw new Error('缺少 core.json');
+  const core = JSON.parse(fs.readFileSync(coreManifest, 'utf8'));
+  files.set('core.json', coreManifest);
+
+  const shell = fs.existsSync(path.join(root, 'latest.json'));
+  if (shell) {
+    files.set('latest.json', path.join(root, 'latest.json'));
+    files.set('checksums.txt', path.join(root, 'checksums.txt'));
+  }
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(root, entry.name);
+    const metaFile = path.join(dir, 'meta.json');
+    if (!fs.existsSync(metaFile)) continue;
+    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    if (meta.version !== version) throw new Error(`${entry.name} 的产物版本 ${meta.version} 与 ${version} 不一致`);
+    const add = (name) => {
+      const file = path.join(dir, name);
+      if (fs.existsSync(file)) files.set(name, file);
+    };
+    if (meta.core) add(meta.core.name);
+    if (shell) {
+      for (const bundle of meta.bundles || []) { add(bundle.name); add(`${bundle.name}.sig`); }
+      if (meta.installer) { add(meta.installer.name); add(`${meta.installer.name}.sig`); }
+    }
+  }
+  if (![...files.keys()].some((name) => name.startsWith('AI-HUB-Core-'))) {
+    throw new Error('没有找到任何平台的核心包');
+  }
+  return { files, core, shell };
+}
+
+function githubBaseOf(body) {
+  const first = Object.values(body && body.platforms ? body.platforms : {})[0];
+  if (!first || !/^https:\/\/github\.com\//.test(String(first.url || ''))) return '';
+  return String(first.url).replace(/\/[^/]+$/, '');
+}
+
+function localized(text, base, originBase) {
+  return originBase ? text.split(originBase).join(base) : text;
+}
+
+function sshArgs(keyFile, knownFile, node, command) {
+  const args = ['-i', keyFile, '-o', 'StrictHostKeyChecking=yes',
+    '-o', `UserKnownHostsFile=${knownFile}`];
+  if (node.port) args.push('-p', String(node.port));
+  args.push(`${node.user}@${node.host}`);
+  if (command) args.push(command);
+  return args;
+}
+
+async function pool(items, limit, worker) {
+  let at = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (at < items.length) await worker(items[at++]);
+  }));
+}
+
+async function verify(base, coreVersion, shell, latestVersion) {
+  const manifests = [
+    { name: 'core.json', version: coreVersion },
+    ...(shell ? [{ name: 'latest.json', version: latestVersion }] : []),
+  ];
+  for (const item of manifests) {
+    const url = `${base}/${item.name}`;
+    const { stdout } = await execFileAsync('curl', ['-fsSL', '--max-time', '20', url], { maxBuffer: 8 * 1024 * 1024 });
+    const body = JSON.parse(stdout);
+    if (body.version !== item.version) throw new Error(`${url} 版本 ${body.version}，期望 ${item.version}`);
+    for (const entry of Object.values(body.platforms || {})) {
+      if (!entry.url.startsWith(`${base}/`)) throw new Error(`${url} 下载地址没有指向本线路：${entry.url}`);
+    }
+  }
+  console.log(`  ✔ ${base} 核心 ${coreVersion}${shell ? ` / 外壳 ${latestVersion}` : ''}`);
+}
+
+async function main() {
+  const version = arg('version', '');
+  if (!version) throw new Error('缺少 --version');
+  const { files, core, shell } = collect(arg('artifacts', 'artifacts'), version);
+  const latest = shell ? JSON.parse(fs.readFileSync(files.get('latest.json'), 'utf8')) : null;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-mirrors-'));
+  const keyFile = path.join(tmp, 'id_mirror');
+  const knownFile = path.join(tmp, 'known_hosts');
+  try {
+    if (!process.env.MIRROR_SSH_KEY || !process.env.MIRROR_KNOWN_HOSTS) {
+      throw new Error('缺少 MIRROR_SSH_KEY 或 MIRROR_KNOWN_HOSTS');
+    }
+    fs.writeFileSync(keyFile, `${process.env.MIRROR_SSH_KEY.trim()}\n`, { mode: 0o600 });
+    fs.writeFileSync(knownFile, `${process.env.MIRROR_KNOWN_HOSTS.trim()}\n`, { mode: 0o600 });
+
+    const plans = [];
+    for (const target of TARGETS) {
+      const localDir = path.join(tmp, target.id);
+      fs.mkdirSync(localDir, { recursive: true });
+      const add = (name, file) => {
+        const body = fs.readFileSync(file, 'utf8');
+        const out = path.join(localDir, name);
+        const originBase = githubBaseOf(JSON.parse(body));
+        fs.writeFileSync(out, localized(body, target.base, originBase));
+        plans.push({ target, name, file: out });
+      };
+      add('core.json', files.get('core.json'));
+      if (shell) add('latest.json', files.get('latest.json'));
+      for (const [name, file] of files) {
+        if (name === 'core.json' || name === 'latest.json' || name === 'checksums.txt') continue;
+        plans.push({ target, name, file });
+      }
+      if (shell && files.has('checksums.txt')) {
+        plans.push({ target, name: 'checksums.txt', file: files.get('checksums.txt') });
+      }
+    }
+
+    for (const target of TARGETS) {
+      if (!target.node) continue;
+      await execFileAsync('ssh', sshArgs(keyFile, knownFile, target.node,
+        `mkdir -p ${target.node.data}/desktop/server`), { maxBuffer: 8 * 1024 * 1024 });
+    }
+
+    console.log(`推送 ${plans.length} 个文件到 ${TARGETS.map((t) => t.id).join(', ')}`);
+    await pool(plans, 4, async ({ target, name, file }) => {
+      if (!target.node) {
+        await execFileAsync('npx', ['--yes', 'wrangler', 'r2', 'object', 'put',
+          `${BUCKET}/d/server/${name}`, '--file', file, '--remote'], { maxBuffer: 8 * 1024 * 1024 });
+      } else {
+        const args = sshArgs(keyFile, knownFile, target.node);
+        await execFileAsync('scp', [...args, file,
+          `${target.node.user}@${target.node.host}:${target.node.data}/desktop/server/${name}`],
+        { maxBuffer: 8 * 1024 * 1024 });
+      }
+    });
+    for (const target of TARGETS) {
+      if (!target.node) continue;
+      await execFileAsync('ssh', sshArgs(keyFile, knownFile, target.node,
+        `chmod -R a+rX ${target.node.data}/desktop`), { maxBuffer: 8 * 1024 * 1024 });
+    }
+    for (const target of TARGETS) {
+      await verify(target.base, core.version, shell, latest ? latest.version : '');
+    }
+    console.log('镜像同步完成');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => {
+  console.error(`镜像推送失败：${error.message}`);
+  process.exitCode = 1;
+});

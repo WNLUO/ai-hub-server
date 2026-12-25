@@ -228,3 +228,11 @@ jobs:
               gh release create "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server ${{ inputs.version }}" --notes "桌面端 ${{ inputs.version }}"
             find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --clobber
           fi
+
+      - name: 同步镜像线路
+        env:
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/push-mirrors.mjs --artifacts artifacts --version "${{ inputs.version }}"
