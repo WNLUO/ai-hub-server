@@ -45,7 +45,9 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 | `APPLE_SIGNING_IDENTITY` | 例如 `Developer ID Application: …` | 同上 |
 | `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` | 公证用 | 同上 |
 | `MIRROR_SSH_KEY` / `MIRROR_KNOWN_HOSTS` | 推送自建镜像节点的私钥与固定主机公钥 | 镜像同步 |
-| `WRANGLER_CONFIG` | 推送对象存储镜像的登录配置（含自动续期凭据） | 镜像同步 |
+| `CLOUDFLARE_API_TOKEN` | 唯一的 Cloudflare API Token：推送 R2、同步 R2 白名单、清 CDN 缓存；权限见下 | 镜像同步 |
+
+`CLOUDFLARE_API_TOKEN` 用一份 Custom Token，Zone 范围选 `uxu.me`，需要：Zone → Read、Cache Purge、Cache Rules → Edit（API 名 Cache Settings Write）、Zone WAF → Edit、Zone Settings → Read，以及 Account → Workers R2 Storage → Edit、Account Analytics → Read（R2 巡检也用这一份）。本机同一份存在 `~/.dsh/secrets/cloudflare-migration-token`（600），CI 里只放 Actions Secret，不再配置 `WRANGLER_CONFIG` 那类 OAuth 登录文件。
 
 这些等证书发过来之后一步一步配，配置时会逐项核对。
 
@@ -59,7 +61,7 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
    - 先发布 `desktop-core-v<核心版本>`：六平台完整核心包 `AI-HUB-Core-<核心版本>-<平台>.tar.gz`、`core.json`（地址指向本条 release）、`checksums.txt`；同一版本已存在就沿用已留档的 release（构建字节不同会告警并换回已留档的包），要换内容必须抬核心版本；
    - 再把 `core.json` 作为指针上传到渠道 tag（`desktop-latest` / `desktop-beta`），并清掉固定 tag 里以前堆的旧核心包；外壳安装包与 `latest.json` 不动；
    - `mode=shell` 还会生成 `latest.json` 与 `desktop-v<外壳版本>` 存档，核心包仍只进版本 release；
-6. 发布完成后工作流把本次核心包与指针清单直接推到对象存储与自建节点并核对版本，全程不需要本机参与。
+6. 发布完成后工作流把本次核心包与指针清单直接推到对象存储与自建节点，随后按桶内保留对象同步 R2 精确白名单、清掉三条线路的 CDN 缓存，再逐条核对清单版本；全程不需要本机参与，也不需要人工清缓存。
 
 本机单平台脚本只负责出包与验签，不再上传 release；正式发版只走这条工作流。
 

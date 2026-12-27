@@ -364,9 +364,7 @@ jobs:
         env:
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
           MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
-          WRANGLER_CONFIG: ${{ secrets.WRANGLER_CONFIG }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: d4e5a11b5350adbf467b08edd7bc9db0
         run: |
-          mkdir -p "$HOME/.config/.wrangler/config"
-          printf '%s\n' "$WRANGLER_CONFIG" > "$HOME/.config/.wrangler/config/default.toml"
-          npx --yes wrangler whoami
           node scripts/push-mirrors.mjs --artifacts artifacts --version "${{ inputs.version }}"
