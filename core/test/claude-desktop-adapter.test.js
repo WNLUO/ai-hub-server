@@ -3,6 +3,7 @@
 // 2026-12-26：Claude 桌面端适配器的真实链路测试。经过 AcpClient 的版本协商与能力门控、
 // 经过 createSessionMirror 的历史/实时归约，不再只对着适配器发原始 JSON-RPC。
 // 2026-12-26：上一轮的 turn_duration 标记不污染下一轮。
+// 2026-12-27：镜像收尾词汇跟插件契约（completed / aborted），断言随之改。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -325,7 +326,9 @@ test('上一轮的 turn_duration 不污染下一轮：没有 turnEnd 时仍能�
   assert.ok(elapsed < 700, `应按静默收尾，不能等到超时 (${elapsed}ms)`);
   const after = await mirror.history({ sessionId: 'sess-1' });
   const ended = after.result.value.events.filter((entry) => entry.type === 'turn/end').at(-1);
-  assert.equal(ended.data.reason.kind, 'end_turn');
+  // 2026-12-27：镜像对外统一成插件/App 认的结局词（completed / aborted / error / max-tokens）；
+  // ACP 原词 end_turn 只留在适配器与客户端之间。
+  assert.equal(ended.data.reason.kind, 'completed');
   assert.ok(textsOf(after.result.value.events, 'assistant/message').includes('第二轮回答'));
   mirror.dispose();
   client.close();
@@ -349,7 +352,7 @@ test('非文本块明确报错；cancel 结束等待；session/new 不假装支�
   assert.equal(result.result.ok, true);
   await tick();
   const history = await mirror.history({ sessionId: 'sess-1' });
-  assert.ok(history.result.value.events.some((entry) => entry.type === 'turn/end' && entry.data?.reason?.kind === 'cancelled'));
+  assert.ok(history.result.value.events.some((entry) => entry.type === 'turn/end' && entry.data?.reason?.kind === 'aborted'));
   mirror.dispose();
   client.close();
 });

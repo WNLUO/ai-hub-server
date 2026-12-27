@@ -14,6 +14,10 @@
 // 2026-12-26：共享 app-server 不随适配器普通 close / 换代被杀；历史每次 resume 重放，
 // 审批加超时，桌面端自己发起的轮次也向 App 推 running/idle。Windows 路径只有单测假体，真机未验。
 // 2026-12-26：Windows 上经 npm 装的 codex.cmd 由 windows-shell.js 包 cmd.exe 后启动。
+// 2026-12-27：开关打开后，检测到用户手动打开 Codex 桌面端且连的是别的服务，就带本次地址自动
+// 重开一次；连续三次不成或 30 秒内不重复，免得和用户抢窗口。
+// 2026-12-27：归档接上 Codex 自己那份——session/archive|unarchive 翻成 thread/archive|unarchive；
+// 清单按调用方要求带回归档线程（App 的归档页），桌面窗口自己的列表仍然只拿未归档的。
 
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
@@ -34,6 +38,9 @@ const APPROVAL_OPTIONS = Object.freeze([
 ]);
 const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
+const AUTO_RECONNECT_MAX_ATTEMPTS = 3;
+const AUTO_RECONNECT_COOLDOWN_MS = 30 * 1000;
+const DEFAULT_AUTO_RECONNECT_INTERVAL_MS = 5000;
 const MAX_FILE_CHANGE_CACHE = 200;
 const MAX_ATTACHMENTS = 200;
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -1026,6 +1033,11 @@ function createCodexDesktopAdapter({
   approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
   /** true = 独立会话（Codex CLI）：只起自己的 app-server，不碰桌面窗口。 */
   standalone = false,
+  /** true / 返回布尔值的 getter：手动打开 Codex 时自动带本次地址重开；未给就不轮询。 */
+  autoReconnect = false,
+  /** 轮询间隔与失败冷却可以缩短，方便测试；默认 5 秒 / 30 秒。 */
+  autoReconnectIntervalMs = DEFAULT_AUTO_RECONNECT_INTERVAL_MS,
+  autoReconnectCooldownMs = AUTO_RECONNECT_COOLDOWN_MS,
   dataDir = process.env.DSH_DESKTOP_HOME || pathModule.join(os.homedir(), '.dsh-desktop'),
   logger = null,
 } = {}) {
@@ -1047,6 +1059,10 @@ function createCodexDesktopAdapter({
   let modelCatalog = null;
   let reconnectTimer = null;
   let reconnectAttempts = 0;
+  let autoReconnectTimer = null;
+  let autoReconnectBusy = false;
+  let autoReconnectAttempts = 0;
+  let autoReconnectNextAt = 0;
   const MAX_RECONNECT_ATTEMPTS = 3;
   const approvalTimeout = Number.isFinite(Number(approvalTimeoutMs)) && Number(approvalTimeoutMs) > 0
     ? Math.min(Number(approvalTimeoutMs), DEFAULT_APPROVAL_TIMEOUT_MS)
@@ -1360,8 +1376,9 @@ function createCodexDesktopAdapter({
     return {
       id: 'codex-desktop-restart',
       tone: 'warning',
-      title: 'Codex 桌面端要重启一次才能接入',
-      body: '它现在连的是别的服务，点下面的按钮会让它退出再打开。正在跑的任务会中断。',
+      title: '这个 Codex 窗口还没接上这边的会话',
+      body: '它连的是另一套 Codex 服务，桌面窗口和 App 现在看到的不是同一批会话。'
+        + '点下面的按钮会把它重开一次并接到这边；它正在跑的任务会中断。',
       action: {
         id: 'restart-codex-desktop',
         label: '重启 Codex 桌面端',
@@ -1454,6 +1471,53 @@ function createCodexDesktopAdapter({
     // 连不上也不在这里报错 —— 提示的是「点了会发生什么」，不是「一次连成」。
     void ensureBackend().catch(() => {});
     return desktopNotice();
+  }
+
+  /** 开关当前值：getter 抛错按关闭处理，配置坏了不能成为动用户窗口的理由。 */
+  function autoReconnectWanted() {
+    try {
+      return typeof autoReconnect === 'function' ? autoReconnect() === true : autoReconnect === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 开关打开时，用户自己打开 Codex 桌面端后自动带本次地址重开一次，不用再回 App 点按钮。
+   * 只重开对方窗口；连续失败三次、或距上次不足冷却时间就收手，避免和用户抢窗口。
+   */
+  async function maybeAutoReconnect() {
+    if (closed || standalone || autoReconnectBusy) return;
+    if (!desktopUrl || !autoReconnectWanted()) return;
+    if (Date.now() < autoReconnectNextAt) return;
+    autoReconnectBusy = true;
+    try {
+      const notice = await desktopNotice();
+      if (!notice || notice.id !== 'codex-desktop-restart') {
+        autoReconnectAttempts = 0;
+        return;
+      }
+      if (autoReconnectAttempts >= AUTO_RECONNECT_MAX_ATTEMPTS) return;
+      autoReconnectAttempts += 1;
+      const cooldown = Number(autoReconnectCooldownMs);
+      autoReconnectNextAt = Date.now()
+        + (Number.isFinite(cooldown) && cooldown >= 0 ? cooldown : AUTO_RECONNECT_COOLDOWN_MS);
+      await runNoticeAction('restart-codex-desktop');
+    } catch (error) {
+      warn(`自动接上 Codex 桌面端失败: ${error && error.message ? error.message : String(error)}`);
+    } finally {
+      autoReconnectBusy = false;
+    }
+  }
+
+  /** 只有显式给了开关（true 或 getter）才开轮询；没开时连进程都不查。 */
+  function startAutoReconnect() {
+    if (standalone || autoReconnectTimer) return;
+    if (autoReconnect !== true && typeof autoReconnect !== 'function') return;
+    const raw = Number(autoReconnectIntervalMs);
+    const every = Number.isFinite(raw) && raw >= 10 ? raw : DEFAULT_AUTO_RECONNECT_INTERVAL_MS;
+    autoReconnectTimer = setInterval(() => { void maybeAutoReconnect(); }, every);
+    if (typeof autoReconnectTimer.unref === 'function') autoReconnectTimer.unref();
   }
 
   async function models() {
@@ -1622,6 +1686,12 @@ function createCodexDesktopAdapter({
     if (method === 'thread/name/updated') {
       const row = sessions.get(sessionId);
       if (row) row.title = text(params.threadName) || row.title;
+      return;
+    }
+    if (method === 'thread/archived' || method === 'thread/unarchived') {
+      // 归档变了就丢掉缓存行：桌面窗口自己的 `/api/sessions` 只查未归档，缓存行会把它又
+      // unshift 回列表，看着像「桌面端还留着这条对话」（2026-12-27 用户反馈）。
+      if (method === 'thread/archived') sessions.delete(sessionId);
       return;
     }
     if (method === 'turn/started') {
@@ -2081,23 +2151,40 @@ function createCodexDesktopAdapter({
     };
   }
 
-  async function handleSessionList() {
-    const current = await ensureBackend();
+  /** Codex 的一页页线程清单；`archived` 决定读正常那一册还是 archived_sessions。 */
+  async function listThreads(current, archived) {
     const rows = [];
     let cursor = null;
-    // archived:false 先保持不动：Codex 的归档状态没有进入 ACP session/list 的字段，
-    // App 的归档集合又只认 workspaceRegistry.archivedSessionIds；这里若把归档会话
-    // 一起列出来只会混进普通列表。等宿主镜像补上归档通道后再接。
     for (let page = 0; page < 10; page += 1) {
       const result = await current.request('thread/list', {
         limit: 200,
-        archived: false,
+        archived,
         ...(cursor ? { cursor } : {}),
       });
       const pageRows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.threads) ? result.threads : []);
       rows.push(...pageRows);
       cursor = text(result?.nextCursor);
       if (!cursor || pageRows.length === 0) break;
+    }
+    return rows;
+  }
+
+  /**
+   * 清单。
+   *
+   * `includeArchived` 是给移动端要的：App 的归档视图 = 宿主清单 + 归档集合，只给未归档那份
+   * 归档页就空了；归档行带 `archived: true`，宿主镜像据此维护原生归档集合。
+   * 桌面窗口自己的 `/api/sessions` 不带这个参数，仍只拿未归档线程。
+   */
+  async function handleSessionList(params = {}) {
+    const current = await ensureBackend();
+    const includeArchived = isObject(params) && params.includeArchived === true;
+    const rows = await listThreads(current, false);
+    if (includeArchived) {
+      // 归档读不到不该把正常清单一起打挂：先按只有正常清单返回，下一次列表刷新会补上。
+      try {
+        for (const item of await listThreads(current, true)) rows.push({ ...item, archived: true });
+      } catch { /* archived_sessions 不可读时退化成改动前的行为 */ }
     }
     const out = [];
     const seen = new Set();
@@ -2110,6 +2197,7 @@ function createCodexDesktopAdapter({
         sessionId: id,
         title: sessionTitleOf(item, cached.title),
         cwd: rawPath(item.cwd) || cached.cwd || '',
+        ...(item.archived === true ? { archived: true } : {}),
       });
     }
     for (const [id, cached] of sessions) {
@@ -2147,6 +2235,14 @@ function createCodexDesktopAdapter({
       projects = [];
     }
     return { sessions: out, configOptions, projects };
+  }
+
+  /** 归档 / 取消归档：翻成 Codex 自己的 thread/archive|unarchive，桌面端与 App 看到同一份。 */
+  async function handleSessionArchive(sessionId, archived) {
+    const current = await ensureBackend();
+    await current.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: sessionId });
+    if (archived) sessions.delete(sessionId);
+    return {};
   }
 
   async function handleSessionResume(sessionId, params) {
@@ -2244,6 +2340,9 @@ function createCodexDesktopAdapter({
             set_title: true,
             set_model: true,
             set_config_option: true,
+            // 手机归档要落到 Codex 自己的 archived_sessions，桌面端侧栏才会跟着收起。
+            archive: true,
+            unarchive: true,
           },
         },
         authMethods: [],
@@ -2259,7 +2358,16 @@ function createCodexDesktopAdapter({
       return;
     }
     if (method === 'session/list') {
-      respond(await handleSessionList());
+      respond(await handleSessionList(params));
+      return;
+    }
+    if (method === 'session/archive' || method === 'session/unarchive') {
+      const sessionId = text(params.sessionId);
+      if (!sessionId) {
+        respond(undefined, { code: -32602, message: 'sessionId 不能为空' });
+        return;
+      }
+      respond(await handleSessionArchive(sessionId, method === 'session/archive'));
       return;
     }
     if (method === 'session/load' || method === 'session/resume') {
@@ -2400,6 +2508,10 @@ function createCodexDesktopAdapter({
     closed = true;
     managedDesktop = null;
     cancelReconnect();
+    if (autoReconnectTimer) {
+      clearInterval(autoReconnectTimer);
+      autoReconnectTimer = null;
+    }
     clearPendingInteractions();
     clearPendingApprovals();
     for (const pending of pendingAcp.values()) pending.reject(new Error('适配器已关闭'));
@@ -2417,6 +2529,7 @@ function createCodexDesktopAdapter({
   child.close = child.kill;
   child.desktopNotice = desktopNotice;
   child.runNoticeAction = runNoticeAction;
+  startAutoReconnect();
 
   return child;
 }

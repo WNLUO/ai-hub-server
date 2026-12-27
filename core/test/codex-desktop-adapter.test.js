@@ -1,5 +1,6 @@
 'use strict';
 
+// 2026-12-27：补 session/archive 翻 thread/archive、清单按需带回归档线程、归档通知清缓存行。
 // 2026-12-16：补权限授予、模型切换、断线重连、历史翻页与工具回放的用例。
 // 同日再补：交互请求映射、表单/链接 elicitation、审批展示字段、文件路径缓存与撤销用例。
 // 2026-12-15：Codex 桌面端 ACP 适配器测试。注入假 Codex 后端，只走 stdio JSON-RPC，
@@ -1072,4 +1073,61 @@ test('图片附件超过上限时清掉最旧的，避免目录无限增长', as
   await peer.wait((message) => message.id === 2);
   const files = fs.readdirSync(attachments);
   assert.ok(files.length <= 200, `附件数应被压到 200 以内，实际 ${files.length}`);
+});
+
+test('session/archive 翻成 Codex 的 thread/archive 与 thread/unarchive', async (t) => {
+  const { fake, peer } = mount(t, {
+    'thread/archive': () => ({}),
+    'thread/unarchive': () => ({}),
+  });
+  await initialize(peer);
+
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/archive', params: { sessionId: 'thread-1' } });
+  const archived = await peer.wait((message) => message.id === 2);
+  assert.deepEqual(archived.result, {});
+  assert.deepEqual(fake.calls.at(-1), { method: 'thread/archive', params: { threadId: 'thread-1' } });
+
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/unarchive', params: { sessionId: 'thread-1' } });
+  const restored = await peer.wait((message) => message.id === 3);
+  assert.deepEqual(restored.result, {});
+  assert.deepEqual(fake.calls.at(-1), { method: 'thread/unarchive', params: { threadId: 'thread-1' } });
+});
+
+test('session/list 默认只列未归档线程，带 includeArchived 时把归档线程标出来', async (t) => {
+  const { peer } = mount(t, {
+    'thread/list': (params) => (params && params.archived === true
+      ? { data: [{ id: 'thread-2', name: '归档对话', cwd: '/tmp/project' }] }
+      : { data: [{ id: 'thread-1', name: '正常对话', cwd: '/tmp/project' }] }),
+    'project/list': () => ({ data: [] }),
+  });
+  await initialize(peer);
+
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/list', params: {} });
+  const plain = await peer.wait((message) => message.id === 2);
+  assert.deepEqual(plain.result.sessions.map((row) => row.sessionId), ['thread-1']);
+  assert.equal(plain.result.sessions[0].archived, undefined);
+
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/list', params: { includeArchived: true } });
+  const all = await peer.wait((message) => message.id === 3);
+  assert.deepEqual(all.result.sessions.map((row) => [row.sessionId, row.archived === true]), [
+    ['thread-1', false],
+    ['thread-2', true],
+  ]);
+});
+
+test('thread/archived 之后缓存行不再冒充未归档会话', async (t) => {
+  const { fake, peer } = mount(t, {
+    'thread/start': () => ({ thread: { id: 'thread-cache', name: '缓存对话', cwd: '/tmp/project' } }),
+    'thread/list': () => ({ data: [] }),
+    'project/list': () => ({ data: [] }),
+  });
+  await initialize(peer);
+
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: {} });
+  await peer.wait((message) => message.id === 2);
+
+  fake.emitter.emit('notification', { method: 'thread/archived', params: { threadId: 'thread-cache' } });
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/list', params: {} });
+  const listed = await peer.wait((message) => message.id === 3);
+  assert.deepEqual(listed.result.sessions, []);
 });

@@ -19,6 +19,8 @@
 // 2026-12-23：bridge 覆盖 workspace.list 时先同步 ACP 项目根；apiProxy 挂进宿主服务表供插件宿主装配。
 // 2026-12-26：会话历史按需向 ACP 回放（外部已有会话不再空白）；v1 整消息与 state_update
 // 也进镜像；外部会话摘要带更新时间/预览/运行状态；seq 水位落盘、历史默认不截断。
+// 2026-12-27：手机归档要落到 Codex 自己那份（thread/archive），清单也带回归档线程与归档集合；
+// 轮次收尾折成插件认的 completed / aborted / max-tokens，修「回复完了还显示正在处理」。
 // 2026-12-26：v2 回放/转录的用户消息回声认领回 App 那条（不重复）；ACP 退出给运行中
 // 轮次补 error 收尾并放行排队发送。
 
@@ -135,12 +137,21 @@ function codePointIndexAt(text, unitIndex) {
   return index;
 }
 
-/** ACP 的停止原因折成移动端认得的三种收尾语义。 */
+/**
+ * ACP 的 stopReason 折成移动端事件契约里的四种结局。
+ *
+ * 插件与 App 只认 `completed` / `aborted` / `error` / `max-tokens`（见
+ * dsh-mobile-plugin/lib/mobile/turn-lifecycle.js 的名单）。把 ACP 原词 `end_turn` /
+ * `cancelled` 原样发出去，那一轮在手机侧就永远停在「运行中」：对话页一直是「正在处理」，
+ * 侧栏也一直是「正在进行」（2026-12-27 用户反馈）。
+ */
 function turnReasonKind(value) {
-  const raw = typeof value === 'string' ? value.toLowerCase() : '';
-  if (raw === 'cancel' || raw === 'cancelled' || raw === 'canceled' || raw === 'abort' || raw === 'aborted') return 'cancelled';
-  if (raw === 'error' || raw === 'failed' || raw === 'refusal') return 'error';
-  return 'end_turn';
+  const raw = typeof value === 'string' ? value.toLowerCase().replace(/_/g, '-') : '';
+  if (!raw) return 'completed';
+  if (raw === 'max-tokens' || raw === 'max-token' || raw === 'max-output-tokens') return 'max-tokens';
+  if (raw === 'cancel' || raw === 'cancelled' || raw === 'canceled' || raw === 'abort' || raw === 'aborted' || raw === 'interrupted') return 'aborted';
+  if (raw === 'error' || raw === 'failed' || raw === 'failure' || raw === 'refusal') return 'error';
+  return 'completed';
 }
 
 /** 一条事件里最后可见的文本；会话列表的预览与重启恢复共用同一口径。 */
@@ -284,7 +295,7 @@ function filePathsIn(value, roots) {
  *
  * 落盘历史负责跨重启恢复序号与轮号；本进程只留正在攒的那一轮草稿。
  */
-function createSessionMirror(acp, store = null, catalog = null, imageStore = null, registry = null, interactionBroker = null) {
+function createSessionMirror(acp, store = null, catalog = null, imageStore = null, registry = null, interactionBroker = null, nativeArchived = null) {
   const events = new Map();
   const meta = new Map();
   const titles = new Map();
@@ -1243,14 +1254,33 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       // 还没选 Agent / ACP 断线时，会话列表按空返回：手机那头的工作区仍然能出来，
       // 不能因为一台设备暂时没有 Agent 就把整张列表打成 500。
       let result;
+      // 原生归档的宿主（Codex 桌面端）要把归档线程一起列出来：App 的归档视图靠
+      // 「宿主清单 + 归档集合」过滤，只给未归档的那份，归档页就什么都看不到。
+      // 桌面窗口自己的列表不经过这里（server.js 直接问 ACP），不受影响。
+      let includeArchived = false;
       try {
-        result = await acp.listSessions();
+        includeArchived = typeof acp.can === 'function' && acp.connected === true && acp.can('session/archive');
+      } catch {
+        includeArchived = false;
+      }
+      try {
+        result = await acp.listSessions(includeArchived ? { includeArchived: true } : {});
         await syncAcpProjects(acp, registry, { refresh: false });
       } catch {
         return ok({ items: [] });
       }
       knownSessionsReady = true;
       const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+      // 宿主自己那份归档集合：每份成功清单整份重建。清单读失败走上面的空列表，
+      // 那份不能把上次的账清掉（否则归档行会瞬间回到正常列表）。
+      if (nativeArchived instanceof Set) {
+        nativeArchived.clear();
+        for (const item of sessions) {
+          if (!item || item.archived !== true) continue;
+          const id = String(item.sessionId || '');
+          if (id) nativeArchived.add(id);
+        }
+      }
       const snapshot = registry && typeof registry.list === 'function' ? registry.list() : null;
       const items = sessions.map((item) => {
         const sessionId = String(item.sessionId || '');
@@ -1266,7 +1296,9 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         const lastMessage = previewOf(item) || String(current.lastMessage || '');
         const itemRunning = item.running === true || item.inProgress === true || item.active === true
           || (typeof item.status === 'string' && /^(running|active|busy|working|in[_-]?progress)$/i.test(item.status));
-        const running = itemRunning || current.running === true;
+        const archived = item.archived === true;
+        // 归档线程不可能还在跑：宿主的 archived 标记比进程内残留的 running 更权威。
+        const running = !archived && (itemRunning || current.running === true);
         const blank = item.blank === true;
         meta.set(sessionId, { ...current, updatedAt, running, lastMessage, blank });
         const approvalCard = [...approvalFrames.values()].find((frame) => frame.sessionId === sessionId) || null;
@@ -1288,18 +1320,25 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
           ...(typeof item.parentSessionId === 'string' && item.parentSessionId ? { parentSessionId: item.parentSessionId } : {}),
           ...(pendingInteraction ? { pendingInteraction } : {}),
           ...(pendingCard ? { pendingCard } : {}),
+          ...(archived ? { archived: true } : {}),
           projections: { values: { title } },
         };
       });
+      const archivedIds = new Set(nativeArchived instanceof Set ? nativeArchived : []);
+      try {
+        if (registry && typeof registry.archivedSessionIds === 'function') {
+          for (const id of registry.archivedSessionIds()) if (typeof id === 'string' && id) archivedIds.add(id);
+        }
+      } catch { /* 登记读失败就先只报宿主那份 */ }
       return ok({
         items,
         ...(snapshot ? {
           revision: snapshot.revision,
           emptyConfirmed: snapshot.emptyConfirmed === true,
           generatedAt: snapshot.generatedAt,
-          archivedSessionIds: registry && typeof registry.archivedSessionIds === 'function' ? registry.archivedSessionIds() : [],
           pinnedSessionIds: registry && typeof registry.pinnedSessionIds === 'function' ? registry.pinnedSessionIds() : [],
         } : {}),
+        ...(snapshot || archivedIds.size > 0 ? { archivedSessionIds: [...archivedIds] } : {}),
       });
     },
 
@@ -1920,7 +1959,7 @@ async function* hostFrames(signal, workspaceRegistry) {
 }
 
 /** 宿主 apiProxy 的最小形状：成功要回 {result:{ok:true,value}}。 */
-function createApiProxy(sessions, roots, catalog = null, workspace = null, workspaceBridge = null, eventSource = null, syncWorkspace = null, interactionBroker = null) {
+function createApiProxy(sessions, roots, catalog = null, workspace = null, workspaceBridge = null, eventSource = null, syncWorkspace = null, interactionBroker = null, nativeArchived = null, sessionArchive = null) {
   /** bridge 的方法是同步信封；只转真正存在的函数，缺方法一律结构化失败，绝不调到 undefined。 */
   const bridged = (namespace, method, fn, shape) => (...args) => {
     try {
@@ -1934,6 +1973,58 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
     }
   };
   const unavailable = (namespace, method) => async () => fail('host-unavailable', `后端还没接上: ${namespace}.${String(method)}`);
+  /**
+   * 宿主自己那份归档集合（Codex 的 thread/archive）。
+   *
+   * App 的归档视图 = 本地登记 ∪ 宿主原生那份：只写本地登记时桌面端不认（用户 2026-12-27 报的
+   * 就是这一条）；只认原生那份又会让老版本留下的纯本地归档从归档页里消失。取并集两边都留。
+   */
+  const nativeArchivedNow = () => (nativeArchived instanceof Set ? [...nativeArchived] : []);
+  const archivedIdsNow = () => {
+    const ids = new Set();
+    try {
+      if (workspace && typeof workspace.archivedSessionIds === 'function') {
+        for (const id of workspace.archivedSessionIds()) if (typeof id === 'string' && id) ids.add(id);
+      }
+    } catch { /* 登记读失败就先只报宿主那份 */ }
+    for (const id of nativeArchivedNow()) if (typeof id === 'string' && id) ids.add(id);
+    return [...ids];
+  };
+  const withArchivedIds = (envelope) => {
+    const value = envelope && envelope.result && envelope.result.ok === true ? envelope.result.value : null;
+    if (!value || typeof value !== 'object' || !Array.isArray(value.archivedSessionIds)) return envelope;
+    const ids = new Set(value.archivedSessionIds);
+    for (const id of nativeArchivedNow()) ids.add(id);
+    return { ...envelope, result: { ...envelope.result, value: { ...value, archivedSessionIds: [...ids] } } };
+  };
+  /**
+   * 有原生归档的 Agent（Codex 桌面端）先把动作落到它自己那份，再写本地登记。
+   *
+   * 归档失败就整件事失败：不能让手机显示「已归档」而桌面侧栏还留着那条对话。
+   * 取消归档是尽力而为——老版本留下的纯本地归档在 Codex 那边本来就没归档过，
+   * 报错不该挡住用户把它从归档页里清掉。
+   */
+  const applyNativeArchive = async (sessionId, archived) => {
+    let supported = false;
+    try {
+      supported = Boolean(sessionArchive) && typeof sessionArchive.supported === 'function'
+        && sessionArchive.supported() === true;
+    } catch {
+      supported = false;
+    }
+    if (!supported || !sessionId) return { ok: true, skipped: true };
+    try {
+      await sessionArchive.set(sessionId, archived);
+    } catch (error) {
+      if (archived) return { ok: false, error: String(error && error.message ? error.message : error) };
+      return { ok: true, failed: true };
+    }
+    if (nativeArchived instanceof Set) {
+      if (archived) nativeArchived.add(sessionId);
+      else nativeArchived.delete(sessionId);
+    }
+    return { ok: true };
+  };
 
   return new Proxy({}, {
     get(_, namespace) {
@@ -1984,7 +2075,7 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
               items: snapshot && Array.isArray(snapshot.items)
                 ? snapshot.items
                 : roots().map((item) => ({ path: item })),
-              archivedSessionIds: workspace && typeof workspace.archivedSessionIds === 'function' ? workspace.archivedSessionIds() : [],
+              archivedSessionIds: archivedIdsNow(),
               pinnedSessionIds: workspace && typeof workspace.pinnedSessionIds === 'function' ? workspace.pinnedSessionIds() : [],
             });
           },
@@ -1996,7 +2087,7 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
             return fail('not-found', `工作区不存在: ${workspaceId}`);
           },
           archivedSessionIds: async () => ok(
-            workspace && typeof workspace.archivedSessionIds === 'function' ? workspace.archivedSessionIds() : [],
+            archivedIdsNow(),
           ),
           pinnedSessionIds: async () => ok(
             workspace && typeof workspace.pinnedSessionIds === 'function' ? workspace.pinnedSessionIds() : [],
@@ -2017,7 +2108,17 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
                     if (typeof syncWorkspace === 'function') {
                       try { await syncWorkspace(); } catch { /* 同步失败仍回已有登记 */ }
                     }
-                    return callBridge(...args);
+                    return withArchivedIds(callBridge(...args));
+                  };
+                }
+                if (method === 'archiveSession' || method === 'unarchiveSession') {
+                  // 手机按归档/取消归档：先过 Agent 自己那份（Codex 的 thread/archive），
+                  // 再写桌面端本地登记。顺序反了会出现「本地已归档、宿主没归档」的半截状态。
+                  return async (...args) => {
+                    const sessionId = String(payloadOf(args[0]).sessionId || '').trim();
+                    const native = await applyNativeArchive(sessionId, method === 'archiveSession');
+                    if (!native.ok) return fail('workspace-archive-failed', `桌面端归档失败：${native.error}`);
+                    return withArchivedIds(callBridge(...args));
                   };
                 }
                 return callBridge;
@@ -2155,6 +2256,30 @@ async function create({ dir, pkg, shell, id }) {
     schedule: scheduleService,
   }));
 
+  /**
+   * Codex 原生归档：`thread/archive` 把线程挪进 Codex 自己的 archived_sessions，桌面端侧栏
+   * 立刻收起。只有声明了 `session/archive` 的适配器才走这条路（其它 Agent / 老适配器退回
+   * 只写本地登记，行为与改动前一致）。
+   */
+  const nativeArchived = new Set();
+  const sessionArchive = acp ? {
+    supported: () => {
+      try {
+        return acp.connected === true && typeof acp.can === 'function' && acp.can('session/archive') === true;
+      } catch {
+        return false;
+      }
+    },
+    set: (sessionId, archived) => {
+      if (archived) {
+        if (typeof acp.archiveSession !== 'function') throw new Error('当前 Agent 不支持归档');
+        return acp.archiveSession(sessionId);
+      }
+      if (typeof acp.unarchiveSession !== 'function') throw new Error('当前 Agent 不支持取消归档');
+      return acp.unarchiveSession(sessionId);
+    },
+  } : null;
+
   // 工作区写桥接是可选模块：没装上时下面所有写动词都走结构化的 host-unavailable。
   let workspaceBridge = null;
   try {
@@ -2219,7 +2344,7 @@ async function create({ dir, pkg, shell, id }) {
   );
 
   const interactionBroker = services.interactionBroker || null;
-  const mirror = acp ? createSessionMirror(acp, historyStore, modelCatalog, imageStore, registry, interactionBroker) : null;
+  const mirror = acp ? createSessionMirror(acp, historyStore, modelCatalog, imageStore, registry, interactionBroker, nativeArchived) : null;
   if (mirror) {
     const originalRoots = mirror.roots.bind(mirror);
     mirror.roots = () => [...new Set([...registry.roots(), ...originalRoots()])];
@@ -2304,6 +2429,8 @@ async function create({ dir, pkg, shell, id }) {
       mirror,
       () => syncAcpProjects(acp, registry, { refresh: true }),
       interactionBroker,
+      nativeArchived,
+      sessionArchive,
     ),
   };
   services.apiProxy = ctx.apiProxy;

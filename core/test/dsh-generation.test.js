@@ -4,6 +4,7 @@
 // 2026-12-13：补上图片引用、流式增量、工具卡、交付卡与跨重启序号的形状守卫。
 // 2026-12-13：补 fork / search / selectModel / projections 的宿主语义与 apiProxy 出口守卫。
 // 2026-12-23：守 bridge 版 workspace.list 在列清单前同步 ACP 项目根，且同步失败不拖垮列表。
+// 2026-12-27：收尾词汇按插件契约归一；归档集合 = 本地登记 ∪ Codex 原生，归档动词先过原生。
 // 2026-12-26：补外部会话历史懒加载、v1 整消息/state_update、queue/steer 并发、外部摘要
 // 元数据与 seq 水位；fork 不支持时改为明确失败（不再本地伪造）；已有本地历史的 v2 会话
 // 重启后 resume 一次并按 messageId 去重（v1 仍只在无本地历史时加载）。
@@ -153,7 +154,9 @@ test('发消息后历史含轮次边界，增量与整段助手消息分别落�
   assert.equal(events[2].data.step, 1);
   assert.equal(events[3].data.chunk.text, '世界');
   assert.equal(events[4].data.message.content[0].text, '你好\n世界');
-  assert.equal(events[5].data.reason.kind, 'end_turn');
+  // 插件与 App 只认 completed / aborted / error / max-tokens；ACP 原词 end_turn 会让那一轮
+  // 在手机侧永远停在运行中（2026-12-27 用户反馈）。
+  assert.equal(events[5].data.reason.kind, 'completed');
   assert.ok(events.every((event, index) => index === 0 || event.seq > events[index - 1].seq));
 
   const listed = await mirror.list();
@@ -385,7 +388,7 @@ test('取消会为正在跑的一轮补 turn/end，异常收尾折成 error', as
   let events = history.result.value.events;
   assert.equal(events.at(-1).type, 'turn/end');
   assert.equal(events.at(-1).data.turn, 2);
-  assert.equal(events.at(-1).data.reason.kind, 'cancelled');
+  assert.equal(events.at(-1).data.reason.kind, 'aborted');
 
   acp.prompt = async () => { throw new Error('agent 挂了'); };
   await assert.rejects(() => mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '再试' }] }), /agent 挂了/);
@@ -988,4 +991,127 @@ test('ACP 退出时给仍在跑的轮次补 error 收尾，并放行排队的发
   assert.notEqual(outcome, 'timeout', '退出后排队发送不能继续等一个已经死掉的轮次');
   assert.equal(outcome.result.ok, true);
   mirror.dispose();
+});
+
+test('轮次收尾词汇统一成插件认的四种结局，回复完不再停在运行中', async () => {
+  const cases = [
+    ['end_turn', 'completed'],
+    ['cancelled', 'aborted'],
+    ['max_tokens', 'max-tokens'],
+    ['failed', 'error'],
+  ];
+  for (const [raw, expected] of cases) {
+    const acp = fakeAcp();
+    acp.protocolVersion = 2;
+    acp.prompt = async (sessionId) => {
+      acp.emit('update', {
+        sessionId,
+        update: { sessionUpdate: 'state_update', state: 'idle', stopReason: raw },
+      });
+      return { stopReason: raw };
+    };
+    const mirror = createSessionMirror(acp);
+    await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '你好' }] });
+    const events = (await mirror.history({ sessionId: 's1' })).result.value.events;
+    assert.equal(events.at(-1).type, 'turn/end');
+    assert.equal(events.at(-1).data.reason.kind, expected, `stopReason=${raw}`);
+    assert.equal((await mirror.list()).result.value.items[0].running, false, `stopReason=${raw} 之后不能还在跑`);
+    mirror.dispose();
+  }
+});
+
+test('Codex 归档线程回到清单并进归档集合，原生已归档的行按未运行上报', async () => {
+  const acp = fakeAcp();
+  acp.connected = true;
+  acp.can = (method) => method === 'session/archive';
+  acp.listSessions = async (params) => ({
+    sessions: [
+      { sessionId: 's1', title: '正常对话', cwd: '/tmp/project' },
+      ...(params && params.includeArchived
+        ? [{ sessionId: 's2', title: '归档对话', cwd: '/tmp/project', archived: true, running: true }]
+        : []),
+    ],
+  });
+  const nativeArchived = new Set();
+  const mirror = createSessionMirror(acp, null, null, null, fakeRegistry(), null, nativeArchived);
+  const listed = await mirror.list();
+  const rows = listed.result.value.items;
+  assert.deepEqual(rows.map((row) => row.sessionId), ['s1', 's2']);
+  assert.equal(rows[1].archived, true);
+  assert.equal(rows[1].running, false, '归档线程不可能还在跑');
+  assert.deepEqual([...nativeArchived], ['s2']);
+  assert.deepEqual([...listed.result.value.archivedSessionIds].sort(), ['old-1', 's2']);
+  mirror.dispose();
+});
+
+test('手机归档先落 Codex 原生 thread/archive，原生失败就不写本地登记', async () => {
+  const native = [];
+  const bridgeCalls = [];
+  const bridge = {
+    archiveSession: (payload) => {
+      bridgeCalls.push(['archive', payload.sessionId]);
+      return envelope({ archivedSessionIds: ['s1'] });
+    },
+    unarchiveSession: (payload) => {
+      bridgeCalls.push(['unarchive', payload.sessionId]);
+      return envelope({ archivedSessionIds: [] });
+    },
+    list: () => envelope({ items: [], archivedSessionIds: [] }),
+  };
+  const sessionArchive = {
+    supported: () => true,
+    set: (sessionId, archived) => {
+      if (sessionId === 'boom' && archived) throw new Error('Codex 服务未连接');
+      native.push([sessionId, archived]);
+    },
+  };
+  const nativeArchived = new Set();
+  const proxy = createApiProxy({}, () => [], null, { archivedSessionIds: () => [] }, bridge, null, null, null, nativeArchived, sessionArchive);
+
+  const archived = await proxy.workspace.archiveSession({ sessionId: 's1' });
+  assert.equal(archived.result.ok, true);
+  assert.deepEqual(native, [['s1', true]]);
+  assert.deepEqual(bridgeCalls, [['archive', 's1']]);
+  assert.deepEqual(archived.result.value.archivedSessionIds, ['s1']);
+  assert.deepEqual([...nativeArchived], ['s1']);
+
+  const failed = await proxy.workspace.archiveSession({ sessionId: 'boom' });
+  assert.equal(failed.result.ok, false);
+  assert.equal(failed.result.error.code, 'workspace-archive-failed');
+  assert.deepEqual(bridgeCalls, [['archive', 's1']], '原生归档失败时不能落本地登记');
+
+  const unarchived = await proxy.workspace.unarchiveSession({ sessionId: 's1' });
+  assert.equal(unarchived.result.ok, true);
+  assert.deepEqual(native, [['s1', true], ['s1', false]]);
+  assert.deepEqual([...nativeArchived], []);
+});
+
+test('Agent 没声明原生归档时，归档照旧只写本地登记', async () => {
+  const native = [];
+  const bridge = {
+    archiveSession: () => envelope({ archivedSessionIds: ['s1'] }),
+  };
+  const sessionArchive = {
+    supported: () => false,
+    set: (...args) => { native.push(args); },
+  };
+  const proxy = createApiProxy({}, () => [], null, null, bridge, null, null, null, new Set(), sessionArchive);
+  const archived = await proxy.workspace.archiveSession({ sessionId: 's1' });
+  assert.equal(archived.result.ok, true);
+  assert.deepEqual(native, []);
+});
+
+test('workspace.list 的归档集合 = 本地登记 ∪ Codex 原生那份', async () => {
+  const bridge = {
+    list: () => envelope({ items: [], archivedSessionIds: ['old-1'] }),
+    archiveSession: () => envelope({ archivedSessionIds: ['old-1', 'new-1'] }),
+  };
+  const nativeArchived = new Set(['native-1']);
+  const proxy = createApiProxy({}, () => [], null, null, bridge, null, null, null, nativeArchived);
+  const listed = await proxy.workspace.list({});
+  assert.deepEqual([...listed.result.value.archivedSessionIds].sort(), ['native-1', 'old-1']);
+  // 归档动词的返回体也带同一份并集：App 拿到回执就重排侧栏，不能再回头多拉一次清单。
+  const archived = await proxy.workspace.archiveSession({ sessionId: 'new-1' });
+  assert.equal(archived.result.ok, true);
+  assert.deepEqual([...archived.result.value.archivedSessionIds].sort(), ['native-1', 'new-1', 'old-1']);
 });

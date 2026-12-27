@@ -15,6 +15,8 @@
 // 2026-12-26：同会话 v2 并发 prompt 忙时拒绝并暴露 isBusy；退出/关闭统一拒绝在途轮次、撤销待审批；
 // v1 能力位兼容 loadSession 与 sessionCapabilities；setModel 回退列表带回来的目录。
 // 2026-12-26：connect 接受 windowsVerbatimArguments，供 Windows .cmd 包装后的命令透传。
+// 2026-12-27：补 session/archive 与 session/unarchive（Codex 桌面端原生归档），按适配器声明的
+// capabilities.session.archive 走同一套能力闸；未声明时抛错，由上层退回只写本地登记。
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -1102,6 +1104,25 @@ class AcpClient extends EventEmitter {
       disposeV2EventState(id);
     }
     return result;
+  }
+
+  /**
+   * 原生归档（只有声明了 `capabilities.session.archive` 的适配器才有，目前是 Codex 桌面端）。
+   *
+   * 未声明的 Agent 会在 `#request` 的能力闸上抛错，调用方据此退回只写本地登记；
+   * 声明了却失败的错误原样上抛，让手机看到真实的失败原因，而不是「已归档」的假象。
+   */
+  archiveSession(sessionId) {
+    const id = text(sessionId);
+    if (!id) return Promise.reject(new Error('归档需要 sessionId'));
+    return this.#request('session/archive', { sessionId: id });
+  }
+
+  /** 取消原生归档；与 archiveSession 同一套能力闸。 */
+  unarchiveSession(sessionId) {
+    const id = text(sessionId);
+    if (!id) return Promise.reject(new Error('取消归档需要 sessionId'));
+    return this.#request('session/unarchive', { sessionId: id });
   }
 
   /** 只从 session/new 与 session/load 已经拿到的选项合成目录，不编造任何 id。 */
