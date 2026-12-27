@@ -8,7 +8,7 @@
 仓库根执行：
 
 ```sh
-node tools/full-flow/run.mjs
+node dsh-desktop/tools/full-flow/run.mjs
 ```
 
 默认隔离启动一个桌面核心（`tmp/desktop-full-flow/home-<时间>`），跑完自动收掉；也可传
@@ -28,3 +28,4 @@ node tools/full-flow/run.mjs
 
 两台容器（Windows / Debian）上按正常用户形态装好桌面端、一次配好防火墙与自动更新后，
 同一套脚本可加 `--base-url` 直接打测试机，不需要进 Windows 终端逐条执行命令。
+测试机前置与加速见 `NOTES-windows-vm.md`。

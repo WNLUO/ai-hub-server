@@ -3,6 +3,7 @@
  *
  * 核心包只从我们自己的桌面发布源（core.json + 平台核心包）取，不再经过 npm；
  * 清单、下载、解包命令全部走假体，不联网、不写仓库。
+ * 2026-12-26：补版本比较的预发布与构建元数据语义。
  */
 
 'use strict';
@@ -16,6 +17,7 @@ const path = require('node:path');
 const {
   createPackageManager,
   chooseStartupPackage,
+  compareVersions,
   targetKey,
   PACKAGE_NAME,
   POINTER_SOURCE,
@@ -117,6 +119,14 @@ test('平台键与桌面发布产物的 target 一致', () => {
   assert.equal(targetKey('linux', 'x64'), 'linux-x86_64');
   assert.equal(targetKey('linux', 'arm64'), 'linux-aarch64');
   assert.equal(targetKey('freebsd', 'x64'), '');
+});
+
+test('版本比较：数字段按数值，正式版高于同号预发布，构建元数据不参与', () => {
+  assert.ok(compareVersions('0.1.10', '0.1.9') > 0);
+  assert.ok(compareVersions('0.1.13', '0.1.13-beta.1') > 0);
+  assert.ok(compareVersions('0.1.13-beta.2', '0.1.13-beta.1') > 0);
+  assert.ok(compareVersions('0.1.13-1', '0.1.13-alpha') < 0);
+  assert.equal(compareVersions('0.1.13+sha.2', '0.1.13'), 0);
 });
 
 test('check 读自己发布源的清单，只比较随包与已装版本，不写盘', async (t) => {

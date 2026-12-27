@@ -1,3 +1,4 @@
+// 2026-12-26：控制口写请求不再放行无 Origin 的本机直连；测试用同源页面 Origin 激活脚本 Agent。
 // 桌面端全流程测试主入口：隔离无头起核心 → 脚本 Agent → 密封配对 → 主链与能力面逐条断言。
 // 不碰真模型、不碰模拟器、不碰真手机；产物落 tmp/desktop-full-flow/<时间>/。
 import fs from 'node:fs';
@@ -9,8 +10,8 @@ import { pair, request, openStream } from './client.mjs';
 import { runSweep } from './sweep.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, '..');
-const coreServer = path.join(root, 'core/src/server.js');
+const root = path.resolve(here, '../../..');
+const coreServer = path.join(root, 'dsh-desktop/core/src/server.js');
 const scriptAgent = path.join(here, 'script-agent.js');
 const scenarioFile = path.join(here, 'scenario.json');
 
@@ -65,14 +66,14 @@ async function startCore() {
   if (baseUrl) return;
   fs.mkdirSync(homeDir, { recursive: true });
   core = spawn(process.execPath, [coreServer], {
-    cwd: root,
+    cwd: path.join(root, 'dsh-desktop'),
     env: {
       ...process.env,
       DSH_DESKTOP_HOME: homeDir,
       DSH_DESKTOP_PORT: String(port),
       DSH_DESKTOP_LAN_PORT: String(port + 1),
       DSH_DESKTOP_PLUGIN_HOST: '1',
-      DSH_DESKTOP_PACKAGE: path.join(root, 'node_modules', 'dsh-mobile-plugin'),
+      DSH_DESKTOP_PACKAGE: path.join(root, 'dsh-mobile-plugin'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -91,7 +92,7 @@ const url = () => baseUrl || `http://127.0.0.1:${port}`;
 async function activateScriptAgent() {
   await fetch(`${url()}/api/agent`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:5173' },
     body: JSON.stringify({ command: process.execPath, args: [scriptAgent, scenarioFile], cwd: root }),
   }).then(async (res) => {
     const body = await res.json();

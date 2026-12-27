@@ -2,13 +2,15 @@
 
 // 2026-12-12：桌面端会话历史的本机落盘。一条事件一行 JSONL，文件名只由 sessionId
 // 的哈希决定，绝不让 sessionId 参与路径拼接；事件原样保存，不改 data 的层级。
-// 会话总数有上限，超出后保留最新的 maxEvents 条；坏行在读取时跳过。
+// 2026-12-26：默认不再裁剪历史（maxEvents 只留给测试/受限场景）；append 不再每条
+// 整文件回读；新增跨重启的 seq 水位（不落盘的实时帧也占号，重启后不能撞号）。
 
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
 const INDEX_FILE = 'index.json';
+const SEQ_FILE = 'seq.json';
 
 /**
  * sessionId 到文件名的唯一映射：只取 sha256，固定长度、只含十六进制字符，
@@ -24,12 +26,15 @@ function isEvent(value) {
     && typeof value.seq === 'number' && Number.isFinite(value.seq);
 }
 
-function createHistoryStore({ dir, maxEvents = 5000 } = {}) {
+function createHistoryStore({ dir, maxEvents = null } = {}) {
   if (typeof dir !== 'string' || !dir) throw new TypeError('dir 必须是目录路径');
   fs.mkdirSync(dir, { recursive: true });
 
-  const limit = Number.isFinite(maxEvents) && maxEvents > 0 ? Math.floor(maxEvents) : 5000;
+  const limit = Number.isFinite(maxEvents) && maxEvents > 0 ? Math.floor(maxEvents) : null;
   const indexFile = path.join(dir, INDEX_FILE);
+  const seqFile = path.join(dir, SEQ_FILE);
+  const counts = new Map();
+  let seqHigh = null;
 
   function readIndex() {
     try {
@@ -44,6 +49,27 @@ function createHistoryStore({ dir, maxEvents = 5000 } = {}) {
     const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
     fs.writeFileSync(tmp, text, 'utf8');
     fs.renameSync(tmp, file);
+  }
+
+  /** 不落盘帧（标题、审批、压缩等）也要占一个全局序号，重启后从这里接着往下数。 */
+  function maxSeq() {
+    if (seqHigh !== null) return seqHigh;
+    try {
+      const raw = JSON.parse(fs.readFileSync(seqFile, 'utf8'));
+      const value = Number(raw && raw.seq);
+      seqHigh = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    } catch {
+      seqHigh = 0;
+    }
+    return seqHigh;
+  }
+
+  function bumpSeq(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return;
+    if (number <= maxSeq()) return;
+    seqHigh = Math.floor(number);
+    atomicWrite(seqFile, JSON.stringify({ seq: seqHigh }));
   }
 
   function saveIndex(sessionId, key) {
@@ -84,14 +110,19 @@ function createHistoryStore({ dir, maxEvents = 5000 } = {}) {
   function append(sessionId, event) {
     const key = encodeSessionFile(sessionId);
     const file = path.join(dir, key);
+    let count = counts.get(key);
+    if (count === undefined) {
+      try { count = fs.existsSync(file) ? parseFile(file).length : 0; } catch { count = 0; }
+    }
     fs.appendFileSync(file, `${JSON.stringify(event)}\n`, 'utf8');
     saveIndex(sessionId, key);
-
-    const events = parseFile(file);
-    if (events.length > limit) {
-      const kept = events.slice(-limit).map((item) => JSON.stringify(item)).join('\n');
-      atomicWrite(file, `${kept}\n`);
+    count += 1;
+    if (limit && count > limit) {
+      const kept = parseFile(file).slice(-limit);
+      count = kept.length;
+      atomicWrite(file, `${kept.map((item) => JSON.stringify(item)).join('\n')}\n`);
     }
+    counts.set(key, count);
     return event;
   }
 
@@ -134,6 +165,7 @@ function createHistoryStore({ dir, maxEvents = 5000 } = {}) {
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
+    counts.delete(key);
     const index = readIndex();
     if (Object.prototype.hasOwnProperty.call(index, key)) {
       delete index[key];
@@ -150,7 +182,7 @@ function createHistoryStore({ dir, maxEvents = 5000 } = {}) {
     // 全程同步写盘，没有持有文件描述符或定时器
   }
 
-  return { append, read, replace, clear, list, close };
+  return { append, read, replace, clear, list, close, maxSeq, bumpSeq };
 }
 
 module.exports = { createHistoryStore, encodeSessionFile };

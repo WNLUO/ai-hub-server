@@ -9,7 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createAgentCatalog } = require('../src/agent-catalog.js');
-const { vendorProcessOf } = require('../src/server.js');
+const { vendorProcessOf, resolveActivation } = require('../src/server.js');
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vendor-'));
@@ -51,4 +51,38 @@ test('vendorProcessOf 只为显式 claude-code 返回工厂，其余一律 null'
   assert.equal(vendorProcessOf({ command: 'claude' }), null); // 按命令名不猜
   assert.equal(vendorProcessOf({}), null);
   assert.equal(vendorProcessOf(null), null);
+});
+
+test('Claude 桌面端激活：目录解析出非空 command 与 vendor，激活层原样带到连接参数', (t) => {
+  const dir = tmpdir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionsDir, '1.json'), JSON.stringify({
+    pid: process.pid,
+    sessionId: 'vendor-session',
+    name: 'vendor chat',
+    cwd: dir,
+    messagingSocketPath: path.join(dir, '.claude', 'sock'),
+  }));
+  const catalog = createAgentCatalog({
+    configPath: path.join(dir, 'agent-catalog.json'),
+    homeDir: dir,
+    platform: 'darwin',
+    arch: 'arm64',
+  });
+  const got = catalog.get('claude-desktop');
+  assert.equal(got.ok, true);
+  assert.equal(got.agent.vendor, 'claude-desktop');
+  assert.equal(got.agent.command, process.execPath);
+
+  const activated = resolveActivation({
+    launcher: { resolve: (spec) => ({ ok: true, launch: spec }) },
+    catalog,
+    id: 'claude-desktop',
+  });
+  assert.equal(activated.ok, true);
+  assert.equal(activated.vendor, 'claude-desktop');
+  assert.equal(activated.command, process.execPath);
+  assert.deepEqual(activated.args, []);
 });

@@ -12,6 +12,9 @@
 // 声明 capabilities.cancel；Agent 的 $/cancel_request 只撤掉对应的待审批请求。v1 一律不碰。
 // 2026-12-23：补齐客户端 fs 面——initializeParams 声明 fs.readTextFile / fs.writeTextFile /
 // fs.workspace.listRoots，#onRequest 分发这三个方法；根目录由构造选项 rootsProvider 注入。
+// 2026-12-26：同会话 v2 并发 prompt 忙时拒绝并暴露 isBusy；退出/关闭统一拒绝在途轮次、撤销待审批；
+// v1 能力位兼容 loadSession 与 sessionCapabilities；setModel 回退列表带回来的目录。
+// 2026-12-26：connect 接受 windowsVerbatimArguments，供 Windows .cmd 包装后的命令透传。
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -19,6 +22,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { JsonRpcPeer } = require('./jsonrpc.js');
+const { disposeV2EventState } = require('./acp-v2-events.js');
 
 const CLIENT_INFO = { name: 'dsh-desktop', version: '0.1.0' };
 
@@ -158,6 +162,14 @@ function isDeclared(caps, path) {
     nodes = next;
   }
   return nodes.length > 0;
+}
+
+/** v1 的旧能力位：loadSession 是顶层布尔，sessionCapabilities 是 v2 风格的另一种声明写法。 */
+function isDeclaredV1Capability(caps, method) {
+  if (method === 'session/load') return isDeclared(caps, ['loadSession']);
+  if (method === 'session/list') return isDeclared(caps, ['sessionCapabilities', 'list']);
+  if (method === 'session/resume') return isDeclared(caps, ['sessionCapabilities', 'resume']);
+  return false;
 }
 
 // v2 的支持标记是对象：出现过且非 null 即视为支持，null/未出现视为不支持。
@@ -368,12 +380,22 @@ class AcpClient extends EventEmitter {
     return this.peer !== null;
   }
 
-  async connect({ command, args = [], cwd, env, timeoutMs = 15000, preferredVersion, createProcess } = {}) {
+  async connect({
+    command,
+    args = [],
+    cwd,
+    env,
+    timeoutMs = 15000,
+    preferredVersion,
+    createProcess,
+    windowsVerbatimArguments = false,
+  } = {}) {
     if (this.peer) throw new Error('已经连着 Agent，不能重复连接');
     const processOptions = {
       cwd: cwd || undefined,
       env: env ? { ...process.env, ...env } : undefined,
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     };
     // 厂商适配器用它返回的假子进程替换 spawn；默认路径与调用签名保持原样。
     const child = typeof createProcess === 'function'
@@ -398,7 +420,7 @@ class AcpClient extends EventEmitter {
     peer.on('request', (request) => this.#onRequest(request));
     peer.on('session/update', (params) => this.#onSessionUpdate(params));
     peer.on('$/cancel_request', (params) => this.#onCancelRequest(params));
-    peer.on('exit', (info) => this.#emitExit(info));
+    peer.on('exit', (info) => this.#onPeerExit(peer, info));
 
     const versions = versionOrder(preferredVersion);
     try {
@@ -465,6 +487,52 @@ class AcpClient extends EventEmitter {
     this.emit('exit', info && typeof info === 'object' ? info : { code: null, signal: null });
   }
 
+  #onPeerExit(peer, info) {
+    if (this.peer !== peer) return;
+    this.#shutdown({
+      info: info && typeof info === 'object' ? info : { code: null, signal: null },
+      message: 'ACP 进程已退出，轮次取消',
+      code: 'agent-exited',
+      killChild: false,
+    });
+  }
+
+  /** 连接断开/关闭的统一收尾：拒绝在途轮次、撤销待答请求、清空连接状态。 */
+  #shutdown({ info, message, code, killChild }) {
+    const hadPeer = this.peer !== null;
+    for (const waiter of [...this.#turns.values()]) {
+      const error = new Error(message);
+      if (code) error.code = code;
+      waiter.reject(error);
+    }
+    this.#turns.clear();
+    for (const [id, pending] of [...this.#pendingPermissions]) {
+      try { this.emit('permission-cancelled', { id: pending.request?.id ?? id, request: pending.request }); } catch { /* 单个监听器不影响收尾 */ }
+      try { pending.cancel(); } catch { /* 连接已经断了 */ }
+    }
+    this.#pendingPermissions.clear();
+    for (const [id, pending] of [...this.#pendingInteractions]) {
+      try { this.emit('interaction-cancelled', { id: pending.request?.id ?? id, request: pending.request }); } catch { /* 单个监听器不影响收尾 */ }
+      try { pending.cancel(); } catch { /* 连接已经断了 */ }
+    }
+    this.#pendingInteractions.clear();
+    if (killChild && this.child && !this.child.killed) {
+      try { this.child.kill(); } catch { /* 进程已经退出 */ }
+    }
+    this.peer = null;
+    this.child = null;
+    this.protocolVersion = null;
+    this.agentInfo = null;
+    this.capabilities = null;
+    this.capabilitySnapshot = null;
+    this.authMethods = [];
+    this.#sessionConfigs.clear();
+    this.#catalogConfig = null;
+    this.#catalogProjects = [];
+    this.#cancellable.clear();
+    if (hadPeer) this.#emitExit(info || { code: null, signal: null });
+  }
+
   // v2 下 session/update 原样转发出去，另外拆出状态给上层；idle 才结束一轮 prompt。
   #onSessionUpdate(params) {
     this.emit('update', params);
@@ -472,6 +540,7 @@ class AcpClient extends EventEmitter {
     const update = isObject(params) ? params.update : null;
     if (!isObject(update)) return;
     this.#trackCancellable(params, update);
+    if (update.sessionUpdate !== 'state_update') return;
     const state = text(update.state);
     if (!state) return;
     this.emit('state', { state, stopReason: update.stopReason ?? null, sessionId: params.sessionId });
@@ -499,6 +568,11 @@ class AcpClient extends EventEmitter {
 
   #beginTurn(sessionId) {
     const id = text(sessionId);
+    if (this.#turns.has(id)) {
+      const error = new Error('该会话已有进行中的轮次，请等待结束或先停止');
+      error.code = 'session-busy';
+      throw error;
+    }
     let resolve;
     let reject;
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -548,8 +622,16 @@ class AcpClient extends EventEmitter {
     const isV2 = this.protocolVersion === 2;
     const send = (payload) => {
       // v1 的 { optionId } 形状一字不动；v2 走协议要求的 outcome 信封。
-      if (isV2) respond(payload);
-      else respond({ optionId: payload.optionId });
+      if (isV2) {
+        respond(payload);
+        return;
+      }
+      if (payload && typeof payload.optionId === 'string' && payload.optionId) {
+        respond({ optionId: payload.optionId });
+        return;
+      }
+      // v1 没有 outcome 信封；没有可选的拒绝项时只能回错误，绝不能回一个 allow。
+      respond(undefined, { code: -32000, message: '审批未获同意，已按拒绝处理' });
     };
     let answered = false;
     const finish = (payload) => {
@@ -562,11 +644,13 @@ class AcpClient extends EventEmitter {
       ? { outcome: { outcome: 'selected', optionId } }
       : { optionId });
     const cancel = () => finish({ outcome: { outcome: 'cancelled' } });
-    if (isV2) this.#pendingPermissions.set(String(id), { cancel, request: { id, ...params } });
+    // 两个版本都记：退出/关闭时要能把手机上的审批卡一并收掉；v1 的 `$/cancel_request` 仍不处理。
+    this.#pendingPermissions.set(String(id), { cancel, request: { id, ...params } });
     if (this.listenerCount('permission') === 0) {
-      const deny = options.find((o) => String(o.kind || '').startsWith('reject')) || options[0];
+      const deny = options.find((o) => String(o.kind || '').startsWith('reject'));
       this.emit('log', '没有审批处理器，工具调用按拒绝处理\n');
-      reply(deny?.optionId ?? 'reject');
+      if (deny && deny.optionId !== undefined) reply(deny.optionId);
+      else cancel();
       return;
     }
     this.emit('permission', { id, ...params, respond: reply, cancel });
@@ -699,7 +783,26 @@ class AcpClient extends EventEmitter {
       return methodPaths(name).some((path) => isDeclaredV2(caps, path));
     }
     if (name === CONFIG_OPTION_METHOD && hasConfigOptionCapability(caps)) return true;
+    if (isDeclaredV1Capability(caps, name)) return true;
     return methodPaths(name).some((path) => isDeclared(caps, path));
+  }
+
+  /**
+   * 只读：初始化握手里 Agent 自己报的 prompt 内容能力。
+   * v1 在 agentCapabilities.promptCapabilities，v2 在 capabilities.prompt。
+   * 没报的格子是 null（未知，不能当成不支持）；只有明确的 false 才是否定。
+   */
+  promptCapabilities() {
+    const caps = isObject(this.capabilities) ? this.capabilities : {};
+    const raw = this.protocolVersion === 2
+      ? (isObject(caps.prompt) ? caps.prompt : null)
+      : (isObject(caps.promptCapabilities) ? caps.promptCapabilities : null);
+    const flag = (name) => (raw && typeof raw[name] === 'boolean' ? raw[name] : null);
+    return {
+      image: flag('image'),
+      audio: flag('audio'),
+      embeddedContext: flag('embeddedContext'),
+    };
   }
 
   #assertCan(method) {
@@ -824,7 +927,12 @@ class AcpClient extends EventEmitter {
       return this.#request('session/prompt', params, { timeoutMs: 0 });
     }
     // v2：先挂好等待者再发请求，回包只是插入确认，真正的结果等 idle state_update。
-    const waiter = this.#beginTurn(id);
+    let waiter;
+    try {
+      waiter = this.#beginTurn(id);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const ack = this.#request('session/prompt', params, { timeoutMs: 0 });
     return (async () => {
       try {
@@ -836,6 +944,11 @@ class AcpClient extends EventEmitter {
         throw error;
       }
     })();
+  }
+
+  /** 供镜像层查询该会话是否已有 v2 轮次在等 idle；v1 适配器自行拦截并发。 */
+  isBusy(sessionId) {
+    return this.#turns.has(text(sessionId));
   }
 
   cancel(sessionId) {
@@ -938,7 +1051,13 @@ class AcpClient extends EventEmitter {
     if (!sessionId || !wanted) throw new Error('sessionId 与 model 不能为空，无法切换模型');
 
     const stored = this.#sessionConfigs.get(sessionId) || { configOptions: [], modes: null };
-    const modelConfig = findModelConfig(stored.configOptions, wanted);
+    const catalogOptions = this.#catalogConfig ? this.#catalogConfig.configOptions : [];
+    let modelConfig = findModelConfig(stored.configOptions, wanted);
+    let configOptions = stored.configOptions;
+    if (!modelConfig) {
+      modelConfig = findModelConfig(catalogOptions, wanted);
+      if (modelConfig) configOptions = catalogOptions;
+    }
     if (!modelConfig) {
       // 本地目录没有这个模型时才走老的 session/set_model，而且要 Agent 明确声明过。
       if (!this.can('setModel')) throw new Error('这个 Agent 不支持切换模型');
@@ -955,7 +1074,9 @@ class AcpClient extends EventEmitter {
     }
 
     const effort = text(spec.reasoningEffort);
-    const effortConfig = findEffortConfig(stored.configOptions, effort);
+    const effortConfig = findEffortConfig(configOptions, effort)
+      || findEffortConfig(stored.configOptions, effort)
+      || findEffortConfig(catalogOptions, effort);
     await this.setConfigOption({ sessionId, configId: modelConfig.configId, value: modelConfig.value });
     if (effortConfig) {
       await this.setConfigOption({ sessionId, configId: effortConfig.configId, value: effortConfig.value });
@@ -968,13 +1089,19 @@ class AcpClient extends EventEmitter {
     return { ok: true, selected };
   }
 
-  closeSession(sessionId) {
+  async closeSession(sessionId) {
     const id = text(sessionId);
-    for (const key of this.#cancellable.keys()) {
-      if (key.startsWith(`${id}\u0000`)) this.#cancellable.delete(key);
+    const result = this.protocolVersion === 2
+      ? await this.#request('session/close', { sessionId })
+      : await this.#notify('session/close', { sessionId });
+    if (id) {
+      for (const key of this.#cancellable.keys()) {
+        if (key.startsWith(`${id}\u0000`)) this.#cancellable.delete(key);
+      }
+      this.#sessionConfigs.delete(id);
+      disposeV2EventState(id);
     }
-    if (this.protocolVersion === 2) return this.#request('session/close', { sessionId });
-    return this.#notify('session/close', { sessionId });
+    return result;
   }
 
   /** 只从 session/new 与 session/load 已经拿到的选项合成目录，不编造任何 id。 */
@@ -1015,35 +1142,16 @@ class AcpClient extends EventEmitter {
   }
 
   close() {
-    const hadPeer = this.peer !== null;
-    for (const pending of this.#pendingInteractions.values()) {
-      try { pending.cancel(); } catch { /* 连接已经断了 */ }
+    const peer = this.peer;
+    if (peer && typeof peer.close === 'function') {
+      try { peer.close('ACP 客户端已关闭，轮次取消'); } catch { /* 连接已经断了 */ }
     }
-    for (const waiter of this.#turns.values()) {
-      waiter.reject(new Error('ACP 客户端已关闭，轮次取消'));
-    }
-    this.#turns.clear();
-    if (this.child && !this.child.killed) {
-      try {
-        this.child.kill();
-      } catch {
-        // 进程已经退出，无需再杀。
-      }
-    }
-    this.child = null;
-    this.peer = null;
-    this.protocolVersion = null;
-    this.agentInfo = null;
-    this.capabilities = null;
-    this.capabilitySnapshot = null;
-    this.authMethods = [];
-    this.#sessionConfigs.clear();
-    this.#catalogConfig = null;
-    this.#catalogProjects = [];
-    this.#cancellable.clear();
-    this.#pendingPermissions.clear();
-    this.#pendingInteractions.clear();
-    if (hadPeer) this.#emitExit({ code: null, signal: null, reason: 'client-closed' });
+    this.#shutdown({
+      info: { code: null, signal: null, reason: 'client-closed' },
+      message: 'ACP 客户端已关闭，轮次取消',
+      code: 'client-closed',
+      killChild: true,
+    });
   }
 }
 

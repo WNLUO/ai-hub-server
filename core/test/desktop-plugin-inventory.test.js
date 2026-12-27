@@ -204,7 +204,7 @@ test('文档相对路径、包名与语言标记都拒绝路径穿越', (t) => {
   assert.equal(badLanguage.error.code, 'invalid-language');
 });
 
-test('网关 shim 只放行五个只读方法，并按插件认识的形状返回', (t) => {
+test('网关 shim 只放行只读方法，并按插件认识的形状返回', (t) => {
   const { configPath, packagesDir } = fixture(t);
   const shim = createGatewayShim(createPluginInventory({ configPath, packagesDir }));
 
@@ -220,6 +220,9 @@ test('网关 shim 只放行五个只读方法，并按插件认识的形状返�
   assert.equal(registries.result.ok, true);
   assert.equal(registries.result.value.registry, 'https://registry.npmjs.org');
   assert.equal('ok' in registries.result.value, false);
+  const registriesByMobileName = shim.invoke({ namespace: 'pluginManager', method: 'registries', args: {} });
+  assert.equal(registriesByMobileName.result.ok, true);
+  assert.equal(registriesByMobileName.result.value.registry, 'https://registry.npmjs.org');
 
   const versions = shim.invoke({ namespace: 'pluginManager', method: 'listVersions', args: { name: 'dsh-foo' } });
   assert.equal(versions.result.ok, true);
@@ -232,7 +235,7 @@ test('网关 shim 只放行五个只读方法，并按插件认识的形状返�
   assert.match(detail.result.value.markdown, /这是 README 正文/);
 });
 
-test('装/卸/更新/启停/取消等危险方法一律 backend-unavailable，没有未列出就转发的兜底', (t) => {
+test('装/卸/更新/启停/取消等危险方法一律 host-unavailable，没有未列出就转发的兜底', (t) => {
   const { configPath, packagesDir } = fixture(t);
   const shim = createGatewayShim(createPluginInventory({ configPath, packagesDir }));
   const dangerous = [
@@ -253,13 +256,19 @@ test('装/卸/更新/启停/取消等危险方法一律 backend-unavailable，�
   for (const [namespace, method] of dangerous) {
     const response = shim.invoke({ namespace, method, args: { name: 'dsh-foo', spec: 'anything' } });
     assert.equal(response.result.ok, false, `${namespace}.${method} 必须拒绝`);
-    assert.deepEqual(response.result.error, {
-      code: 'backend-unavailable',
-      message: `后端还没接上: ${String(namespace)}.${String(method)}`,
-    });
+    if (namespace === 'pluginManager') {
+      assert.equal(response.result.error.code, 'desktop-plugin-market-readonly');
+      assert.match(response.result.error.message, /AI-HUB Server/);
+      assert.doesNotMatch(response.result.error.message, /版本太旧/);
+    } else {
+      assert.deepEqual(response.result.error, {
+        code: 'host-unavailable',
+        message: `后端还没接上: ${String(namespace)}.${String(method)}`,
+      });
+    }
     assert.equal('value' in response.result, false);
   }
-  assert.equal(shim.invoke().result.error.code, 'backend-unavailable');
+  assert.equal(shim.invoke().result.error.code, 'host-unavailable');
   assert.equal('stream' in shim, false);
 });
 
@@ -326,7 +335,7 @@ test('会话方法接受直接 payload、支持异步返回，失败收敛成结
   assert.deepEqual(cancelled.result.error, { code: 'session-call-failed', message: '取消失败，请重试' });
 });
 
-test('带 sessions 时会话表外方法与危险命名空间仍一律 backend-unavailable', (t) => {
+test('带 sessions 时会话表外方法与危险命名空间仍一律 host-unavailable', (t) => {
   const { configPath, packagesDir } = fixture(t);
   const touched = [];
   const sessions = {
@@ -350,22 +359,26 @@ test('带 sessions 时会话表外方法与危险命名空间仍一律 backend-u
   for (const [namespace, method] of rejected) {
     const response = shim.invoke({ namespace, method, args: { request: { anything: 1 } } });
     assert.equal(response.result.ok, false, `${namespace}.${method} 必须拒绝`);
-    assert.deepEqual(response.result.error, {
-      code: 'backend-unavailable',
-      message: `后端还没接上: ${namespace}.${method}`,
-    });
+    if (namespace === 'pluginManager') {
+      assert.equal(response.result.error.code, 'desktop-plugin-market-readonly');
+    } else {
+      assert.deepEqual(response.result.error, {
+        code: 'host-unavailable',
+        message: `后端还没接上: ${namespace}.${method}`,
+      });
+    }
   }
 
   // 表内但注入体没提供：同样拒绝，不兜底转发。
   const missing = shim.invoke({ namespace: 'session', method: 'prompt', args: {} });
   assert.deepEqual(missing.result.error, {
-    code: 'backend-unavailable',
+    code: 'host-unavailable',
     message: '后端还没接上: session.prompt',
   });
-  // 没传 sessions 时四个必需方法也只是 backend-unavailable，不会调到 undefined 崩掉。
+  // 没传 sessions 时四个必需方法也只是 host-unavailable，不会调到 undefined 崩掉。
   const bare = createGatewayShim(createPluginInventory({ configPath, packagesDir }));
   assert.equal(bare.invoke({ namespace: 'session', method: 'projections', args: {} }).result.error.code,
-    'backend-unavailable');
+    'host-unavailable');
   assert.deepEqual(touched, []);
 });
 
@@ -408,5 +421,5 @@ test('网关拆目录浏览门面信封，插件 host.listDirectory / createDire
   currentPicker = null;
   const missing = await api.host.listDirectory({ rpcId: 'mobile', payload: { path: root } });
   assert.equal(missing.result.ok, false);
-  assert.equal(missing.result.error.code, 'backend-unavailable');
+  assert.equal(missing.result.error.code, 'host-unavailable');
 });

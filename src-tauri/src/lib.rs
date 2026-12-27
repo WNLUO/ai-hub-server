@@ -1,18 +1,25 @@
+// 2026-12-26：菜单栏托盘常驻、官方单实例插件、--hidden 静默启动；外壳版本与安装包路径经环境变量交给核心。
 // 2026-12-25：常驻薄壳——只管窗口与核心进程生命周期；核心按数据目录指针启动，
 // 换代后子进程自动重拉起并刷新窗口，外壳自身永不更新、不重启。
+// 2026-12-25：窗口按 macOS 常规收口：标准标题栏、关窗只收起窗口、Dock 点回来、
+// 中文菜单、窗口位置与大小记忆、单实例；核心输出落 core.log，崩溃重拉带退避。
 // 2026-12-18：打包版优先用随包的 Node、core 和插件；开发期没有 resources 时回退到系统 node。
 // 2026-12-16：退出先给核心发 SIGTERM 等它收尾，超时才强杀，避免留下孤儿进程。
 // 2026-12-12：核心服务按相对路径启动，工作目录必须是 dsh-desktop 而不是 src-tauri；
 // dev 与安装位置不同时可用 DSH_DESKTOP_CORE_CWD 显式指定。
+use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State};
 
 const CORE_PORT: u16 = 37811;
@@ -68,6 +75,231 @@ fn data_home() -> PathBuf {
     PathBuf::from(base).join(".dsh-desktop")
 }
 
+/// 外壳自己的日志：核心的 stdout/stderr 和启动失败都写这里，Finder 启动时也查得到。
+fn log_line(message: &str) {
+    let dir = data_home();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("core.log"))
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+fn window_state_path() -> PathBuf {
+    data_home().join("window.json")
+}
+
+fn read_window_state() -> Option<(i32, i32, u32, u32)> {
+    let raw = std::fs::read_to_string(window_state_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let x = value.get("x")?.as_i64()? as i32;
+    let y = value.get("y")?.as_i64()? as i32;
+    let width = value.get("width")?.as_u64()? as u32;
+    let height = value.get("height")?.as_u64()? as u32;
+    if width < 320 || height < 240 {
+        return None;
+    }
+    Some((x, y, width, height))
+}
+
+fn write_window_state(position: tauri::PhysicalPosition<i32>, size: tauri::PhysicalSize<u32>) {
+    let value = serde_json::json!({
+        "x": position.x,
+        "y": position.y,
+        "width": size.width,
+        "height": size.height,
+    });
+    let dir = data_home();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(window_state_path(), value.to_string());
+}
+
+fn save_window_state<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
+        write_window_state(position, size);
+    }
+}
+
+fn save_webview_window_state<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
+        write_window_state(position, size);
+    }
+}
+
+/// 恢复上次的位置与大小；保存的坐标已经不在任何屏幕上时回到屏幕中央。
+fn apply_window_state<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    let Some((x, y, width, height)) = read_window_state() else {
+        return;
+    };
+    let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+    let on_screen = window
+        .available_monitors()
+        .map(|monitors| {
+            monitors.iter().any(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
+                x < position.x + size.width as i32
+                    && x + width as i32 > position.x
+                    && y < position.y + size.height as i32
+                    && y + height as i32 > position.y
+            })
+        })
+        .unwrap_or(false);
+    if on_screen {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    } else {
+        let _ = window.center();
+    }
+}
+
+fn show_main(handle: &tauri::AppHandle) {
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// 高级设置：先亮出窗口，再让前端切到设置页并触发它自己的展开逻辑。
+fn open_settings(handle: &tauri::AppHandle) {
+    show_main(handle);
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.eval(
+            "window.location.hash = '#settings'; window.dispatchEvent(new Event('dsh-open-settings'));",
+        );
+    }
+}
+
+fn open_data_dir() {
+    let dir = data_home();
+    let _ = std::fs::create_dir_all(&dir);
+    open_path(&dir);
+}
+
+fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(path).spawn();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// 菜单栏图标：22×22 的单色镂空图，macOS 下走模板图，跟随亮/暗菜单栏上色。
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/tray.png");
+
+/// 菜单栏常驻入口：关窗后服务继续跑，从这里能把窗口叫回来或退出。
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open_window =
+        MenuItem::with_id(app, "tray-show-window", "打开主窗口", true, None::<&str>)?;
+    let settings =
+        MenuItem::with_id(app, "tray-open-settings", "高级设置…", true, None::<&str>)?;
+    let open_data =
+        MenuItem::with_id(app, "tray-open-data", "打开数据目录", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "退出 AI-HUB Server", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_window, &settings, &separator, &open_data, &quit],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("tray")
+        .menu(&menu)
+        .tooltip("AI-HUB Server")
+        .show_menu_on_left_click(true);
+    let icon = Image::from_bytes(TRAY_ICON_PNG)?;
+    #[cfg(target_os = "macos")]
+    {
+        // 模板图只画 alpha，系统按亮/暗色自动上色。
+        builder = builder.icon_templated(icon);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.icon(icon);
+    }
+    // 托盘挂在应用的资源表里，句柄丢掉图标也还在。
+    builder.build(app)?;
+    Ok(())
+}
+
+/// 中文菜单：macOS 上默认菜单是英文的，且没有「设置…」和打开数据目录的入口。
+fn build_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+    let about = PredefinedMenuItem::about(app, Some("关于 AI-HUB Server"), None)?;
+    let settings = MenuItem::with_id(app, "open-settings", "高级设置…", true, Some("CmdOrCtrl+,"))?;
+    let show_window =
+        MenuItem::with_id(app, "show-window", "显示主窗口", true, Some("CmdOrCtrl+0"))?;
+    let open_data =
+        MenuItem::with_id(app, "open-data", "打开数据目录", true, None::<&str>)?;
+    let app_sep_one = PredefinedMenuItem::separator(app)?;
+    let app_sep_two = PredefinedMenuItem::separator(app)?;
+    let app_sep_three = PredefinedMenuItem::separator(app)?;
+    let app_sep_four = PredefinedMenuItem::separator(app)?;
+    let services = PredefinedMenuItem::services(app, Some("服务"))?;
+    let hide = PredefinedMenuItem::hide(app, Some("隐藏 AI-HUB Server"))?;
+    let hide_others = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
+    let show_all = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
+    let quit = PredefinedMenuItem::quit(app, Some("退出 AI-HUB Server"))?;
+    let app_menu = Submenu::with_items(
+        app,
+        "AI-HUB Server",
+        true,
+        &[
+            &about,
+            &app_sep_one,
+            &settings,
+            &show_window,
+            &open_data,
+            &app_sep_two,
+            &services,
+            &app_sep_three,
+            &hide,
+            &hide_others,
+            &show_all,
+            &app_sep_four,
+            &quit,
+        ],
+    )?;
+
+    let undo = PredefinedMenuItem::undo(app, Some("撤销"))?;
+    let redo = PredefinedMenuItem::redo(app, Some("重做"))?;
+    let edit_sep_one = PredefinedMenuItem::separator(app)?;
+    let cut = PredefinedMenuItem::cut(app, Some("剪切"))?;
+    let copy = PredefinedMenuItem::copy(app, Some("拷贝"))?;
+    let paste = PredefinedMenuItem::paste(app, Some("粘贴"))?;
+    let select_all = PredefinedMenuItem::select_all(app, Some("全选"))?;
+    let edit_menu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[&undo, &redo, &edit_sep_one, &cut, &copy, &paste, &select_all],
+    )?;
+
+    let fullscreen = PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?;
+    let view_menu = Submenu::with_items(app, "显示", true, &[&fullscreen])?;
+
+    let minimize = PredefinedMenuItem::minimize(app, Some("最小化"))?;
+    let maximize = PredefinedMenuItem::maximize(app, Some("缩放"))?;
+    let window_sep = PredefinedMenuItem::separator(app)?;
+    let close = PredefinedMenuItem::close_window(app, Some("关闭窗口"))?;
+    let window_menu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[&minimize, &maximize, &window_sep, &close],
+    )?;
+
+    Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &window_menu])
+}
+
 /// 随包 Node 的文件名按平台不同：Windows 是可执行文件 node.exe，其它平台是 node。
 #[cfg(windows)]
 const NODE_BIN: &str = "node.exe";
@@ -86,11 +318,8 @@ fn pointer_resources() -> Option<PathBuf> {
     }
 }
 
-/// Windows 上 GUI 进程直接拉起控制台程序会弹一个黑色日志窗；隐藏它，日志落到数据目录。
-#[cfg(windows)]
-fn quiet_core_command(command: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    command.creation_flags(CREATE_NO_WINDOW);
+/// 核心的 stdout/stderr 统一落到数据目录；Windows 上再隐藏控制台黑窗。
+fn configure_core_command(command: &mut Command) {
     let dir = data_home();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(out) = std::fs::OpenOptions::new()
@@ -103,6 +332,26 @@ fn quiet_core_command(command: &mut Command) {
             command.stderr(std::process::Stdio::from(err));
         }
     }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// 安装形态的入口：macOS 是 .app 包本体，其它平台就是可执行文件。核心据此写登录自启。
+fn installed_app_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        // .../AI-HUB Server.app/Contents/MacOS/dsh-desktop 往上三级就是 .app。
+        if let Some(bundle) = exe.ancestors().nth(3) {
+            if bundle.extension().is_some_and(|ext| ext == "app") {
+                return bundle.to_path_buf();
+            }
+        }
+    }
+    exe
 }
 
 fn spawn_from_dir(resources: &Path, pid: u32) -> Result<Child, String> {
@@ -114,12 +363,13 @@ fn spawn_from_dir(resources: &Path, pid: u32) -> Result<Child, String> {
     // 外壳被系统或进程管理器强杀时 Drop 不一定跑得到，核心自己盯着父进程退出。
     command.env("DSH_DESKTOP_PARENT_PID", pid.to_string());
     command.env("DSH_DESKTOP_RESOURCES", resources);
+    // 开发模式的另一个分支不设这个变量，核心据此判断「开发模式不支持登录自启」。
+    command.env("DSH_DESKTOP_APP_PATH", installed_app_path());
     let plugin = resources.join("plugin").join("node_modules").join("dsh-mobile-plugin");
     if plugin.exists() {
         command.env("DSH_DESKTOP_PACKAGE", &plugin);
     }
-    #[cfg(windows)]
-    quiet_core_command(&mut command);
+    configure_core_command(&mut command);
     command
         .spawn()
         .map_err(|error| format!("启动内置核心失败: {error}"))
@@ -136,8 +386,9 @@ fn dev_root() -> Option<PathBuf> {
     })
 }
 
-/// 起核心服务：指针目录优先，其次是随包 resources，最后是开发期的系统 node。
-fn spawn_core(app: &tauri::App, pid: u32) -> Result<(Child, bool), String> {
+/// 起核心服务：安装版按数据目录指针/随包资源启动；开发构建只跑仓库里的 core——
+/// 调试目录里那份资源是打包残留，用它会把窗口带到核心自带的静态页，看不到 Vite 的开发界面。
+fn spawn_core(app: &tauri::AppHandle, pid: u32) -> Result<(Child, bool), String> {
     if let Ok(command) = std::env::var("DSH_DESKTOP_CORE_CMD") {
         let mut parts = command.split_whitespace();
         let program = parts.next().ok_or_else(|| "DSH_DESKTOP_CORE_CMD 为空".to_string())?;
@@ -149,8 +400,10 @@ fn spawn_core(app: &tauri::App, pid: u32) -> Result<(Child, bool), String> {
     }
 
     let bundled = app.path().resource_dir().ok().map(|dir| dir.join("resources"));
-    if let Some(dir) = pointer_resources().or_else(|| bundled.clone().filter(|p| p.join(NODE_BIN).exists())) {
-        return spawn_from_dir(&dir, pid).map(|child| (child, true));
+    if !cfg!(debug_assertions) {
+        if let Some(dir) = pointer_resources().or_else(|| bundled.clone().filter(|p| p.join(NODE_BIN).exists())) {
+            return spawn_from_dir(&dir, pid).map(|child| (child, true));
+        }
     }
 
     let root = std::env::var("DSH_DESKTOP_CORE_CWD")
@@ -165,9 +418,8 @@ fn spawn_core(app: &tauri::App, pid: u32) -> Result<(Child, bool), String> {
     if let Some(bundled) = bundled {
         command.env("DSH_DESKTOP_RESOURCES", &bundled);
     }
-    #[cfg(windows)]
-    quiet_core_command(&mut command);
-    let plugin = root.join("node_modules").join("dsh-mobile-plugin");
+    configure_core_command(&mut command);
+    let plugin = root.join("..").join("dsh-mobile-plugin");
     if plugin.exists() {
         command.env("DSH_DESKTOP_PACKAGE", &plugin);
     }
@@ -204,19 +456,87 @@ fn wait_and_reload(handle: &tauri::AppHandle, packed: bool) {
     }
 }
 
+/// 核心反复起不来时别每 400ms 撞一次：1、2、4、8、16、30 秒退避。
+fn restart_delay(failures: u32) -> Duration {
+    let seconds = match failures {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 => 16,
+        _ => 30,
+    };
+    Duration::from_secs(seconds)
+}
+
+/// 开机自启时带 --hidden：窗口建好就收起，只留托盘和核心。
+fn launched_hidden() -> bool {
+    std::env::args().skip(1).any(|arg| arg == "--hidden")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        // 单实例插件必须第一个注册：第二个进程在跑 setup 之前就要被它接管。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main(app);
+        }))
         .plugin(tauri_plugin_process::init())
         .manage(CoreProcess {
             child: Arc::new(Mutex::new(None)),
             shutting_down: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![core_running])
+        .on_menu_event(|app, event| match event.id().0.as_str() {
+            "show-window" => show_main(app),
+            "open-settings" => open_settings(app),
+            "open-data" => open_data_dir(),
+            // 托盘菜单的事件也走全局监听，按 id 前缀分开处理。
+            "tray-show-window" => show_main(app),
+            "tray-open-settings" => open_settings(app),
+            "tray-open-data" => open_data_dir(),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                save_window_state(window);
+                #[cfg(target_os = "macos")]
+                {
+                    // macOS 的常规：关窗只收起窗口，服务继续跑；⌘Q 才退出。
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = api;
+            }
+        })
         .setup(|app| {
+            let menu = build_menu(app)?;
+            app.set_menu(menu)?;
+
+            // 写进父进程环境，核心子进程直接继承：核心写登录项、界面显示外壳版本都要用。
+            std::env::set_var(
+                "DSH_DESKTOP_SHELL_VERSION",
+                app.package_info().version.to_string(),
+            );
+
+            if let Some(window) = app.get_webview_window("main") {
+                apply_window_state(&window);
+                if launched_hidden() {
+                    let _ = window.hide();
+                } else {
+                    show_main(app.handle());
+                }
+            }
+
+            if let Err(error) = build_tray(app) {
+                log_line(&format!("托盘创建失败：{error}"));
+            }
+
             let pid = std::process::id();
             let state = app.state::<CoreProcess>();
-            match spawn_core(app, pid) {
+            match spawn_core(app.handle(), pid) {
                 Ok((child, packed)) => {
                     if let Ok(mut guard) = state.child.lock() {
                         *guard = Some(child);
@@ -226,6 +546,8 @@ pub fn run() {
                     let shutting_down = state.shutting_down.clone();
                     std::thread::spawn(move || {
                         wait_and_reload(&handle, packed);
+                        let mut last_spawn = Instant::now();
+                        let mut failures = 0u32;
                         loop {
                             if shutting_down.load(Ordering::SeqCst) {
                                 return;
@@ -238,33 +560,38 @@ pub fn run() {
                                 }
                             }).unwrap_or(false);
                             if exited && !shutting_down.load(Ordering::SeqCst) {
-                                std::thread::sleep(Duration::from_millis(400));
-                                if let Some(dir) = pointer_resources()
-                                    .or_else(|| app_resources(&handle))
-                                {
-                                    if let Ok(child) = spawn_from_dir(&dir, pid) {
+                                if last_spawn.elapsed() > Duration::from_secs(30) {
+                                    failures = 0;
+                                }
+                                failures = failures.saturating_add(1);
+                                std::thread::sleep(restart_delay(failures));
+                                match spawn_core(&handle, pid) {
+                                    Ok((child, packed)) => {
                                         if let Ok(mut guard) = children.lock() {
                                             *guard = Some(child);
                                         }
-                                        wait_and_reload(&handle, true);
-                                        continue;
+                                        last_spawn = Instant::now();
+                                        wait_and_reload(&handle, packed);
                                     }
+                                    Err(error) => log_line(&format!("核心重拉失败：{error}")),
                                 }
-                                std::thread::sleep(Duration::from_secs(2));
-                            } else {
-                                std::thread::sleep(Duration::from_millis(300));
+                                continue;
                             }
+                            std::thread::sleep(Duration::from_millis(300));
                         }
                     });
                 }
-                Err(error) => eprintln!("{error}"),
+                Err(error) => log_line(&error),
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("启动 AI-HUB Server 失败");
-    app.run(|app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. } => {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                save_webview_window_state(&window);
+            }
             let control = app_handle.state::<CoreProcess>();
             control.shutting_down.store(true, Ordering::SeqCst);
             let taken = control.child.lock().ok().and_then(|mut guard| guard.take());
@@ -272,14 +599,12 @@ pub fn run() {
                 stop_core(&mut child);
             }
         }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { has_visible_windows, .. } => {
+            if !has_visible_windows {
+                show_main(app_handle);
+            }
+        }
+        _ => {}
     });
-}
-
-fn app_resources(handle: &tauri::AppHandle) -> Option<PathBuf> {
-    let dir = handle.path().resource_dir().ok()?.join("resources");
-    if dir.join(NODE_BIN).exists() {
-        Some(dir)
-    } else {
-        None
-    }
 }

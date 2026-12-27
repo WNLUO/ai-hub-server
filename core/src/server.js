@@ -21,6 +21,9 @@
 // 2026-12-24：加 Cursor / Grok Build 桌面端共享守护进程适配器，随槽位只起共享后端。
 // 2026-12-24：加 Claude 桌面端本机跨会话消息适配器。
 // 2026-12-25：桌面外壳改用完整核心包静默换代（core-update），外壳不再自更新或重启。
+// 2026-12-26：补桌面端登录自启读写接口，/api/health 的 pairing 改读 pairingManager 真读数。
+// 2026-12-26：总控槽位看门狗优先盯 SUPERVISOR_PID；插件宿主的非移动写也过 Origin/令牌闸。
+// 2026-12-26：Windows .cmd/.bat 由厂商适配器或通用 ACP 经 cmd.exe 包装，启动校验不再一律拒绝。
 
 const http = require('node:http');
 const net = require('node:net');
@@ -36,6 +39,7 @@ const { createHistoryStore } = require('./history-store.js');
 const { createWorkspaceRegistry } = require('./desktop-workspace-registry.js');
 const { createModelCatalog } = require('./desktop-model-catalog.js');
 const { createDesktopImageStore } = require('./desktop-image-store.js');
+const { wrapShellCommand } = require('./windows-shell.js');
 const { createPluginInventory, createGatewayShim } = require('./desktop-plugin-inventory.js');
 const { createHostCapabilities } = require('./host-capabilities.js');
 const { createAgentCatalog } = require('./agent-catalog.js');
@@ -52,6 +56,7 @@ const { createCoreUpdater } = require('./core-update.js');
 const { createHostUpgradeServices } = require('./host-upgrade-services.js');
 const { createAgentLauncher } = require('./agent-launcher.js');
 const { createDiagnostics } = require('./diagnostics.js');
+const { createAutostart } = require('./autostart.js');
 const { createClaudeCodeAdapter } = require('./vendor-adapters/claude-code.js');
 const { createCodexDesktopAdapter } = require('./vendor-adapters/codex-desktop.js');
 const { createCursorDesktopAdapter } = require('./vendor-adapters/cursor-desktop.js');
@@ -189,7 +194,7 @@ function vendorProcessOf(spec, onAdapter) {
  * 激活前校验照搬总控加设备的写法：目录只负责拼出命令行，能不能起由 launcher 的
  * accessSync 说了算。未装的 binary / 路径里没有的可执行文件在 connect 之前就返回错误。
  */
-function resolveActivation({ launcher, catalog, id }) {
+function resolveActivation({ launcher, catalog, id, platform = process.platform }) {
   const found = catalog && typeof catalog.resolveLaunch === 'function'
     ? catalog.resolveLaunch(id)
     : { ok: false, error: 'backend-unavailable' };
@@ -202,16 +207,19 @@ function resolveActivation({ launcher, catalog, id }) {
     ...(found.cwd !== undefined ? { cwd: found.cwd } : {}),
     ...(detail && detail.agent && detail.agent.distribution ? { distribution: detail.agent.distribution } : {}),
   };
-  const resolved = launcher.resolve(spec);
+  // 厂商适配器（Claude Code / Codex CLI）自己包 cmd.exe；通用 ACP 在这里包好后交给客户端。
+  const resolved = launcher.resolve(spec, { allowShellScript: true });
   if (!resolved.ok) return resolved;
   const launch = resolved.launch;
+  const wrapped = found.vendor ? null : wrapShellCommand(launch.command, launch.args, { platform, env: process.env });
   const isMock = launch.command === 'node' && Array.isArray(launch.args)
     && launch.args.includes('core/src/mock-agent.js');
   return {
     ok: true,
-    command: launch.command,
-    args: launch.args,
+    command: wrapped ? wrapped.command : launch.command,
+    args: wrapped ? wrapped.args : launch.args,
     cwd: launch.cwd || (isMock ? path.resolve(__dirname, '..', '..') : undefined),
+    ...(wrapped ? { windowsVerbatimArguments: true } : {}),
     ...(found.vendor ? { vendor: found.vendor } : {}),
   };
 }
@@ -266,6 +274,14 @@ function disablePluginSelfUpdate() {
 /** 桌面外壳拉起核心时会带上父进程号；无头 systemd 直启没有，整包换代归插件自己。 */
 function shouldDisablePluginSelfUpdate(env = process.env) {
   return Number(env.DSH_DESKTOP_PARENT_PID || 0) > 0;
+}
+
+/**
+ * 槽位进程可能继承桌面外壳的 PARENT_PID，但它实际挂在总控下面；有 SUPERVISOR_PID
+ * 时看门狗只认总控，否则总控被强杀后槽位还会盯着仍然活着的外壳，变成孤儿。
+ */
+function watchdogPidOf(env = process.env) {
+  return Number(env.DSH_DESKTOP_SUPERVISOR_PID || env.DSH_DESKTOP_PARENT_PID || 0);
 }
 
 /**
@@ -419,21 +435,44 @@ function writeAutoUpdateConfig(patch) {
  * 不该让用户在配对弹窗里撞「请先启用远程控制并保存配置」再去找开关。
  * 直接落进 relay.json，插件首次读到状态就是开启的；端口同时保证 ≥1024
  * （旧适配层曾把 0 写进状态，插件侧对 <1024 直接拒收）。已有合法值一律不动。
+ *
+ * 这份半成品里没有实例身份。插件宿主与分代适配会先后各自 loadState，文件只有半份时
+ * 两边各生成一个 instanceId（后写者覆盖文件），第一次配对必 401。传入 packageDir 时
+ * 用插件自己的 core 把完整默认状态补齐落盘，让两边读到同一个身份。
  */
-function ensurePluginHostDefaults(file = path.join(dataHome(), 'relay.json')) {
+function seedPluginRelayState(file, packageDir) {
+  if (typeof file !== 'string' || typeof packageDir !== 'string' || !packageDir) return false;
+  const home = process.env.DSH_HOME;
+  if (typeof home !== 'string' || !home.trim()) return false;
+  if (path.resolve(path.join(home, 'relay.json')) !== path.resolve(file)) return false;
+  try {
+    const core = require(path.join(path.resolve(packageDir), 'lib', 'relay', 'core.js'));
+    if (typeof core.loadState !== 'function' || typeof core.saveState !== 'function') return false;
+    core.saveState(core.loadState());
+    return true;
+  } catch {
+    // 插件包不完整时不拦启动；配对仍会在加载阶段给出明确错误。
+    return false;
+  }
+}
+
+function ensurePluginHostDefaults(file = path.join(dataHome(), 'relay.json'), options = {}) {
   let parsed = null;
   try {
     parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { /* 文件不存在或读坏都按新装处理 */ }
   const next = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...parsed } : {};
   const port = Number(next.lanPort);
-  if (next.enabled === true && next.lanEnabled === true
-    && Number.isInteger(port) && port >= 1024) return;
-  next.enabled = true;
-  next.lanEnabled = true;
-  if (!Number.isInteger(port) || port < 1024) next.lanPort = 51887;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  const complete = next.enabled === true && next.lanEnabled === true
+    && Number.isInteger(port) && port >= 1024;
+  if (!complete) {
+    next.enabled = true;
+    next.lanEnabled = true;
+    if (!Number.isInteger(port) || port < 1024) next.lanPort = 51887;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  }
+  if (options && options.packageDir) seedPluginRelayState(file, options.packageDir);
 }
 
 /**
@@ -663,6 +702,21 @@ function readBody(req) {
   });
 }
 
+/**
+ * 外链交给系统浏览器：桌面窗口本身不导航到站外，也不再依赖 Tauri 的新窗口能力。
+ * 只收 http(s)，由调用方先把 URL 解析好。
+ */
+function openExternal(url) {
+  const options = { stdio: 'ignore', detached: true, windowsHide: true };
+  const child = process.platform === 'darwin'
+    ? spawn('open', [url], options)
+    : process.platform === 'win32'
+      ? spawn('rundll32', ['url.dll,FileProtocolHandler', url], options)
+      : spawn('xdg-open', [url], options);
+  child.on('error', () => {});
+  child.unref();
+}
+
 function serveStatic(urlPath, res) {
   if (!fs.existsSync(DIST)) {
     send(res, 200, '<!doctype html><meta charset="utf-8"><h1>核心服务已启动</h1><p>界面开发请用 pnpm dev；正式界面请跑 pnpm build。</p>', { 'content-type': 'text/html; charset=utf-8' });
@@ -771,6 +825,9 @@ function createServer({ deps = {}, mode } = {}) {
     })
     : null;
   if (packageLink) effectiveDeps = { ...effectiveDeps, packageLink };
+  const autostart = typeof effectiveDeps.autostart === 'function'
+    ? effectiveDeps.autostart()
+    : effectiveDeps.autostart || createAutostart({ dataDir: dataHome() });
   let watcher = null;
   let watchSpec = null;
   let lanBridge = null;
@@ -780,6 +837,7 @@ function createServer({ deps = {}, mode } = {}) {
   function resolveDep(name) {
     if (depCache.has(name)) return depCache.get(name);
     let dep = effectiveDeps[name];
+    const live = typeof dep === 'function';
     if (typeof dep === 'function') {
       try {
         dep = dep();
@@ -799,7 +857,8 @@ function createServer({ deps = {}, mode } = {}) {
       }
     }
     dep = dep || null;
-    depCache.set(name, dep);
+    // 函数型依赖是「现取」的（配对管理器随适配层换代换实例），不缓存，避免早期读到的空值留到后面。
+    if (!live) depCache.set(name, dep);
     return dep;
   }
 
@@ -816,7 +875,8 @@ function createServer({ deps = {}, mode } = {}) {
   /**
    * Agent 行的手机接入状态只认真实读数：配对状态，加上能拿到的设备槽位。
    * 拿不到槽位（设备模式）时按"已配对且该行不是未安装条目"判定；拿得到时按启用槽位的
-   * agentId 匹配。任一依赖读不到都退成 false / 空版本，绝不让列表接口失败。
+   * agentId 匹配（总控没有自己的配对状态，各槽位的配对身份彼此独立）。任一依赖读不到
+   * 都退成 false / 空版本，绝不让列表接口失败。
    */
   async function withAgentConnectionState(result, rowKeys) {
     if (!result || typeof result !== 'object' || Array.isArray(result) || result.ok === false) return result;
@@ -837,9 +897,12 @@ function createServer({ deps = {}, mode } = {}) {
         if (!Array.isArray(out[key])) continue;
         out[key] = out[key].map((row) => {
           const item = row && typeof row === 'object' && !Array.isArray(row) ? row : {};
-          const connectedToApp = paired && (slots
+          // 总控自己并没有一份手机配对状态：每台设备槽位各有独立身份与凭据。有槽位时
+          // 只认「启用的槽位且 agentId 对上」，不能再拿总控那份永远不存在的 paired 当前提，
+          // 否则总控下所有 Agent 的「手机可用」都恒为 false。设备模式没有槽位，仍按已配对判定。
+          const connectedToApp = slots
             ? slots.some((slot) => slot && slot.enabled === true && slot.agentId === item.id)
-            : item.installed !== false);
+            : paired && item.installed !== false;
           return { ...item, version: typeof item.version === 'string' ? item.version : '', connectedToApp };
         });
       }
@@ -847,6 +910,22 @@ function createServer({ deps = {}, mode } = {}) {
       return result;
     }
     return out;
+  }
+
+  /**
+   * 本机会话历史优先走当前一代的会话镜像：它和手机用的是同一份事件与回放能力；
+   * 镜像没装载或调用失败时再退回落盘存储。这样换代后/外部会话的读取不会只认磁盘一份。
+   */
+  async function readSessionHistory(sessionId, opts) {
+    const mirror = shell.services.sessionMirror;
+    if (mirror && typeof mirror.history === 'function') {
+      try {
+        const out = await mirror.history({ sessionId, ...opts });
+        const result = out && out.result;
+        if (result && result.ok === true) return { ok: true, ...(result.value || {}) };
+      } catch { /* 镜像不可用时退回落盘存储 */ }
+    }
+    return callDep('historyStore', 'read', [sessionId, opts]);
   }
 
   function broadcast(message) {
@@ -1096,6 +1175,13 @@ function createServer({ deps = {}, mode } = {}) {
     }
   }
 
+  /** 非移动的写请求必须来自本机界面，或带本机控制令牌；插件宿主的路由也一样。 */
+  function controlWriteAllowed(req) {
+    if (allowedControlOrigin(req)) return true;
+    const token = tokenFromRequest(req);
+    return Boolean(token && sameToken(token, controlToken));
+  }
+
   async function handle(req, res) {
     const url = new URL(req.url, `http://${HOST}`);
     const pathname = url.pathname;
@@ -1110,6 +1196,12 @@ function createServer({ deps = {}, mode } = {}) {
         'access-control-allow-headers': 'content-type',
       };
       return send(res, 204, '', legacy);
+    }
+    // 插件宿主注册的路由会在主控制口校验之前分流；非移动的写同样要过这道闸，
+    // 否则同机无 Origin 的 POST 或跨源页面可以借插件路由绕过控制面保护。
+    if (req.method !== 'GET' && req.method !== 'HEAD' && !isMobilePath(pathname)
+      && !controlWriteAllowed(req)) {
+      return send(res, 401, { ok: false, error: 'cross-origin-write-denied' });
     }
     // 插件宿主的控制面/网络接口优先：插件自己挂路由，桌面端只做进出与本机来源判定。
     if (pluginHost && pluginHost.handle(req, res)) return;
@@ -1126,20 +1218,47 @@ function createServer({ deps = {}, mode } = {}) {
       let health = null;
       if (diagnostics && typeof diagnostics.health === 'function') {
         let devices = [];
+        let pairing = null;
         if (serverMode === 'supervisor') {
           const supervisor = resolveDep('deviceSupervisor');
           const listed = supervisor && typeof supervisor.list === 'function' ? supervisor.list() : null;
           devices = listed && Array.isArray(listed.devices) ? listed.devices : [];
+          pairing = { deviceCount: devices.length };
+        } else {
+          const status = await callDep('pairingManager', 'status');
+          if (status && status.ok !== false) {
+            pairing = {
+              paired: status.paired === true,
+              devices: Array.isArray(status.devices) ? status.devices : [],
+            };
+          }
+        }
+        const envLanPort = Number(process.env.DSH_DESKTOP_LAN_PORT || 0) || 0;
+        let lanPort = envLanPort;
+        let lanHasAddress = envLanPort > 0;
+        // 插件宿主模式下局域网监听在插件的 sidecar，它不写 DSH_DESKTOP_LAN_PORT；
+        // 此时按插件宿主已就绪判定有地址，并优先读它实际落盘的监听端口。
+        if (!lanHasAddress && pluginHost && serverMode !== 'supervisor') {
+          let pluginState = null;
+          try {
+            pluginState = typeof pluginHost.status === 'function' ? pluginHost.status() : null;
+          } catch { /* 状态读不到按没有地址 */ }
+          if (pluginState && pluginState.state === 'ready') {
+            lanHasAddress = true;
+            try {
+              const saved = JSON.parse(fs.readFileSync(path.join(dataHome(), 'relay.json'), 'utf8'));
+              const savedPort = Number(saved && saved.lanPort);
+              if (Number.isInteger(savedPort) && savedPort >= 1024) lanPort = savedPort;
+            } catch { /* 端口读不到就只报有地址 */ }
+          }
         }
         health = diagnostics.health({
           mode: serverMode,
           devices,
+          pairing,
           generation,
           agent: { connected: client.connected },
-          lan: {
-            port: Number(process.env.DSH_DESKTOP_LAN_PORT || 0) || 0,
-            hasAddress: Number(process.env.DSH_DESKTOP_LAN_PORT || 0) > 0,
-          },
+          lan: { port: lanPort, hasAddress: lanHasAddress },
         });
       }
       return send(res, 200, {
@@ -1147,6 +1266,17 @@ function createServer({ deps = {}, mode } = {}) {
         service: 'dsh-desktop',
         generation,
         ...(health || {}),
+      });
+    }
+    if (req.method === 'GET' && pathname === '/api/desktop/status') {
+      return send(res, 200, {
+        ok: true,
+        shellVersion: String(process.env.DSH_DESKTOP_SHELL_VERSION || ''),
+        platform: process.platform,
+        appPath: String(process.env.DSH_DESKTOP_APP_PATH || ''),
+        autostart: autostart.status(),
+        // 插件宿主负责 /api/relay/* 与高级设置里的网络接口；装载失败时界面要能说清原因。
+        pluginHost: pluginHost ? pluginHost.status() : null,
       });
     }
     if (req.method === 'GET' && pathname === '/api/mode') {
@@ -1268,7 +1398,7 @@ function createServer({ deps = {}, mode } = {}) {
       const opts = {};
       if (url.searchParams.has('maxMessages')) opts.maxMessages = Number(url.searchParams.get('maxMessages'));
       if (url.searchParams.has('beforeSeq')) opts.beforeSeq = Number(url.searchParams.get('beforeSeq'));
-      return send(res, 200, withOk(await callDep('historyStore', 'read', [decodeURIComponent(historyMatch[1]), opts])));
+      return send(res, 200, withOk(await readSessionHistory(decodeURIComponent(historyMatch[1]), opts)));
     }
     if (req.method === 'GET' && pathname === '/api/host/capabilities') {
       return send(res, 200, withOk(await callDep('hostCapabilities', 'status')));
@@ -1290,7 +1420,12 @@ function createServer({ deps = {}, mode } = {}) {
         }
         return send(res, 200, { ok: true, sessions });
       } catch (error) {
-        return send(res, 200, { ok: true, sessions: [] });
+        // 读取失败不能装作「没有会话」：手机与界面会据此把旧列表当成已清空。
+        return send(res, 500, {
+          ok: false,
+          error: '读取会话失败',
+          ...(error && error.message ? { detail: error.message } : {}),
+        });
       }
     }
 
@@ -1316,12 +1451,11 @@ function createServer({ deps = {}, mode } = {}) {
       return serveStatic(pathname, res);
     }
 
-    // 写类控制口：网页的 Origin 由浏览器给出、改不了；只放行本机界面与脚本。
-    // 显式令牌是给 IPC / 脚本用的正凭据；不带 Origin 的本机直连保持原有调用方式。
+    // 写类控制口：网页的 Origin 由浏览器给出、改不了；只放行本机界面，或持显式令牌的脚本。
+    // 不再放行「没有 Origin」的请求——同机任意进程都能发这种请求，等于把控制面彻底放开。
+    // Tauri 窗口与 Vite 开发页的 fetch 都会带合法 Origin；脚本从 control-token 取令牌。
     if (!isMobilePath(pathname)) {
-      const origin = String((req.headers && req.headers.origin) || '');
-      const token = tokenFromRequest(req);
-      if (origin && !allowedControlOrigin(req) && !(token && sameToken(token, controlToken))) {
+      if (!controlWriteAllowed(req)) {
         return send(res, 401, { ok: false, error: 'cross-origin-write-denied' });
       }
     }
@@ -1334,6 +1468,23 @@ function createServer({ deps = {}, mode } = {}) {
     }
 
   try {
+    if (pathname === '/api/desktop/autostart') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return send(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+      }
+      const patch = {};
+      for (const key of ['enabled', 'startHidden']) {
+        if (body[key] === undefined) continue;
+        if (typeof body[key] !== 'boolean') return send(res, 400, { ok: false, error: `${key} 必须是布尔值` });
+        patch[key] = body[key];
+      }
+      const result = await autostart.set(patch);
+      if (!result || result.ok === false) {
+        const unsupported = !autostart.status().supported;
+        return send(res, unsupported ? 400 : 500, { ok: false, error: (result && result.error) || '设置登录自启失败' });
+      }
+      return send(res, 200, { ok: true, autostart: autostart.status() });
+    }
     if (pathname === '/api/host-notice/action') {
       try {
         const notice = await hostNotice.act(String(body.noticeId || ''), String(body.actionId || ''));
@@ -1366,10 +1517,33 @@ function createServer({ deps = {}, mode } = {}) {
       const result = await runServiceUpdate();
       return send(res, result.ok ? 200 : 500, result);
     }
+    if (pathname === '/api/open-external') {
+      const target = String(body.url || '');
+      let parsed;
+      try {
+        parsed = new URL(target);
+      } catch {
+        return send(res, 400, { ok: false, error: '链接格式不对' });
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return send(res, 400, { ok: false, error: '只支持 http/https 链接' });
+      }
+      if (parsed.href.length > 2048) {
+        return send(res, 400, { ok: false, error: '链接太长' });
+      }
+      try {
+        openExternal(parsed.href);
+      } catch {
+        return send(res, 500, { ok: false, error: '打开链接失败' });
+      }
+      return send(res, 200, { ok: true });
+    }
 
     // 扫描本机已装 Agent：两种模式都用同一份目录，设备模式也能扫。
     if (pathname === '/api/agent-catalog/refresh') {
-      return send(res, 200, withOk(await callDep('agentCatalog', 'refresh')));
+      const refreshed = await callDep('agentCatalog', 'refresh');
+      // 成功时同样补上 version / connectedToApp 投影，让 refresh 与两个 GET 的行形状一致。
+      return send(res, 200, withOk(await withAgentConnectionState(refreshed, ['agents', 'items'])));
     }
     if (pathname === '/api/packages/rollback') {
       const restored = await callDep(packageLink ? 'packageLink' : 'packageManager', 'rollback', [
@@ -1453,6 +1627,7 @@ function createServer({ deps = {}, mode } = {}) {
           command: String(activated.command || ''),
           args: Array.isArray(activated.args) ? activated.args.map(String) : [],
           cwd: activated.cwd ? String(activated.cwd) : undefined,
+          ...(activated.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
           createProcess: vendorProcess(activated) || undefined,
         });
         activeAgentId = presetId;
@@ -1494,7 +1669,16 @@ function createServer({ deps = {}, mode } = {}) {
         const text = String(body.text || '');
         const mirror = shell.services.sessionMirror;
         if (mirror && typeof mirror.noteExternalPromptStart === 'function') mirror.noteExternalPromptStart(sessionId, text);
-        const result = await client.prompt(sessionId, text);
+        let result;
+        try {
+          result = await client.prompt(sessionId, text);
+        } catch (error) {
+          // 轮次已经开始记账，ACP 抛错时必须补一条收尾；否则历史里会永远留着一个 running 的轮次。
+          if (mirror && typeof mirror.noteExternalPromptEnd === 'function') {
+            try { mirror.noteExternalPromptEnd(sessionId, 'error'); } catch { /* 收尾失败不盖住原错误 */ }
+          }
+          throw error;
+        }
         if (mirror && typeof mirror.noteExternalPromptEnd === 'function') mirror.noteExternalPromptEnd(sessionId, result?.stopReason);
         return send(res, 200, { ok: true, ...result });
       }
@@ -1527,27 +1711,28 @@ function createServer({ deps = {}, mode } = {}) {
     handle(req, res).catch((error) => send(res, 500, { ok: false, error: error.message }));
   });
   // 插件宿主：整包装载移动端插件，网络层与控制面由插件自己装配（见 plugin-host.js）。
-  // 默认关，DSH_DESKTOP_PLUGIN_HOST=1 才起；先只接管 /api/relay/*。
+  // 默认关，DSH_DESKTOP_PLUGIN_HOST=1 才起；接管插件注册的非移动路由。
+  const pluginPackageDir = () => {
+    // 随包那份是基线，从桌面发布源装过的更新版只有比它新才用 —— 见 chooseStartupPackage 的说明。
+    const bundledDir = bundledPackageDir || null;
+    let current = null;
+    try {
+      const manager = resolveDep('packageManager');
+      const state = manager && typeof manager.status === 'function' ? manager.status() : null;
+      current = state && state.current ? state.current : null;
+    } catch { /* 读不到指针就用随包的 */ }
+    const chosen = chooseStartupPackage({ bundledDir, current });
+    return chosen ? chosen.dir : null;
+  };
   const pluginHost = process.env.DSH_DESKTOP_PLUGIN_HOST === '1'
     ? createPluginHost({
-      packageDir: () => {
-        // 随包那份是基线，从桌面发布源装过的更新版只有比它新才用 —— 见 chooseStartupPackage 的说明。
-        const bundledDir = bundledPackageDir || null;
-        let current = null;
-        try {
-          const manager = resolveDep('packageManager');
-          const state = manager && typeof manager.status === 'function' ? manager.status() : null;
-          current = state && state.current ? state.current : null;
-        } catch { /* 读不到指针就用随包的 */ }
-        const chosen = chooseStartupPackage({ bundledDir, current });
-        return chosen ? chosen.dir : null;
-      },
+      packageDir: pluginPackageDir,
       server,
       logger: console,
       services: shell.services,
     })
     : null;
-  if (pluginHost) ensurePluginHostDefaults();
+  if (pluginHost) ensurePluginHostDefaults(undefined, { packageDir: pluginPackageDir() });
   if (pluginHost) shell.services.dshMobilePluginRuntime = createMobileUpdateRuntime(() => pluginHost.getRuntime());
   server.pluginHost = pluginHost;
   if (pluginHost && runtime) {
@@ -1816,7 +2001,7 @@ function createServer({ deps = {}, mode } = {}) {
   return server;
 }
 
-module.exports = { createServer, ensurePluginHostDefaults, resolveActivation, optionIdForOutcome, vendorProcessOf, shouldDisablePluginSelfUpdate, createMobileUpdateRuntime, useReachableDownloadUrl };
+module.exports = { createServer, ensurePluginHostDefaults, resolveActivation, optionIdForOutcome, vendorProcessOf, shouldDisablePluginSelfUpdate, watchdogPidOf, createMobileUpdateRuntime, useReachableDownloadUrl };
 
 if (require.main === module) {
   const lock = acquireSingleInstance(defaultMode());
@@ -1836,7 +2021,9 @@ if (require.main === module) {
   });
   // 父进程（桌面外壳）被强杀时 Drop 不保证执行，这里自己盯着它：父进程没了就退出，
   // 避免留下占着端口的孤儿核心。
-  const parentPid = Number(process.env.DSH_DESKTOP_PARENT_PID || 0);
+  // 桌面外壳走 PARENT_PID（同时决定不随插件自更新）；总控槽位的看门狗单独给 SUPERVISOR_PID，
+  // 且优先于从外壳继承来的 PARENT_PID，不改槽位自己的更新/换代行为。
+  const parentPid = watchdogPidOf();
   if (Number.isInteger(parentPid) && parentPid > 0) {
     const watchdog = setInterval(() => {
       try {

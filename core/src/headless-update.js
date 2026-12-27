@@ -4,13 +4,14 @@
 // 桌面外壳的 Tauri updater 不会在无头模式运行，核心服务自动更新原本只换插件包；
 // 这里让同一条检查链路也能换掉 resources 指向的版本目录，core 与内置 Node 一起换代。
 // 2026-12-24：慢线下载改用最近窗口判停滞、支持 Range 断点续传与跨线路复用已下字节。
+// 2026-12-26：resources 被入口解析成实体目录时按公开软链换代，修 EISDIR、版本择优与失败回滚。
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { targetKey } = require('./package-manager.js');
+const { targetKey, compareVersions } = require('./package-manager.js');
 
 const PROBE_BYTES = 64 * 1024;
 const PROBE_TIMEOUT_MS = 8000;
@@ -20,14 +21,7 @@ const MIN_STEADY_BPS = 15 * 1024;
 const SLOW_LINK_GRACE_MS = 30 * 1000;
 
 function versionCompare(a, b) {
-  const left = String(a || '').split('.').map((n) => Number(n) || 0);
-  const right = String(b || '').split('.').map((n) => Number(n) || 0);
-  const length = Math.max(left.length, right.length);
-  for (let i = 0; i < length; i += 1) {
-    const diff = (left[i] || 0) - (right[i] || 0);
-    if (diff) return diff;
-  }
-  return 0;
+  return compareVersions(a, b);
 }
 
 function currentVersionOf(resourcesDir, versionFile) {
@@ -38,13 +32,50 @@ function currentVersionOf(resourcesDir, versionFile) {
     // 老安装没有版本文件，按软链名认。
   }
   try {
-    const link = fs.readlinkSync(resourcesDir);
-    const match = /ai-hub-server@([^/\\]+)$/.exec(link);
+    // 2026-12-26：resources 可能是「旧版本名 -> 新版本目录」的两级软链，只看 readlink
+    // 会认成上一代的名字；按 realpath 落到真正的版本目录再认。
+    const resolved = fs.realpathSync(resourcesDir);
+    const match = /ai-hub-server@([^/\\]+)$/.exec(resolved);
     if (match) return match[1];
   } catch {
     // 老安装 resources 是普通目录。
   }
   return '0.0.0';
+}
+
+/**
+ * 2026-12-26：Node 会把软链入口解析成实体路径，server.js 的 __dirname 因此落在
+ * packages/ai-hub-server@x 里，传进来的 resourcesDir 不再是 /opt/.../resources。
+ * 升级只能换那根对外可见的软链；否则会把正在用的版本目录改名（legacy 已存在时
+ * 改名失败，随后把新软链 rename 到旧目录上，Linux 报 EISDIR）。
+ * 公开路径仍留在 process.argv[1]（systemd 的 ExecStart 用的就是它）和
+ * DSH_DESKTOP_PACKAGE 里；只有它和 resourcesDir 指向同一真实目录时才采用。
+ */
+function visibleResourcesDir(resourcesDir, { entryPath = process.argv[1], env = process.env } = {}) {
+  const base = path.resolve(String(resourcesDir || ''));
+  const same = (candidate) => {
+    try { return fs.realpathSync(candidate) === fs.realpathSync(base); } catch { return false; }
+  };
+  try {
+    const entry = String(entryPath || '');
+    if (/(^|[\\/])core[\\/]src[\\/]server\.js$/.test(entry)) {
+      const candidate = path.resolve(path.dirname(entry), '..', '..');
+      if (candidate !== base && same(candidate)) return candidate;
+    }
+  } catch {
+    // 取不到入口路径时仍以传入的 resourcesDir 为准。
+  }
+  try {
+    const pkg = String((env && env.DSH_DESKTOP_PACKAGE) || '');
+    const marker = `${path.sep}plugin${path.sep}node_modules${path.sep}dsh-mobile-plugin`;
+    if (pkg.endsWith(marker)) {
+      const candidate = path.resolve(pkg.slice(0, -marker.length));
+      if (candidate !== base && same(candidate)) return candidate;
+    }
+  } catch {
+    // 同上。
+  }
+  return base;
 }
 
 function extractVersion(text) {
@@ -131,6 +162,9 @@ function downloadToFile(url, file, { fetchImpl, timeoutMs = DOWNLOAD_TIMEOUT_MS,
 
 function createHeadlessCoreUpdater(options = {}) {
   const resourcesDir = options.resourcesDir;
+  // 入口经软链启动时 resourcesDir 已被 Node 解析成版本实体目录；对外可见、可替换的是
+  // 入口路径还原出的 resources 软链（见 visibleResourcesDir）。
+  const visibleDir = visibleResourcesDir(resourcesDir, { entryPath: options.entryPath, env: options.env });
   const dataHome = options.dataHome;
   const versionFile = options.versionFile || path.join(dataHome, 'headless-core.json');
   const packagesDir = path.join(dataHome, 'packages');
@@ -171,7 +205,7 @@ function createHeadlessCoreUpdater(options = {}) {
   }
 
   async function check() {
-    const currentVersion = currentVersionOf(resourcesDir, versionFile);
+    const currentVersion = currentVersionOf(visibleDir, versionFile);
     const urls = await manifestUrls();
     const bases = [...new Set(urls.map((url) => `${String(url).replace(/\/+$/, '').replace(/\/core\.json$/, '')}/`))];
     const found = [];
@@ -184,12 +218,16 @@ function createHeadlessCoreUpdater(options = {}) {
       }
     }
     if (!found.length) return { available: false, currentVersion, latestVersion: '' };
-    found.sort((a, b) => a.elapsedMs - b.elapsedMs);
-    const latestVersion = found.reduce((best, item) => (versionCompare(item.version, best) > 0 ? item.version : best), '0.0.0');
-    const candidates = found.filter((item) => versionCompare(item.version, currentVersion) > 0);
-    return candidates.length
-      ? { available: true, currentVersion, latestVersion, ...candidates[0], alternatives: candidates.slice(1) }
-      : { available: false, currentVersion, latestVersion };
+    // 2026-12-26：先选最高版本，再在同一版本的线路里选实测最快的一条。旧实现按速度排，
+    // 最快的线路若还停在旧版本（latest.json 未同步），会装回一个比 latestVersion 更旧的包。
+    found.sort((a, b) => versionCompare(b.version, a.version) || a.elapsedMs - b.elapsedMs);
+    const latestVersion = found[0].version;
+    if (versionCompare(latestVersion, currentVersion) <= 0) {
+      return { available: false, currentVersion, latestVersion };
+    }
+    const candidates = found.filter((item) => versionCompare(item.version, latestVersion) === 0);
+    const [best, ...alternatives] = candidates;
+    return { available: true, currentVersion, latestVersion, ...best, alternatives };
   }
 
   async function install(plan) {
@@ -210,6 +248,9 @@ function createHeadlessCoreUpdater(options = {}) {
   }
 
   async function installOne(plan, file, tmp) {
+    let previous = null;
+    let switched = false;
+    let committed = false;
     try {
       const { sha256 } = await downloadToFile(plan.url, file, { fetchImpl, slowGraceMs, minSteadyBps });
       if (plan.want && sha256 !== plan.want) return { ok: false, error: '安装包校验失败，已放弃换代' };
@@ -223,29 +264,123 @@ function createHeadlessCoreUpdater(options = {}) {
       fs.mkdirSync(packagesDir, { recursive: true });
       fs.rmSync(versionDir, { recursive: true, force: true });
       fs.renameSync(extracted, versionDir);
+
       // 老安装的 resources 是普通目录：先挪走再建软链，systemd 的 ExecStart 路径不用改。
+      // 以前这里吞掉改名失败，接着把新软链 rename 到旧目录上，Linux 直接 EISDIR 且没有
+      // 任何恢复；现在失败就整体回滚，备份名撞车时换一个不丢旧目录的名字。
+      let currentStat = null;
       try {
-        if (fs.lstatSync(resourcesDir).isDirectory() && !fs.lstatSync(resourcesDir).isSymbolicLink()) {
-          fs.renameSync(resourcesDir, path.join(packagesDir, 'ai-hub-server@legacy'));
-        }
-      } catch {
-        // 目录不存在时直接建软链。
+        currentStat = fs.lstatSync(visibleDir);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
       }
-      const linkTmp = `${resourcesDir}.next-${process.pid}`;
-      fs.rmSync(linkTmp, { force: true });
-      fs.symlinkSync(versionDir, linkTmp, 'dir');
-      fs.renameSync(linkTmp, resourcesDir);
-      fs.writeFileSync(versionFile, `${JSON.stringify({ version: plan.version, target }, null, 2)}\n`, 'utf8');
-      logger(`无头核心已换代到 ${plan.version}，准备重启 ${serviceName}`);
-      const child = spawnImpl('/bin/systemctl', ['restart', serviceName], { detached: true, stdio: 'ignore' });
-      if (child && typeof child.unref === 'function') child.unref();
+      if (currentStat && currentStat.isSymbolicLink()) {
+        previous = { kind: 'symlink', target: fs.readlinkSync(visibleDir) };
+      } else if (currentStat && currentStat.isDirectory()) {
+        const backup = legacyBackupDir();
+        fs.renameSync(visibleDir, backup);
+        previous = { kind: 'directory', dir: backup };
+      } else if (currentStat) {
+        throw new Error('resources 既不是目录也不是软链，拒绝换代');
+      } else {
+        previous = { kind: 'missing' };
+      }
+
+      const linkTmp = `${visibleDir}.next-${process.pid}`;
+      try {
+        fs.rmSync(linkTmp, { force: true });
+        fs.symlinkSync(versionDir, linkTmp, 'dir');
+        fs.renameSync(linkTmp, visibleDir);
+        switched = true;
+      } finally {
+        try { fs.rmSync(linkTmp, { force: true }); } catch { /* 已换过去 */ }
+      }
+
+      const versionTmp = `${versionFile}.next-${process.pid}`;
+      try {
+        fs.writeFileSync(versionTmp, `${JSON.stringify({ version: plan.version, target }, null, 2)}\n`, 'utf8');
+        fs.renameSync(versionTmp, versionFile);
+      } finally {
+        try { fs.rmSync(versionTmp, { force: true }); } catch { /* 已换过去 */ }
+      }
+      committed = true;
+      try { cleanupStaleLinks(); } catch { /* 旧临时软链清不掉不挡换代 */ }
+      try {
+        logger(`无头核心已换代到 ${plan.version}，准备重启 ${serviceName}`);
+        const child = spawnImpl('/bin/systemctl', ['restart', serviceName], { detached: true, stdio: 'ignore' });
+        if (child && typeof child.on === 'function') {
+          child.on('error', (error) => logger(`重启 ${serviceName} 失败：${error.message}`));
+        }
+        if (child && typeof child.unref === 'function') child.unref();
+      } catch (error) {
+        logger(`重启 ${serviceName} 失败：${error.message}`);
+        return { ok: true, version: plan.version, restarting: false };
+      }
       return { ok: true, version: plan.version, restarting: true };
     } catch (error) {
+      if (!committed) {
+        try {
+          restoreResources(previous, switched);
+        } catch {
+          // 回滚失败保留原始错误，不把它换成回滚时的次生错误。
+        }
+      }
       return { ok: false, error: `无头核心更新失败：${error.message}` };
     }
   }
 
-  return { check, install, currentVersion: () => currentVersionOf(resourcesDir, versionFile) };
+  function legacyBackupDir() {
+    const base = path.join(packagesDir, 'ai-hub-server@legacy');
+    if (!fs.existsSync(base)) return base;
+    for (let index = 1; index < 10000; index += 1) {
+      const candidate = path.join(packagesDir, `ai-hub-server@legacy-${index}`);
+      if (!fs.existsSync(candidate)) return candidate;
+    }
+    throw new Error('没有可用的旧版备份目录名');
+  }
+
+  /** 清掉旧版本换代失败后留下的 .next-<pid> 软链；只动软链，不碰版本目录和 legacy。 */
+  function cleanupStaleLinks() {
+    const visiblePrefix = `${path.basename(visibleDir)}.next-`;
+    for (const [dir, prefix] of [
+      [path.dirname(visibleDir), visiblePrefix],
+      [packagesDir, 'ai-hub-server@'],
+    ]) {
+      let names = [];
+      try { names = fs.readdirSync(dir); } catch { continue; }
+      for (const name of names) {
+        if (!name.startsWith(prefix) || !/\.next-\d+$/.test(name)) continue;
+        const full = path.join(dir, name);
+        try {
+          if (fs.lstatSync(full).isSymbolicLink()) fs.rmSync(full, { force: true });
+        } catch { /* 单项清不掉跳过 */ }
+      }
+    }
+  }
+
+  /** 只回滚本次已经做过的事：没换软链时把挪走的目录挪回去，换过则恢复旧软链或删掉新链接。 */
+  function restoreResources(previous, switched) {
+    if (!previous) return;
+    if (!switched) {
+      if (previous.kind === 'directory') fs.renameSync(previous.dir, visibleDir);
+      return;
+    }
+    if (previous.kind === 'symlink') {
+      const tmp = `${visibleDir}.restore-${process.pid}`;
+      try {
+        fs.rmSync(tmp, { force: true });
+        fs.symlinkSync(previous.target, tmp, 'dir');
+        fs.renameSync(tmp, visibleDir);
+      } finally {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* 已换过去 */ }
+      }
+      return;
+    }
+    fs.rmSync(visibleDir, { force: true });
+    if (previous.kind === 'directory') fs.renameSync(previous.dir, visibleDir);
+  }
+
+  return { check, install, currentVersion: () => currentVersionOf(visibleDir, versionFile) };
 }
 
 function extractAppImage(dir, logger = () => {}) {

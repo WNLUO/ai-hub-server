@@ -2,6 +2,7 @@
 
 // 2026-12-12：/api/pairing/* 的本机门面。只做状态投影与依赖转发，
 // 业务能力全部注入，便于无设备、无插件包地单测；不回也不记任何凭据与密钥材料。
+// 2026-12-26：实例号每次现读 core.loadState()，避免插件身份轮换后还按启动时的旧快照查凭据。
 
 const DEFAULT_TTL_MS = 10 * 60 * 1000;
 const DEVICE_ID_MAX = 128;
@@ -52,15 +53,25 @@ function normalizeDevice(record) {
 function createPairingManager({ runtime = null, state = null, credentials = null, core = null, logger = null } = {}) {
   const snapshot = state && typeof state === 'object' ? state : {};
 
+  function stateOf() {
+    try {
+      const fresh = typeof core?.loadState === 'function' ? core.loadState() : null;
+      return fresh && typeof fresh === 'object' ? fresh : snapshot;
+    } catch {
+      return snapshot;
+    }
+  }
+
   function instanceId() {
-    return textOf(snapshot.instanceId);
+    return textOf(stateOf().instanceId);
   }
 
   function relayAddress() {
-    const primary = snapshot.relayUrl;
+    const current = stateOf();
+    const primary = current.relayUrl;
     if (typeof primary === 'string' && primary.trim()) return primary.trim();
-    if (Array.isArray(snapshot.relayUrls)) {
-      const first = snapshot.relayUrls.find((item) => typeof item === 'string' && item.trim());
+    if (Array.isArray(current.relayUrls)) {
+      const first = current.relayUrls.find((item) => typeof item === 'string' && item.trim());
       if (first) return first.trim();
     }
     return null;
@@ -100,19 +111,20 @@ function createPairingManager({ runtime = null, state = null, credentials = null
     },
 
     async createCode({ ttlMs } = {}) {
+      const current = stateOf();
       const supplied = Number(ttlMs);
       const ttl = Number.isFinite(supplied) && supplied > 0 ? supplied : DEFAULT_TTL_MS;
       try {
         const rotate = typeof runtime?.rotatePairingFor === 'function'
-          ? () => runtime.rotatePairingFor(snapshot)
-          : (typeof core?.rotatePairing === 'function' ? () => core.rotatePairing(snapshot) : null);
+          ? () => runtime.rotatePairingFor(current)
+          : (typeof core?.rotatePairing === 'function' ? () => core.rotatePairing(current) : null);
         if (!rotate) return { ok: false, error: '配对轮换能力不可用' };
         // 换码与换票据是同一个动作，只做一次；调用方内部落盘。
         await rotate();
 
         if (typeof runtime?.createInvite !== 'function') return { ok: false, error: '配对邀请生成能力不可用' };
-        const lanPort = Number.isInteger(snapshot.lanPort) ? snapshot.lanPort : undefined;
-        const invite = await runtime.createInvite(snapshot, lanPort);
+        const lanPort = Number.isInteger(current.lanPort) ? current.lanPort : undefined;
+        const invite = await runtime.createInvite(current, lanPort);
         if (invite && invite.hasAddress === false) return { ok: false, error: NO_ADDRESS_ERROR };
         const payload = invite && invite.payload;
         const text = invite && invite.text;

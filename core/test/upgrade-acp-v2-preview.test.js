@@ -2,12 +2,14 @@
 
 // ACP v2 Preview 面补充守卫：后台任务的可见事件、子 Agent 的隔离、逐项取消与待审批撤销。
 // 全部走本地假体，不起设备、不连网络；v1 形状与门控另有一组断言守住。
+// 2026-12-26：补 close/exit 撤销审批、closeSession 清状态、state 只在 state_update 时读、升级后不补 500。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { AcpClient } = require('../src/acp-client.js');
 const { normalizeV2Update, resetV2EventState } = require('../src/acp-v2-events.js');
+const { createUpgradeDispatcher } = require('../src/upgrade-dispatcher.js');
 
 const MOCK = path.resolve(__dirname, '..', 'src', 'mock-agent.js');
 
@@ -163,4 +165,139 @@ test('v1 审批回应形状与忽略 $/cancel_request 的行为不变', async (t
   assert.deepEqual(responses[0].result, { optionId: 'allow' });
   peer.emit('$/cancel_request', { requestId: 3 });
   assert.equal(responses.length, 1, 'v1 不处理 v2 的撤销通知');
+});
+
+test('close() 撤销待审批并发出取消事件', async (t) => {
+  const { client, peer } = await stub(t, 2);
+  const cancelled = [];
+  const responses = [];
+  client.on('permission', () => {});
+  client.on('permission-cancelled', (value) => cancelled.push(value));
+  peer.emit('request', {
+    id: 71,
+    method: 'session/request_permission',
+    params: { sessionId: 's1', options: [{ optionId: 'allow', kind: 'allow_once' }] },
+    respond: (result, error) => responses.push({ result, error }),
+  });
+  client.close();
+  assert.equal(cancelled.length, 1);
+  assert.equal(cancelled[0].id, 71);
+  assert.deepEqual(responses[0].result, { outcome: { outcome: 'cancelled' } });
+});
+
+test('进程退出撤销待审批并发出取消事件', async (t) => {
+  const { client, peer } = await stub(t, 2);
+  const cancelled = [];
+  const responses = [];
+  client.on('permission', () => {});
+  client.on('permission-cancelled', (value) => cancelled.push(value));
+  peer.emit('request', {
+    id: 72,
+    method: 'session/request_permission',
+    params: { sessionId: 's1', options: [{ optionId: 'allow', kind: 'allow_once' }] },
+    respond: (result, error) => responses.push({ result, error }),
+  });
+  const exited = new Promise((resolve) => client.once('exit', resolve));
+  client.child.kill('SIGTERM');
+  await exited;
+  assert.equal(cancelled.length, 1);
+  assert.equal(cancelled[0].id, 72);
+  assert.deepEqual(responses[0].result, { outcome: { outcome: 'cancelled' } });
+});
+
+test('只有 state_update 的 state 才会被当作轮次状态', async (t) => {
+  const { client, peer } = await stub(t, 2);
+  const states = [];
+  client.on('state', (value) => states.push(value));
+  update(peer, 's1', {
+    sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', state: 'idle', stopReason: 'end_turn',
+  });
+  assert.equal(states.length, 0);
+  update(peer, 's1', { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+  assert.equal(states.length, 1);
+  assert.equal(states[0].state, 'idle');
+});
+
+test('v2 没有审批处理器时选拒绝项；没有拒绝项按取消，不选 allow', async (t) => {
+  const { client, peer } = await stub(t, 2);
+  const responses = [];
+  const emit = (id, options) => peer.emit('request', {
+    id,
+    method: 'session/request_permission',
+    params: { sessionId: 's1', options },
+    respond: (result, error) => responses.push({ result, error }),
+  });
+  emit(81, [
+    { optionId: 'allow', kind: 'allow_once' },
+    { optionId: 'deny', kind: 'reject_always' },
+  ]);
+  assert.deepEqual(responses[0].result, { outcome: { outcome: 'selected', optionId: 'deny' } });
+  emit(82, [{ optionId: 'allow', kind: 'allow_once' }]);
+  assert.deepEqual(responses[1].result, { outcome: { outcome: 'cancelled' } });
+});
+
+test('closeSession 清掉会话配置缓存与 v2 累计状态', async (t) => {
+  resetV2EventState();
+  const { client, peer } = await stub(t, 2);
+  peer.send = async (method) => {
+    if (method === 'session/new') {
+      return {
+        sessionId: 's1',
+        configOptions: [{ id: 'model', category: 'model', options: [{ id: 'm1', value: 'm1' }] }],
+      };
+    }
+    if (method === 'session/close') return { ok: true };
+    return {};
+  };
+  await client.newSession({ cwd: '/tmp' });
+  assert.ok(client.models().groups.length > 0);
+  normalizeV2Update({ sessionUpdate: 'agent_message', messageId: 'm1', content: [{ type: 'text', text: 'A' }] }, 's1');
+  const before = normalizeV2Update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'B' } }, 's1');
+  assert.equal(before[0].messageId, 'm1');
+  await client.closeSession('s1');
+  assert.equal(client.configOptions('s1').groups.length, 0);
+  const after = normalizeV2Update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'C' } }, 's1');
+  assert.notEqual(after[0].messageId, 'm1');
+});
+
+function fakeUpgradeSocket() {
+  return {
+    destroyed: false,
+    bytesWritten: 0,
+    writes: [],
+    write(chunk) {
+      const text = String(chunk);
+      this.writes.push(text);
+      this.bytesWritten += Buffer.byteLength(text);
+      return true;
+    },
+    destroy() { this.destroyed = true; },
+  };
+}
+
+test('升级处理器写出 101 后再抛错，不再往已升级 socket 补 500', async () => {
+  const routes = new Map([['/up', {
+    route: {
+      handler: async (_req, socket) => {
+        socket.write('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+        throw new Error('升级后异步失败');
+      },
+    },
+  }]]);
+  const dispatcher = createUpgradeDispatcher({ routes, logger: { warn() {} } });
+  const socket = fakeUpgradeSocket();
+  await dispatcher.handleUpgrade({ url: '/up' }, socket, Buffer.alloc(0));
+  assert.equal(socket.writes.length, 1);
+  assert.doesNotMatch(socket.writes.join(''), /500/);
+});
+
+test('升级处理器未写任何字节就抛错时仍回 500', async () => {
+  const routes = new Map([['/up', {
+    route: { handler: async () => { throw new Error('还没升级就失败'); } },
+  }]]);
+  const dispatcher = createUpgradeDispatcher({ routes, logger: { warn() {} } });
+  const socket = fakeUpgradeSocket();
+  await dispatcher.handleUpgrade({ url: '/up' }, socket, Buffer.alloc(0));
+  assert.match(socket.writes.join(''), /^HTTP\/1\.1 500/);
+  assert.equal(socket.destroyed, true);
 });

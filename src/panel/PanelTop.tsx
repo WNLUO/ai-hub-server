@@ -1,5 +1,8 @@
 // 2026-12-17：从移动端插件控制台复制一份到桌面端（原插件不动），只保留顶部工具条、
 // 配对设置卡与网络线路两卡；下半的连接状态、设备与维护卡不在本页展示。
+// 2026-12-25：桌面高级设置只要配置区，showHeader={false} 时收起顶栏工具条。
+// 2026-12-26：高级设置进一步收口：去掉语音 / 收件 / 连接卡 / 设备卡与不可达弹窗，
+// 只保留网络配置、Cloudflare 线路页与端口弹窗；页面切换不再写 hash。
 // 2026-12-15：一键搭建网络入口移到外壳右下角，顶栏不再放它；顶栏「语音输入」文字按钮换成话筒图标按钮，保留原 aria-label / title。
 // 2026-12-09：顶栏中间那块空区放 ModelGo 入口（合作卡的缩略版），点开直接去注册页。
 // 2026-12-03：撤掉群码入口，顶栏这一排只剩 Star 与赞助两颗。
@@ -19,19 +22,12 @@
 // 固定端口与端口号通过同一次配置保存。
 // Cloudflare 兜底的管理弹窗在这里挂载，连接卡那行「管理」打开它。
 /**
- * 面板控制台（`/api/relay/panel/console`，也是面板主页）：桌面端那颗手机图标点开的那一窗。
+ * 桌面高级设置里的网络配置区（从面板控制台裁出来的一份）。
  *
- * 定位：**面板唯一的主页**（2026-11-15 起取代了原先的网页设置页，老版 `App.tsx` 已下线）。
- * 它不另画一套控件，而是把那些功能块（配对二维码、连接状态、已绑定设备、插件更新、收件
- * 目录、公告、网页管理窗口）与它们全部弹窗都接进来，只把**页面编排**重做一遍：没有大标题、
- * 没有说明段，顶上一条紧凑的状态栏，下面内容按屏幕宽度自己铺开、整页可以滚动。重要的事
- * （扫码、连没连上）排最前。
+ * 只保留网络线路配置、Cloudflare 线路页与端口弹窗；顶栏由桌面 AppHeader 接管
+ * （`showHeader={false}`）。配对二维码、设备卡、语音、收件与远程电脑不在这一块。
  *
- * 这一页最常出现的地方是 DSH 里嵌的那一窗（`lib/client.js` 的 `openConsole`），而那一窗
- * **收起时不销毁**、下次直接亮回来 —— 所以这一页的轮询由 `pageVisible()` 统一判「现在该不该
- * 跑」（父窗口收起时会通知，见 `lib/embed-visibility.ts`），别写回裸的 `document.hidden`。
- *
- * 设备卡按连接卡高度封顶，多出来的在卡内滚动。
+ * 这一块仍可能被嵌在宿主窗口里，轮询统一问 `pageVisible()`，别写回裸的 `document.hidden`。
  */
 // 控制台按实际状态报告就绪，FRP 随父窗保存，地址读取错误可独立重试。
 // 2026-12-09 用户要求：顶栏那枚状态点与版本徽标一并撤掉，这一条从 Star / 赞助那一组开始。
@@ -39,41 +35,29 @@
 import { Alert, AlertDescription, AlertIcon, AlertTitle } from '@appica/ui-react/alert'
 import { Button } from '@appica/ui-react/button'
 import { Spinner } from '@appica/ui-react/spinner'
-import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from '@appica/ui-react/dialog'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { CloudflareDialog } from './components/CloudflareDialog.tsx'
 import { CloudflarePage } from './components/CloudflarePage.tsx'
-import { GlobalLinesPage } from './components/GlobalLinesPage.tsx'
-import { ConnectionCard } from './components/ConnectionCard.tsx'
 import { LanguageMenu } from './components/LanguageMenu.tsx'
 import { PanelWindowActions } from './components/PanelWindowActions.tsx'
 import { ConsoleThemeToggle } from './components/ThemeToggle.tsx'
-import { DevicesCard } from './components/DevicesCard.tsx'
 import { FloatingActions } from './components/FloatingActions.tsx'
-import { InboxCard } from './components/InboxCard.tsx'
-import type { Issue } from './components/IssueMark.tsx'
-import { P2PDialog } from './components/P2PDialog.tsx'
 import { PortDialog } from './components/PortDialog.tsx'
 import { PortConflictDialog, portConflictReason } from './components/PortConflictDialog.tsx'
 import { RelayConfigDialog } from './components/RelayConfigDialog.tsx'
-import { TailcatDialog } from './components/TailcatDialog.tsx'
-import { VoicePage } from './components/VoicePage.tsx'
 import {
   apiGet,
   apiPost,
   errorText,
   lanFallbackReason,
-  stopFrp,
   pairingRenewIn,
   type AddressBook,
   type ConfigPatch,
   type PairingInfo,
-  type PairingPolicy,
   type StatusView,
 } from './lib/api.ts'
 import { pageVisible } from './lib/embed-visibility.ts'
-import { hashOfPage, pageFromHash, type NetworkPage, type NetworkProvider, type ProviderPage } from './lib/network-region.ts'
+import type { NetworkProvider } from './lib/network-region.ts'
 import { reportPanelState } from './lib/panel-load.ts'
 import { t } from './lib/i18n/index.ts'
 import { useNotify } from './lib/notify.ts'
@@ -98,88 +82,33 @@ const AFTER_FIRST_PAINT_MS = 600;
 
 /** 顶栏语音入口：话筒图标，与同一排日夜 / 窗口操作按钮保持同样的描边风格。 */
 
-export function PanelTop() {
+/**
+ * 桌面端把网络配置收进「高级设置」时传 `showHeader={false}`：只留配置与本页弹窗，
+ * 顶栏（Star / 赞助 / 下载 APP / 语言 / 日夜）由桌面自己的 AppHeader 接管。
+ */
+export function PanelTop({ showHeader = true }: { showHeader?: boolean } = {}) {
   const [status, setStatus] = useState<StatusView | null>(null)
   const [fatal, setFatal] = useState('')
   const [busy, setBusy] = useState('')
   const [pairing, setPairing] = useState<PairingInfo | null>(null)
-  const [pairingError, setPairingError] = useState('')
   const [addresses, setAddresses] = useState<AddressBook | null>(null)
   const [addressError, setAddressError] = useState('')
-  /** 更新卡报上来的版本对不上详情，挂到左列「运行中版本」那行。 */
-  const [versionIssues, setVersionIssues] = useState<Issue[]>([])
   /**
-   * 网络配置铺在首页；只有线路分页（国内 / 国际 → 服务商各一页）是独立页，地址进 hash，
-   * 刷新与前进后退都停在同一页。
+   * 桌面高级设置只在本页内切两屏（网络配置 / Cloudflare 线路页），不写 hash：
+   * 外层的「高级设置」与面板分页曾经抢同一个 hash。
    */
-  const pageFromLocation = (): NetworkPage => (typeof window !== 'undefined' && window.location
-    ? pageFromHash(window.location.hash)
-    : 'home')
-  const [page, setPage] = useState<NetworkPage>(pageFromLocation)
-  // 浏览器前进 / 后退或手改 hash 时，让视图跟着地址走。
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
-    const sync = () => setPage(pageFromLocation())
-    window.addEventListener('hashchange', sync)
-    return () => window.removeEventListener('hashchange', sync)
-  }, [])
-  /** 换页只写 hash 一处，地址栏与视图不会各说各的。`replace` 用于「返回上一层」，别堆历史。 */
-  const showPage = (next: NetworkPage, replace = false) => {
-    setPage(next)
-    if (typeof window === 'undefined' || !window.location) return
-    const hash = hashOfPage(next)
-    const base = window.location.pathname + window.location.search
-    const url = hash ? `${base}#${hash}` : base
-    if (replace && typeof history !== 'undefined' && typeof history.replaceState === 'function') history.replaceState(null, '', url)
-    else if (hash) window.location.hash = hash
-    else window.location.hash = ''
-  }
-  /** 网络配置铺在首页；这一格留个锚点，连接卡上 ZeroNews 那行的「管理」就滚到这里。 */
-  const configRef = useRef<HTMLDivElement | null>(null)
-  const openNetworkConfig = () => configRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  /** 进地区子页：地址栏留一层历史，浏览器返回键就回首页（网络配置在首页）。 */
-  const openRegion = (region: 'global') => showPage(region)
-  const backToHome = () => showPage('home', true)
-  /** 进服务商页：地址栏留一层历史，浏览器返回键回地区页。 */
+  const [page, setPage] = useState<'home' | 'global/cloudflare'>('home')
   const openProvider = (provider: NetworkProvider) => {
     // 现在只有 Cloudflare 还有自己的服务商页；国内走原地一键接入，不再有 ZeroNews 子页。
     if (provider !== 'cloudflare') return
-    showPage('global/cloudflare' as ProviderPage)
+    setPage('global/cloudflare')
   }
-  /** 从服务商页退回它所属的地区页（不堆历史）。 */
-  const backToRegion = (region: 'global') => showPage(region, true)
   const [portOpen, setPortOpen] = useState(false)
-  const [tailcatOpen, setTailcatOpen] = useState(false)
-  const [p2pOpen, setP2POpen] = useState(false)
-  const [cloudflareOpen, setCloudflareOpen] = useState(false)
-  const [inboxOpen, setInboxOpen] = useState(false)
   const notify = useNotify()
   useEffect(() => {
     if (status) reportPanelState('ready')
     else if (fatal) reportPanelState('error', fatal)
   }, [status, fatal])
-
-  /**
-   * 连接状态卡与「已绑定设备」并排：设备区高度跟左边连接卡一致，设备少时也撑着、不缩。
-   * 连接卡内容较稳，量它的实际高度套给设备卡；设备多了在卡内滚动，不再把整列撑长。
-   */
-  const connectionRef = useRef<HTMLDivElement | null>(null)
-  const devicesRef = useRef<HTMLDivElement | null>(null)
-  useEffect(() => {
-    const el = connectionRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return undefined
-    // 直接把测到的高度写到设备卡节点上，不 setState：拖窗口时高度每帧都在变，一旦走 state
-    // 就会整页 Console 跟着每帧重渲染，正是拖拽卡顿的来源。命令式改一个内联样式就够了。
-    const measure = () => {
-      const height = el.getBoundingClientRect().height
-      const target = devicesRef.current
-      if (target) target.style.height = height > 0 ? `${Math.round(height)}px` : ''
-    }
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [status])
 
   const loadStatus = useCallback(async () => {
     try {
@@ -191,13 +120,10 @@ export function PanelTop() {
   }, [])
 
   const loadPairing = useCallback(async () => {
-    setPairingError('')
     try {
       setPairing(await apiGet<PairingInfo>('/api/relay/pairing'))
-      setPairingError('')
     } catch (err) {
       setPairing(null)
-      setPairingError(errorText(err))
     }
   }, [])
 
@@ -259,7 +185,6 @@ export function PanelTop() {
   const renewPairing = useCallback(async () => {
     try {
       setPairing(await apiGet<PairingInfo>('/api/relay/pairing'))
-      setPairingError('')
     } catch {
       /* 留着原来那张。 */
     }
@@ -304,30 +229,6 @@ export function PanelTop() {
     }
   }, [notify])
 
-  const toggle = (enabled: boolean) =>
-    act('toggle', async () => {
-      const payload = await apiPost<StatusView & { applyError?: string }>('/api/relay/toggle', { enabled }, { keepApplyError: true })
-      setStatus(payload)
-      if (enabled) {
-        await loadPairing()
-      } else {
-        setPairing(null)
-        setPairingError('')
-      }
-      if (payload.applyError) {
-        notify('error', t('panel.shell.toggleApplyFailed', { message: payload.applyError }))
-      } else {
-        notify('soft', enabled ? t('panel.shell.remoteEnabled') : t('panel.shell.remoteDisabled'))
-      }
-    })
-
-  const restartSidecar = () =>
-    act('restart', async () => {
-      const payload = await apiPost<{ status: StatusView }>('/api/relay/restart-sidecar')
-      setStatus(payload.status)
-      notify('soft', t('panel.shell.sidecarRestarted'))
-    })
-
   /**
    * 保存网络配置。
    *
@@ -345,32 +246,6 @@ export function PanelTop() {
       notify('soft', t('panel.shell.configSaved'))
     })
 
-  const stopFrpTunnel = () => {
-    if (!window.confirm(t('panel.frp.stopConfirm'))) return
-    void act('frp', async () => {
-      await stopFrp()
-      await Promise.all([loadStatus(), loadAddresses(), loadPairing()])
-    })
-  }
-
-  /**
-   * 改配置：宿主回包带 applyError 时配置也已经落盘。把新状态照常写回，开关当场生效；
-   * 下发失败仍按原口径报错，不说成「保存成功」。
-   */
-  const postConfig = (patch: ConfigPatch, okKey: string) =>
-    act('config', async () => {
-      const payload = await apiPost<StatusView & { applyError?: string }>('/api/relay/config', patch, { keepApplyError: true, timeoutMs: 60_000 })
-      setStatus(payload)
-      if (payload.applyError) {
-        notify('error', t('panel.shell.applyFailed', { message: payload.applyError }))
-      } else {
-        notify('soft', t(okKey))
-      }
-    })
-
-  const savePolicy = (pairingPolicy: PairingPolicy) =>
-    postConfig({ pairingPolicy }, pairingPolicy === 'code' ? 'panel.shell.deviceAllowed' : 'panel.shell.deviceDenied')
-
   const saveLanPort = (port: number, lanPortFixed: boolean, ingressPort: number) =>
     act('lan', async () => {
       setStatus(await apiPost<StatusView>('/api/relay/config', { lanPort: port, lanPortFixed, tunnelIngressPort: ingressPort }))
@@ -386,25 +261,9 @@ export function PanelTop() {
       notify('soft', address ? t('panel.shell.preferredAddress', { address }) : t('panel.shell.preferredAuto'))
     })
 
-  /**
-   * 刷新二维码：作废当前这张码、换一张新的（放大弹窗底部那颗）。
-   *
-   * 新码与状态**同一拍落**：先拿到新码再一起 set，弹窗里的图不会经历「先清空再重画」
-   * 的那一帧。旧码/旧截图的票据随 `rotatePairing` 一并作废。
-   */
-  const refreshQr = () =>
-    act('pairing', async () => {
-      const next = await apiPost<StatusView>('/api/relay/regenerate')
-      const info = await apiGet<PairingInfo>('/api/relay/pairing')
-      setPairing(info)
-      setPairingError('')
-      setStatus(next)
-      notify('soft', t('panel.pairing.qrRefreshed'))
-    })
-
   if (!status) {
     return (
-      <main className="mx-auto flex w-full max-w-5xl flex-col gap-3 p-5">
+      <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 p-5">
         {fatal ? (
           <p className="text-sm text-error">{fatal}</p>
         ) : (
@@ -413,15 +272,15 @@ export function PanelTop() {
             {t('panel.shell.readingStatus')}
           </p>
         )}
-      </main>
+      </div>
     )
   }
 
   return (
-    <main className="flex w-full flex-col gap-4">
+    <div className="flex w-full flex-col gap-4">
       {/* 顶上一条窄栏：只剩「现在怎么样」与两个出口。没有大标题、没有说明段 ——
           那一屏的空间要留给二维码和设备。 */}
-      {page !== 'home' ? null : (
+      {!showHeader || page !== 'home' ? null : (
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
         {/* 2026-12-09 用户要求：原先顶栏最左边那枚状态点与版本徽标一并撤掉，这一条从 Star 开始。
             版本号在下面的「运行中版本」那行与更新卡里都还在，不会丢。 */}
@@ -472,7 +331,7 @@ export function PanelTop() {
       {/* 「网络配置」铺在首页第二行（2026-11-23 用户要求）：不再单开一页，也不再在顶栏摆按钮。 */}
       <div className={page !== 'home' ? 'hidden' : 'grid grid-cols-1 gap-3'}>
         {/* 网络配置：首页第二行（顶栏整卡之下、连接与设备之上）。 */}
-        <div ref={configRef} className="scroll-mt-3">
+        <div className="scroll-mt-3">
           <RelayConfigDialog
             open={page === 'home'}
             status={status}
@@ -490,29 +349,12 @@ export function PanelTop() {
 
       </div>
 
-      <VoicePage
-        open={page === 'voice'}
-        onOpenChange={(next) => (next ? showPage('voice') : backToHome())}
-      />
-
-      <GlobalLinesPage
-        open={page === 'global'}
-        onOpenChange={(next) => (next ? openRegion('global') : backToHome())}
-        onOpenProvider={openProvider}
-      />
-
       <CloudflarePage
         open={page === 'global/cloudflare'}
-        onOpenChange={(next) => (next ? openProvider('cloudflare') : backToRegion('global'))}
+        onOpenChange={(next) => setPage(next ? 'global/cloudflare' : 'home')}
         status={status}
         onChanged={() => void loadStatus()}
       />
-
-      <TailcatDialog open={tailcatOpen} onOpenChange={setTailcatOpen} onChanged={() => void loadStatus()} />
-
-      <P2PDialog open={p2pOpen} onOpenChange={setP2POpen} onChanged={() => void loadStatus()} />
-
-      <CloudflareDialog open={cloudflareOpen} onOpenChange={setCloudflareOpen} status={status} onChanged={() => void loadStatus()} />
 
       <PortDialog
         open={portOpen}
@@ -530,17 +372,6 @@ export function PanelTop() {
         onOpenPortSettings={() => setPortOpen(true)}
       />
 
-      {/* 收件文件：原先常驻的那张卡收进这扇弹窗，逻辑保留。 */}
-      <Dialog open={inboxOpen} onOpenChange={setInboxOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('panel.inbox.title')}</DialogTitle>
-          </DialogHeader>
-          <DialogBody>
-            <InboxCard framed={false} busy={busy} />
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
-    </main>
+    </div>
   )
 }

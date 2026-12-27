@@ -24,6 +24,7 @@ const NAME_RE = /^[\p{L}\p{N} _-]+$/u;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const TAIL_LIMIT = 2000;
 const PORT_SCAN_LIMIT = 100;
+const LAN_PORT_OFFSET = PORT_SCAN_LIMIT + 1;
 const SECRET_RE = /([\w-]*(?:token|secret|password|passwd|credential|authorization|api[-_]?key|private[-_]?key|ticket|hash|signature)[\w-]*)(\s*[:=]\s*)([^\s,;"']+)/gi;
 const LONG_BLOB_RE = /[A-Za-z0-9+/=_-]{40,}/g;
 
@@ -90,7 +91,8 @@ function validDevice(entry) {
     && typeof entry.id === 'string' && ID_RE.test(entry.id)
     && typeof entry.name === 'string' && entry.name.trim() !== ''
     && typeof entry.agentId === 'string' && entry.agentId.trim() !== ''
-    && Number.isInteger(entry.port) && entry.port > 0;
+    && Number.isInteger(entry.port) && entry.port > 0
+    && (entry.lanPort === undefined || (Number.isInteger(entry.lanPort) && entry.lanPort > 0));
 }
 
 function desiredOf(device) {
@@ -119,6 +121,7 @@ function loadDevices(fs, manifestPath) {
     enabled: typeof row.enabled === 'boolean' ? row.enabled : true,
     desired: desiredOf(row),
     port: row.port,
+    ...(Number.isInteger(row.lanPort) && row.lanPort > 0 ? { lanPort: row.lanPort } : {}),
     ...(typeof row.command === 'string' ? { command: row.command } : {}),
     ...(Array.isArray(row.args) ? { args: row.args.filter((arg) => typeof arg === 'string') } : {}),
     ...(typeof row.cwd === 'string' ? { cwd: row.cwd } : {}),
@@ -154,6 +157,7 @@ function project(device, runtime) {
     enabled: device.enabled !== false,
     desired: desiredOf(device),
     port: device.port,
+    ...(Number.isInteger(device.lanPort) && device.lanPort > 0 ? { lanPort: device.lanPort } : {}),
     status,
     ...(typeof device.packageDir === 'string' && device.packageDir ? { packageDir: device.packageDir } : {}),
     ...(typeof device.entry === 'string' && device.entry ? { entry: device.entry } : {}),
@@ -168,6 +172,7 @@ function createDeviceSupervisor({
   spawn = defaultSpawn,
   fs = defaultFs,
   basePort = 37900,
+  lanBasePort = null,
   now = Date.now,
   probePort = defaultProbePort,
   restartPolicy = { enabled: true, maxAttempts: 3, delaysMs: [1000, 2000, 4000] },
@@ -196,6 +201,18 @@ function createDeviceSupervisor({
   const manifestPath = path.join(homeDir, 'devices.json');
   const slotsDir = path.join(homeDir, 'slots');
   let devices = loadDevices(fs, manifestPath);
+  // 旧清单没有 lanPort 的，先沿用槽位 relay.json 里已有的；没有的留给 start 时再分配。
+  let seededLanPort = false;
+  for (const device of devices) {
+    if (Number.isInteger(device.lanPort) && device.lanPort >= 1024) continue;
+    const saved = slotRelayOf(device.id);
+    const savedPort = Number(saved && saved.lanPort);
+    if (Number.isInteger(savedPort) && savedPort >= 1024) {
+      device.lanPort = savedPort;
+      seededLanPort = true;
+    }
+  }
+  if (seededLanPort) saveDevices(fs, manifestPath, devices);
   const runtimes = new Map();
 
   function find(id) {
@@ -251,16 +268,106 @@ function createDeviceSupervisor({
     }
   }
 
-  async function allocatePort() {
-    const used = new Set(devices.map((device) => device.port).filter(Number.isInteger));
-    const ceiling = basePort + PORT_SCAN_LIMIT;
-    let candidate = basePort;
+  function slotRelayOf(id) {
+    try {
+      const value = JSON.parse(fs.readFileSync(path.join(slotsDir, id, 'relay.json'), 'utf8'));
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 子进程启动前把独立 LAN 端口写进槽位的 relay.json；插件宿主和分代适配都读这一份。 */
+  function writeSlotLanPort(device) {
+    if (!device || !Number.isInteger(device.lanPort) || device.lanPort < 1024) return;
+    const dir = path.join(slotsDir, device.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'relay.json');
+    const state = slotRelayOf(device.id) || {};
+    if (state.lanPort === device.lanPort) return;
+    const next = { ...state, lanPort: device.lanPort };
+    const temp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temp, file);
+  }
+
+  async function allocatePortFrom(start, used) {
+    const ceiling = start + PORT_SCAN_LIMIT;
+    let candidate = start;
     while (candidate < ceiling) {
       if (!used.has(candidate) && !(await portOccupied(candidate))) return candidate;
       used.add(candidate);
       candidate += 1;
     }
-    throw new Error(`找不到可用端口：从 ${basePort} 起连续 ${PORT_SCAN_LIMIT} 个端口都不可用`);
+    return null;
+  }
+
+  function usedPorts() {
+    const used = new Set();
+    for (const device of devices) {
+      if (Number.isInteger(device.port)) used.add(device.port);
+      if (Number.isInteger(device.lanPort)) used.add(device.lanPort);
+    }
+    return used;
+  }
+
+  async function allocatePort() {
+    const port = await allocatePortFrom(basePort, usedPorts());
+    if (port === null) throw new Error(`找不到可用端口：从 ${basePort} 起连续 ${PORT_SCAN_LIMIT} 个端口都不可用`);
+    return port;
+  }
+
+  function lanBase() {
+    return Number.isInteger(lanBasePort) ? lanBasePort : basePort + LAN_PORT_OFFSET;
+  }
+
+  async function allocateLanPort(extraUsed = []) {
+    const used = usedPorts();
+    for (const port of extraUsed) if (Number.isInteger(port)) used.add(port);
+    const start = lanBase();
+    // LAN 端口只按清单去重，不像设备口那样探测：探测会多打一次 probePort，而这里的
+    // 端口最终由插件 sidecar 自己绑定，真被别的程序占了它会换一个空闲口并落盘。
+    for (let candidate = start; candidate < start + PORT_SCAN_LIMIT; candidate += 1) {
+      if (!used.has(candidate)) return candidate;
+    }
+    throw new Error(`找不到可用局域网端口：从 ${start} 起连续 ${PORT_SCAN_LIMIT} 个端口都不可用`);
+  }
+
+  function lanPortTakenByOther(device, port) {
+    if (!Number.isInteger(port)) return false;
+    return devices.some((item) => item !== device && item.lanPort === port);
+  }
+
+  let lanQueue = Promise.resolve();
+  function enqueueLan(run) {
+    const result = lanQueue.then(run, run);
+    lanQueue = result.then(() => {}, () => {});
+    return result;
+  }
+
+  /**
+   * 总控给每台设备一个独立的局域网入口：原来的 51887 是插件默认值，多槽位会撞。
+   * 分配结果写进 devices.json 与槽位 relay.json；子进程 env 也带同一个端口。
+   * 旧清单/旧槽位没有这一格时在这里补齐，与别的槽位重复就换一个空闲的；
+   * 真被别的程序占了口，由插件 sidecar 自己换一个可用口并落盘。
+   */
+  async function ensureLanPort(device) {
+    return enqueueLan(async () => {
+      const saved = slotRelayOf(device.id);
+      const savedPort = Number(saved && saved.lanPort);
+      if (Number.isInteger(savedPort) && savedPort >= 1024
+        && savedPort !== device.lanPort
+        && !lanPortTakenByOther(device, savedPort)) {
+        device.lanPort = savedPort;
+      }
+      if (!Number.isInteger(device.lanPort) || device.lanPort < 1024
+        || lanPortTakenByOther(device, device.lanPort)) {
+        device.lanPort = await allocateLanPort();
+      }
+      writeSlotLanPort(device);
+      persist();
+      return device.lanPort;
+    });
   }
 
   function handleCrash(device, runtime, reason) {
@@ -310,6 +417,22 @@ function createDeviceSupervisor({
       return false;
     }
 
+    let lanPort;
+    try {
+      lanPort = await ensureLanPort(device);
+    } catch (error) {
+      if (runtime.generation === generation) {
+        runtime.retrying = false;
+        runtime.status = 'failed';
+        runtime.error = redact(`局域网端口分配失败: ${error && error.message ? error.message : String(error)}`);
+      }
+      return false;
+    }
+    if (runtime.generation !== generation || runtime.stopping || !find(device.id)) {
+      runtime.retrying = false;
+      return false;
+    }
+
     const child = spawn(
       process.execPath,
       [path.join(rootDir, 'core', 'src', 'server.js')],
@@ -319,7 +442,10 @@ function createDeviceSupervisor({
           ...process.env,
           DSH_DESKTOP_HOME: path.join(slotsDir, device.id),
           DSH_DESKTOP_PORT: String(device.port),
-          DSH_DESKTOP_LAN_PORT: '0',
+          DSH_DESKTOP_LAN_PORT: String(lanPort),
+          // 总控被强杀时子进程的看门狗（server.js）能据此自己退出，不留孤儿占端口。
+          // 用独立的 SUPERVISOR_PID：不改槽位自己的 PARENT_PID 语义（插件自更新 / 换代路径）。
+          DSH_DESKTOP_SUPERVISOR_PID: String(process.pid),
           DSH_DESKTOP_DEVICE_NAME: String(device.name),
           DSH_DESKTOP_AGENT: JSON.stringify({
             command: device.command,
@@ -398,8 +524,10 @@ function createDeviceSupervisor({
     const id = safeDeviceId(trimmedName);
     if (!id || find(id)) return { ok: false, error: '设备名无法生成唯一 id' };
     let port;
+    let lanPort;
     try {
       port = await allocatePort();
+      lanPort = await allocateLanPort([port]);
     } catch (error) {
       return { ok: false, error: error && error.message ? error.message : String(error) };
     }
@@ -410,15 +538,21 @@ function createDeviceSupervisor({
       enabled: true,
       desired: 'running',
       port,
+      lanPort,
       ...(typeof command === 'string' && command ? { command } : {}),
       ...(args !== undefined ? { args: [...args] } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       ...(typeof packageDir === 'string' && packageDir ? { packageDir } : {}),
       ...(typeof entry === 'string' && entry ? { entry } : {}),
     };
+    fs.mkdirSync(path.join(slotsDir, id), { recursive: true });
+    try {
+      writeSlotLanPort(device);
+    } catch (error) {
+      return { ok: false, error: `写入局域网端口失败: ${error && error.message ? error.message : String(error)}` };
+    }
     devices = [...devices, device];
     persist();
-    fs.mkdirSync(path.join(slotsDir, id), { recursive: true });
     return { ok: true, device: project(device, runtimeOf(id)) };
   }
 

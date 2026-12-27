@@ -28,6 +28,7 @@ function call(base, method, pathname, body) {
       method,
       headers: {
         ...(payload !== null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
+        ...(method !== 'GET' && method !== 'OPTIONS' ? { origin: 'http://127.0.0.1:5173' } : {}),
       },
     }, (res) => {
       const chunks = [];
@@ -50,7 +51,7 @@ function makeDeps() {
   const deviceSupervisor = {
     list: async () => {
       calls.push(['list']);
-      return { ok: true, devices: [{ id: 'd1', name: 'Cloud', agentId: 'mock', port: 37900, status: 'running' }] };
+      return { ok: true, devices: [{ id: 'd1', name: 'Cloud', agentId: 'mock', port: 37900, enabled: true, status: 'running' }] };
     },
     add: async (spec) => {
       calls.push(['add', spec]);
@@ -103,6 +104,7 @@ test('总控模式列设备与 Agent 清单', async (t) => {
   const agents = await call(base, 'GET', '/api/agent-catalog');
   assert.equal(agents.status, 200);
   assert.equal(agents.json.agents[0].id, 'mock');
+  assert.equal(agents.json.agents[0].connectedToApp, true);
   assert.ok(calls.some(([name]) => name === 'list'));
   assert.ok(calls.some(([name]) => name === 'catalog.list'));
 });

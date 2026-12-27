@@ -2,6 +2,7 @@
 // 2026-11-27：国内服务商只留 ZeroNews，节点小宝与 FRP 的入口与就绪判定收掉。
 // 2026-11-27：引导页国内只列 ZeroNews，可见范围由 onboardingProviderKeys 收口。
 // 2026-11-25：服务商「已接好」还要求线路真能用（端口已绕开 / 没有未解决的兜底原因）。
+// 2026-12-26：Quick / Page 固定为模块级组件，避免状态轮询重渲染把登录与配置子树卸载重建。
 // 引导页的服务商注册表：地区、是否主推、就绪判定、接入时用整页面板还是原地按钮。
 /**
  * 首次接入引导页要按地区列出服务商、主推一家、接好之后再放二维码。这套信息集中在这里，
@@ -74,15 +75,28 @@ const PROVIDER_SETUP: Record<NetworkProvider, SetupEntry> = {
   zeronews: {
     primary: true,
     ready: ({ status }) => lanRouteUsable(status) && status.zeroNews?.phase === 'connected' && Boolean(status.zeroNews?.url),
-    Quick: (props) => <ZeroNewsQuickLink disabled={props.disabled} onChanged={props.onChanged} />,
+    Quick: ZeroNewsQuick,
   },
   cloudflare: {
     primary: true,
-    ready: ({ status }) => Boolean(status.cloudflare?.running && status.cloudflare?.url),
-    Page: (props) => (
-      <CloudflarePage open={props.open} onOpenChange={props.onOpenChange} status={props.status} onChanged={props.onChanged ?? (() => {})} />
-    ),
+    ready: ({ status }) => lanRouteUsable(status) && Boolean(status.cloudflare?.running && status.cloudflare?.url),
+    Page: CloudflareProviderPage,
   },
+}
+
+function ZeroNewsQuick(props: QuickSetupProps) {
+  return <ZeroNewsQuickLink disabled={props.disabled} onChanged={props.onChanged} />;
+}
+
+function CloudflareProviderPage(props: ProviderPanelProps) {
+  return (
+    <CloudflarePage
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      status={props.status}
+      onChanged={props.onChanged ?? (() => {})}
+    />
+  );
 }
 
 export type OnboardingProvider = {

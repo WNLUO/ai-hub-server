@@ -1,5 +1,7 @@
 'use strict';
 
+// 2026-12-26：坏行解析失败也写日志；close/exit 后拒绝后续请求，active 状态不再写死管道。
+
 const { EventEmitter } = require('node:events');
 
 /**
@@ -18,6 +20,7 @@ class JsonRpcPeer extends EventEmitter {
     this.buffer = '';
     this.onLog = onLog;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.exited = false;
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.#onData(chunk));
@@ -37,6 +40,7 @@ class JsonRpcPeer extends EventEmitter {
           this.#dispatch(JSON.parse(line));
         } catch (error) {
           this.emit('parse-error', { line, error });
+          this.onLog(`JSON-RPC 消息解析失败，已跳过一行：${error && error.message ? error.message : String(error)}\n`);
         }
       }
       index = this.buffer.indexOf('\n');
@@ -52,11 +56,14 @@ class JsonRpcPeer extends EventEmitter {
         id,
         method: message.method,
         params: message.params,
-        respond: (result, error) => this.#write({
-          jsonrpc: '2.0',
-          id,
-          ...(error ? { error } : { result: result ?? null }),
-        }),
+        respond: (result, error) => {
+          if (this.exited) return;
+          this.#write({
+            jsonrpc: '2.0',
+            id,
+            ...(error ? { error } : { result: result ?? null }),
+          });
+        },
       });
       return;
     }
@@ -76,6 +83,8 @@ class JsonRpcPeer extends EventEmitter {
   }
 
   #onExit(code, signal) {
+    if (this.exited) return;
+    this.exited = true;
     for (const entry of this.pending.values()) {
       if (entry.timer) clearTimeout(entry.timer);
       entry.reject(new Error(`ACP 进程退出: ${code ?? signal}`));
@@ -88,7 +97,19 @@ class JsonRpcPeer extends EventEmitter {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
+  /** 主动关闭：拒绝在途请求并立即阻止后续发送；exit 事件由 AcpClient 自己发。 */
+  close(reason = 'ACP 进程已退出') {
+    if (this.exited) return;
+    this.exited = true;
+    for (const entry of this.pending.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    this.pending.clear();
+  }
+
   send(method, params, { notification = false, timeoutMs = this.requestTimeoutMs } = {}) {
+    if (this.exited) return Promise.reject(new Error('ACP 进程已退出或连接已关闭'));
     if (notification) {
       this.#write({ jsonrpc: '2.0', method, params });
       return Promise.resolve();

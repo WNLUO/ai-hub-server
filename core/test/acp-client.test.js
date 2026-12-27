@@ -5,15 +5,18 @@
 // 同日再补：v2 握手形状、prompt 的 idle 生命周期、cancel/error 收尾、session/resume、鉴权与 idempotencyKey。
 // 2026-12-23：补 initializeParams 的客户端 fs 能力声明与 fs/workspace/listRoots、fs/read_text_file、
 // fs/write_text_file 的响应形状、越界与无 roots 行为守卫。
+// 2026-12-26：补 v2 并发拒绝/isBusy、退出清理、v1 能力声明兼容、目录回退、审批兜底与坏行日志守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { PassThrough, Writable } = require('node:stream');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { AcpClient } = require('../src/acp-client.js');
+const { JsonRpcPeer } = require('../src/jsonrpc.js');
 
 const MOCK = path.resolve(__dirname, '..', 'src', 'mock-agent.js');
 
@@ -902,4 +905,134 @@ test('fs/read_text_file 与 fs/write_text_file 仅限已登记根，越界与未
     client.close();
     await fs.rm(base, { recursive: true, force: true });
   }
+});
+
+test('v2 同会话并发 prompt 被拒绝，先来的轮次不被覆盖', async () => {
+  const client = new AcpClient();
+  await client.connect({
+    command: process.execPath,
+    args: ['-e', v2AgentScript({ prompt: 'wait-cancel' })],
+    preferredVersion: 2,
+  });
+  const first = client.prompt('s1', '先来的');
+  assert.equal(client.isBusy('s1'), true);
+  const busy = await client.prompt('s1', '后来的').then(() => null, (error) => error);
+  assert.equal(busy.code, 'session-busy');
+  assert.equal(client.isBusy('s1'), true);
+  await client.cancel('s1');
+  const result = await first;
+  assert.equal(result.stopReason, 'cancelled');
+  assert.equal(client.isBusy('s1'), false);
+  client.close();
+});
+
+test('子进程退出后在途轮次失败，连接状态清空且后续请求立刻失败', async () => {
+  const client = new AcpClient();
+  const exits = [];
+  client.on('exit', (info) => exits.push(info));
+  await client.connect({
+    command: process.execPath,
+    args: ['-e', v2AgentScript({ prompt: 'wait-cancel' })],
+    preferredVersion: 2,
+  });
+  const exited = new Promise((resolve) => client.once('exit', resolve));
+  const running = new Promise((resolve) => client.once('state', resolve));
+  const pending = client.prompt('s1', '长任务');
+  assert.equal(client.isBusy('s1'), true);
+  await running;
+  client.child.kill('SIGTERM');
+  const error = await pending.then(() => null, (value) => value);
+  assert.ok(error);
+  assert.match(error.message, /进程已退出|轮次取消/);
+  assert.equal(error.code, 'agent-exited');
+  await exited;
+  assert.equal(client.connected, false);
+  assert.equal(client.isBusy('s1'), false);
+  assert.equal(exits.length, 1);
+  const next = await client.prompt('s1', '再来').then(() => null, (value) => value);
+  assert.match(next.message, /未连接或已关闭/);
+});
+
+test('v1 能力门控兼容 loadSession 与 sessionCapabilities 写法', () => {
+  const { client } = stubClient({ loadSession: true, sessionCapabilities: { list: {}, resume: {} } });
+  assert.equal(client.can('session/list'), true);
+  assert.equal(client.can('session/load'), true);
+  assert.equal(client.can('session/resume'), true);
+  assert.equal(client.can('session/fork'), false);
+  client.close();
+});
+
+test('setModel 在会话配置为空时回退 session/list 返回的目录', async () => {
+  const { client, calls } = stubClient({ session: { list: true, set_config_option: true } }, async (method) => {
+    if (method === 'session/list') {
+      return {
+        sessions: [],
+        configOptions: [{
+          id: 'model',
+          category: 'model',
+          currentValue: 'm1',
+          options: [
+            { id: 'm1', value: 'm1', name: '一号' },
+            { id: 'm2', value: 'm2', name: '二号', provider: 'p2' },
+          ],
+        }],
+      };
+    }
+    return {};
+  });
+  await client.listSessions();
+  const result = await client.setModel('s1', 'm2');
+  assert.deepEqual(result, { ok: true, selected: { provider: 'p2', model: 'm2' } });
+  assert.deepEqual(calls.map((call) => call.method), ['session/list', 'session/set_config_option']);
+  assert.deepEqual(calls[1].params, { sessionId: 's1', configId: 'model', value: 'm2' });
+  client.close();
+});
+
+test('没有审批处理器时只选拒绝项，没有拒绝项也不回 allow', async () => {
+  const client = new AcpClient();
+  await client.connect({ command: process.execPath, args: [MOCK] });
+  const responses = [];
+  const request = (id, options) => client.peer.emit('request', {
+    id,
+    method: 'session/request_permission',
+    params: { sessionId: 's1', options },
+    respond: (result, error) => responses.push({ result, error }),
+  });
+  request(41, [
+    { optionId: 'allow', kind: 'allow_once' },
+    { optionId: 'deny', kind: 'reject_once' },
+  ]);
+  assert.deepEqual(responses[0].result, { optionId: 'deny' });
+  request(42, [{ optionId: 'allow', kind: 'allow_once' }]);
+  assert.equal(responses[1].result, undefined);
+  assert.equal(responses[1].error.code, -32000);
+  client.close();
+});
+
+test('JSON-RPC 坏行通过日志可见，进程退出后 send 立刻失败', async () => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new Writable({ write(_chunk, _enc, callback) { callback(); } });
+  const logs = [];
+  const peer = new JsonRpcPeer(child, { onLog: (value) => logs.push(String(value)) });
+  child.stdout.write('not-json\n');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(logs.some((line) => line.includes('解析失败')));
+  child.emit('exit', 1, null);
+  const error = await peer.send('ping', {}).then(() => null, (value) => value);
+  assert.match(error.message, /进程已退出|连接已关闭/);
+  assert.equal(peer.exited, true);
+});
+
+test('promptCapabilities 只读：v1/v2 两套声明都认，未声明的格子是 null 不是 false', () => {
+  const v1 = stubClient({ promptCapabilities: { image: false, audio: true } }).client;
+  assert.deepEqual(v1.promptCapabilities(), { image: false, audio: true, embeddedContext: null });
+  const v2 = stubClient({ prompt: { image: true, embeddedContext: false } }).client;
+  v2.protocolVersion = 2;
+  assert.deepEqual(v2.promptCapabilities(), { image: true, audio: null, embeddedContext: false });
+  const unknown = stubClient({}).client;
+  assert.deepEqual(unknown.promptCapabilities(), { image: null, audio: null, embeddedContext: null });
+  const empty = new AcpClient();
+  assert.deepEqual(empty.promptCapabilities(), { image: null, audio: null, embeddedContext: null });
 });

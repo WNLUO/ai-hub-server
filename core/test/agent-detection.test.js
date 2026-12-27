@@ -113,6 +113,13 @@ test('Windows 上按 .exe / .cmd 后缀找', (t) => {
   });
 });
 
+test('Windows 上同时有 .exe 与 .cmd 时优先 .exe（.cmd 需要 shell，launcher 会拒绝）', (t) => {
+  const { binDir, executable, detector } = setup(t, { platform: 'win32' });
+  executable.add(path.join(binDir, 'gemini.exe'));
+  executable.add(path.join(binDir, 'gemini.cmd'));
+  assert.equal(detector.probe('gemini', []).command, path.join(binDir, 'gemini.exe'));
+});
+
 test('探测表不认识的 id 不伪造命令', () => {
   assert.equal(DETECTION_COMMANDS.antigravity.includes('agy'), true);
   assert.equal(DETECTION_COMMANDS.claude.includes('claude'), true);

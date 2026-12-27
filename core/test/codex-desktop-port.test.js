@@ -185,3 +185,76 @@ test('独立 CLI 用单独的端口文件，且看见共享服务也不接管', 
   assert.equal(readPortFile(dir), 4548, '共享桌面端的端口记录保持不变');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'codex-cli-app-server.json'), 'utf8')).port, port);
 });
+
+test('共享桌面服务普通 close 只断连接，不杀桌面窗口还在用的 app-server', async (t) => {
+  const dir = tempDir(t);
+  const server = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  writePortFile(dir, 4599);
+  const spawnCalls = [];
+  const kills = [];
+  const spawn = (command, args) => {
+    spawnCalls.push({ command, args });
+    const proc = new EventEmitter();
+    proc.kill = (signal) => { kills.push(signal); return true; };
+    proc.unref = () => {};
+    return proc;
+  };
+  const backend = createCodexDesktopBackend({
+    cliPath: '/fake/codex',
+    platform: 'darwin',
+    env: {},
+    spawn,
+    execFile: () => {},
+    WebSocketImpl: FakeSocket,
+    getPort: async () => port,
+    isPortFree: async () => false,
+    portOwner: async () => ({ pid: 7, command: '/usr/bin/python3 /srv/app-server.py' }),
+    dataDir: dir,
+    startupTimeoutMs: 1500,
+    keepServerOnClose: true,
+  });
+
+  await backend.connect();
+  assert.equal(spawnCalls.length, 1);
+  await backend.close();
+  assert.equal(kills.length, 0, '共享服务归桌面窗口所有，适配器换代时不能把它杀掉');
+  assert.equal(backend.connected, false);
+});
+
+test('独立 CLI 的后台仍由适配器自己回收', async (t) => {
+  const dir = tempDir(t);
+  const server = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  writePortFile(dir, 4600);
+  const kills = [];
+  const spawn = () => {
+    const proc = new EventEmitter();
+    proc.kill = (signal) => { kills.push(signal); return true; };
+    proc.unref = () => {};
+    return proc;
+  };
+  const backend = createCodexDesktopBackend({
+    cliPath: '/fake/codex-cli',
+    platform: 'darwin',
+    env: {},
+    spawn,
+    execFile: () => {},
+    WebSocketImpl: FakeSocket,
+    getPort: async () => port,
+    isPortFree: async () => false,
+    portOwner: async () => ({ pid: 7, command: '/usr/bin/python3 /srv/app-server.py' }),
+    dataDir: dir,
+    portFileName: 'codex-cli-app-server.json',
+    allowAdopt: false,
+    startupTimeoutMs: 1500,
+  });
+
+  await backend.connect();
+  await backend.close();
+  assert.ok(kills.includes('SIGTERM'), '独立 CLI 的后台不该泄漏');
+});

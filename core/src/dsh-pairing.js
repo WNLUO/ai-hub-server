@@ -168,6 +168,21 @@ function loadRuntime({ dir, connect = null, directoryCooldownMs } = {}) {
   const permissions = requireModule(dir, MODULES.permissions);
   const lanNetwork = requireModule(dir, MODULES.lanNetwork);
 
+  // 实例身份、配对码与票据只能生成一份。插件宿主与分代适配会各自 loadState，首次启动时
+  // relay.json 若只有「开关 + 端口」的半份内容（ensurePluginHostDefaults 先写的那份），
+  // 两边会各自生成一个 instanceId：后写者覆盖文件，先加载的那份内存状态却再也对不上，
+  // 配对请求于是必报 401。在返回给任何加载者之前先把完整状态落盘，后来者读到的就是同一份。
+  try {
+    if (typeof core.loadState === 'function' && typeof core.saveState === 'function') {
+      let raw = null;
+      try { raw = JSON.parse(fs.readFileSync(core.STATE_FILE, 'utf8')); } catch { /* 缺文件或坏文件 */ }
+      const complete = raw && typeof raw.instanceId === 'string' && raw.instanceId
+        && typeof raw.pairingTicket === 'string' && raw.pairingTicket;
+      // 只在身份不完整时补写，避免每次换代都覆盖插件宿主刚刚落盘的新状态。
+      if (!complete) core.saveState(core.loadState());
+    }
+  } catch { /* 状态写不了时仍按原路径继续，具体故障由后续读取给出 */ }
+
   needFn(core.rotatePairing, 'core.rotatePairing');
   needFn(core.ensureHistoryKey, 'core.ensureHistoryKey');
   needFn(pairingPayload.pairingPayload, 'pairingPayload');

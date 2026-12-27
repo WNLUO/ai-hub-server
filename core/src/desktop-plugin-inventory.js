@@ -293,7 +293,7 @@ function createPluginInventory({ configPath, packagesDir } = {}) {
 }
 
 function unavailable(label) {
-  return { result: { ok: false, error: { code: 'backend-unavailable', message: `后端还没接上: ${label}` } } };
+  return { result: { ok: false, error: { code: 'host-unavailable', message: `后端还没接上: ${label}` } } };
 }
 
 /** 移动端 host-bridge 把业务参数放在 request 里；老调用直接给 payload，两种形状都认。 */
@@ -361,7 +361,7 @@ function invokeDirectoryPicker(picker, method, args, label) {
   const asError = (error) => (error && typeof error === 'object' && typeof error.code === 'string' && error.code
     ? error
     : Object.assign(new Error(error && error.message ? error.message : `后端还没接上: ${label}`), {
-      code: 'backend-unavailable',
+      code: 'host-unavailable',
     }));
   if (!fn) throw asError(null);
   const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
@@ -392,6 +392,8 @@ function createGatewayShim(inventory, sessions, hostNotice, directoryPicker = nu
   const allowed = {
     'pluginInventory.list': () => payload(inventory.list(), (value) => ({ entries: value.entries })),
     'pluginManager.listBundles': () => payload(inventory.listBundles(), (value) => value.items),
+    // 插件市场的手机端读 npm 源用的是 `registries` 这个名字（`listRegistries` 是旧读法）。
+    'pluginManager.registries': () => payload(inventory.registries(), withoutOk),
     'pluginManager.listRegistries': () => payload(inventory.registries(), (value) => withoutOk(value)),
     'pluginManager.listVersions': (args) => payload(inventory.listVersions(args.name), withoutOk),
     'pluginManager.readBundleDetail': (args) =>
@@ -443,7 +445,22 @@ function createGatewayShim(inventory, sessions, hostNotice, directoryPicker = nu
         }
       }
       const handler = allowed[label];
-      if (typeof handler !== 'function') return unavailable(label);
+      if (typeof handler !== 'function') {
+        // 桌面端只开放插件清单的只读面；安装/卸载/启停/升级等动作不在这一层，
+        // 不能回成「版本太旧」（那会让用户以为升级能解决）。如实说明去哪操作。
+        if (namespace === 'pluginManager') {
+          return {
+            result: {
+              ok: false,
+              error: {
+                code: 'desktop-plugin-market-readonly',
+                message: '桌面端只提供插件清单；安装、卸载、启停和升级请在电脑上的 AI-HUB Server 里操作',
+              },
+            },
+          };
+        }
+        return unavailable(label);
+      }
       const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
       try {
         return handler(safeArgs);

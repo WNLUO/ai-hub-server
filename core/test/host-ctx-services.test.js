@@ -54,7 +54,7 @@ function acpFake() {
   return acp;
 }
 
-test('工作区只读 byId / 归档 / 置顶接真，写动词仍一律 backend-unavailable', async () => {
+test('工作区只读 byId / 归档 / 置顶接真，写动词仍一律 host-unavailable', async () => {
   const proxy = createApiProxy({}, () => [], null, registryFake());
 
   const found = await proxy.workspace.byId({ request: { workspaceId: 'ws-1' } });
@@ -70,7 +70,7 @@ test('工作区只读 byId / 归档 / 置顶接真，写动词仍一律 backend-
     ['write', {}], ['rename', {}], ['unregister', {}],
   ]) {
     const out = await proxy.workspace[method](args);
-    assert.equal(out.result.error.code, 'backend-unavailable', `${method} 必须拒绝`);
+    assert.equal(out.result.error.code, 'host-unavailable', `${method} 必须拒绝`);
   }
 });
 
@@ -85,7 +85,7 @@ test('有写桥接时只读 byId 仍取登记，写动词只委托 bridge，表�
 
   assert.equal((await proxy.workspace.byId({ workspaceId: 'ws-1' })).result.value.path, '/tmp/project');
   assert.equal((await proxy.workspace.create({ path: '/tmp/new' })).result.value.created, true);
-  assert.equal((await proxy.workspace.rename({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.workspace.rename({})).result.error.code, 'host-unavailable');
   assert.deepEqual(calls.map((entry) => entry[0]), ['create']);
 });
 
@@ -199,9 +199,9 @@ test('网关会话白名单覆盖镜像动词，表外与镜像没有的动词�
     assert.equal(out.result.ok, true, `${method} 应被网关白名单接受并调到镜像`);
   }
 
-  assert.equal(shim.invoke({ namespace: 'session', method: 'exec', args: {} }).result.error.code, 'backend-unavailable');
+  assert.equal(shim.invoke({ namespace: 'session', method: 'exec', args: {} }).result.error.code, 'host-unavailable');
   // updateQueue 在白名单里但镜像没有实现，仍须结构化拒绝，不能调到 undefined。
-  assert.equal(shim.invoke({ namespace: 'session', method: 'updateQueue', args: {} }).result.error.code, 'backend-unavailable');
+  assert.equal(shim.invoke({ namespace: 'session', method: 'updateQueue', args: {} }).result.error.code, 'host-unavailable');
   mirror.dispose();
 });
 

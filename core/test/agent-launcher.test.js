@@ -3,6 +3,7 @@
 // 2026-12-13：启动前校验层测试。只用本测试自建的临时目录，fs 与 PATH 都注入假体，
 // probe 用假 spawn 与假定时器，不联网、不执行真命令、不碰项目里的其它路径。
 // 收尾只删本测试自己 mkdtemp 出来的那个目录。
+// 2026-12-26：补 allowShellScript 显式放行 .cmd 的用例。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -289,4 +290,45 @@ test('describeLaunch 不泄露 env 里的密钥值，也不改入参', (t) => {
   assert.deepEqual(describeLaunch({ command: 'tool', args: [1, true] }), {
     command: 'tool', args: ['1', 'true'], envKeys: [],
   });
+});
+
+test('Windows：PATH 里的裸命令补 .exe；只有 .cmd 时给明确错误而不是静默 spawn', (t) => {
+  const { dir, binDir, fakeFs, executable, available } = setup(t);
+  const launcher = createAgentLauncher({
+    fs: fakeFs,
+    pathEnv: [binDir, path.join(dir, 'empty-bin')].join(path.delimiter),
+    platform: 'win32',
+  });
+  available('tool.exe');
+  const exe = launcher.resolve({ id: 'w', name: 'W', command: 'tool' });
+  assert.equal(exe.ok, true);
+  assert.equal(exe.launch.command, path.join(binDir, 'tool.exe'));
+
+  available('legacy.cmd');
+  const command = launcher.resolve({ id: 'w', name: 'W', command: 'legacy' });
+  assert.equal(command.ok, false);
+  assert.equal(command.error.code, 'command-needs-shell');
+  assert.match(command.error.message, /cmd\.exe/);
+
+  const absolute = launcher.resolve({ id: 'w', name: 'W', command: path.join(binDir, 'legacy.cmd') });
+  assert.equal(absolute.ok, false);
+  assert.equal(absolute.error.code, 'command-needs-shell');
+
+  // 厂商适配器 / 通用 ACP 会自己包 cmd.exe，调用方显式放行时返回原始命令。
+  const allowed = launcher.resolve(
+    { id: 'w', name: 'W', command: path.join(binDir, 'legacy.cmd') },
+    { allowShellScript: true },
+  );
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.launch.command, path.join(binDir, 'legacy.cmd'));
+});
+
+test('describeLaunch 对 --api-key / --token 的值脱敏，原始入参不变', () => {
+  const args = ['--api-key', 'sk-live-secret', '--token=abc123', '--verbose', '-y', 'pkg'];
+  const before = [...args];
+  const desc = describeLaunch({ command: 'tool', args });
+  assert.deepEqual(desc.args, ['--api-key', '***', '--token=***', '--verbose', '-y', 'pkg']);
+  assert.deepEqual(args, before);
+  assert.ok(!JSON.stringify(desc).includes('sk-live-secret'));
+  assert.ok(!JSON.stringify(desc).includes('abc123'));
 });

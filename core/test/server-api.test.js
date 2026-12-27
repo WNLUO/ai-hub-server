@@ -6,11 +6,14 @@
 // 2026-12-23：桌面端不再提供用户本机 DSH 的检测与借用入口，补路由移除守卫。
 // 2026-12-24：无头独立部署不能关掉插件自带自动更新，否则只发插件版时永远停在旧版。
 // 2026-12-24：普通 Agent 不随槽位自启，App 点一次设备提示才启动；Codex 桌面端只起共享服务。
+// 2026-12-25：外链转系统浏览器只收 http/https，非法协议与乱码直接 400。
+// 2026-12-26：总控槽位的看门狗优先盯 SUPERVISOR_PID，不被继承的 PARENT_PID 抢走。
+// 2026-12-26：/api/agent-catalog/refresh 也走同一份接入状态投影。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { createServer, shouldDisablePluginSelfUpdate, useReachableDownloadUrl } = require('../src/server.js');
+const { createServer, shouldDisablePluginSelfUpdate, watchdogPidOf, useReachableDownloadUrl } = require('../src/server.js');
 const { targetKey } = require('../src/package-manager.js');
 
 async function startServer(t, options = {}) {
@@ -30,6 +33,8 @@ function call(base, method, pathname, body, options = {}) {
       method,
       headers: {
         ...(payload !== null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
+        ...(method !== 'GET' && method !== 'OPTIONS' && !options.noOrigin
+          ? { origin: 'http://127.0.0.1:5173' } : {}),
         ...(options.headers || {}),
       },
     }, (res) => {
@@ -170,6 +175,37 @@ test('history 把查询串解析成数字参数', async (t) => {
   assert.deepEqual(deps.calls.filter(([name]) => name === 'read').pop(), ['read', 's1', {}]);
 });
 
+test('/api/sessions/:id/history 优先走当前一代会话镜像', async (t) => {
+  const deps = makeDeps();
+  const { server, base } = await startServer(t, { deps });
+  server.shell.services.sessionMirror = {
+    history: async (args) => {
+      deps.calls.push(['mirror-history', args]);
+      return { result: { ok: true, value: { events: [{ seq: 7 }], hasMore: true } } };
+    },
+  };
+  const res = await call(base, 'GET', '/api/sessions/s1/history?maxMessages=5&beforeSeq=9');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.deepEqual(res.json.events, [{ seq: 7 }]);
+  assert.equal(res.json.hasMore, true);
+  assert.equal(deps.calls.some(([name]) => name === 'read'), false);
+});
+
+test('/api/sessions/:id/prompt 的 ACP 抛错也会补轮次收尾', async (t) => {
+  const deps = makeDeps();
+  const { server, base } = await startServer(t, { deps });
+  const calls = [];
+  server.shell.services.sessionMirror = {
+    noteExternalPromptStart() { calls.push('start'); },
+    noteExternalPromptEnd(sessionId, reason) { calls.push(['end', sessionId, reason]); },
+  };
+  server.client.prompt = async () => { throw new Error('boom'); };
+  const res = await call(base, 'POST', '/api/sessions/s1/prompt', { text: 'hi' });
+  assert.equal(res.status, 500);
+  assert.deepEqual(calls, ['start', ['end', 's1', 'error']]);
+});
+
 test('deps 缺省或没有对应方法时不 500', async (t) => {
   const bare = await startServer(t, { bare: true });
   const endpoints = [
@@ -254,20 +290,24 @@ test('/api/sessions 合并 ACP 与注入的本机会话，按 sessionId 去重',
   assert.deepEqual(res.json.sessions.find((item) => item.sessionId === 'local-2'), deps.claudeSessions.list()[1]);
 });
 
-test('/api/sessions 任一侧异常仍回空数组', async (t) => {
+test('/api/sessions 任一侧异常如实报错，不再伪装成空列表', async (t) => {
   const deps = makeDeps();
   const { server, base } = await startServer(t, { deps });
   useClient(server, []);
   server.client.listSessions = async () => { throw new Error('acp down'); };
   const acpFailure = await call(base, 'GET', '/api/sessions');
-  assert.deepEqual(acpFailure.json, { ok: true, sessions: [] });
+  assert.equal(acpFailure.status, 500);
+  assert.equal(acpFailure.json.ok, false);
+  assert.equal(acpFailure.json.error, '读取会话失败');
 
   const other = makeDeps();
   other.claudeSessions = { list: () => { throw new Error('discovery down'); } };
   const second = await startServer(t, { deps: other });
   useClient(second.server, [{ sessionId: 'acp-1' }]);
   const discoveryFailure = await call(second.base, 'GET', '/api/sessions');
-  assert.deepEqual(discoveryFailure.json, { ok: true, sessions: [] });
+  assert.equal(discoveryFailure.status, 500);
+  assert.equal(discoveryFailure.json.ok, false);
+  assert.equal(discoveryFailure.json.error, '读取会话失败');
 });
 
 test('手机路径没被放宽，控制口仍拦跨源写，总控设备口仍 404', async (t) => {
@@ -403,10 +443,35 @@ test('/api/agent-catalog 也带接入字段，依赖异常按未接入降级', a
   assert.ok(degraded.json.agents.every((row) => row.connectedToApp === false && typeof row.version === 'string'));
 });
 
+test('/api/agent-catalog/refresh 与 GET 一样投影 version / connectedToApp', async (t) => {
+  const deps = connectionDeps({
+    paired: true,
+    presets: [{ id: 'claude-code', installed: true }],
+  });
+  deps.agentCatalog.refresh = async () => ({
+    ok: true,
+    agents: [{ id: 'claude-code', installed: true, version: '2.1.318' }],
+  });
+  const { base } = await startServer(t, { deps });
+
+  const res = await call(base, 'POST', '/api/agent-catalog/refresh', {});
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.deepEqual(res.json.agents.map(({ id, version, connectedToApp }) => ({ id, version, connectedToApp })), [
+    { id: 'claude-code', version: '2.1.318', connectedToApp: true },
+  ]);
+});
+
 test('只有桌面外壳拉起的核心才关掉插件自带自动更新', () => {
   assert.equal(shouldDisablePluginSelfUpdate({ DSH_DESKTOP_PARENT_PID: '12345' }), true);
   assert.equal(shouldDisablePluginSelfUpdate({}), false);
   assert.equal(shouldDisablePluginSelfUpdate({ DSH_DESKTOP_PARENT_PID: '0' }), false);
+});
+
+test('总控槽位的看门狗只盯总控，不被继承的外壳父进程号抢走', () => {
+  assert.equal(watchdogPidOf({ DSH_DESKTOP_PARENT_PID: '12345', DSH_DESKTOP_SUPERVISOR_PID: '67890' }), 67890);
+  assert.equal(watchdogPidOf({ DSH_DESKTOP_PARENT_PID: '12345' }), 12345);
+  assert.equal(watchdogPidOf({}), 0);
 });
 
 test('桌面更新清单按实测速度选最快线路，不只认能连通的那条', async () => {
@@ -525,4 +590,12 @@ test('Cursor 桌面端共享服务随槽位启动，不碰桌面窗口', async (
   server.bootstrapAgent();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(connectCount, 1);
+});
+
+test('外链转系统浏览器只收 http/https', async (t) => {
+  const { base } = await startServer(t);
+  const script = await call(base, 'POST', '/api/open-external', { url: 'javascript:alert(1)' });
+  assert.equal(script.status, 400);
+  const malformed = await call(base, 'POST', '/api/open-external', { url: 'not a url' });
+  assert.equal(malformed.status, 400);
 });

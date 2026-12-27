@@ -1,4 +1,5 @@
 // 移动端升级路由分发：把插件注册的 generationUpgrades 接到 http server 的 upgrade 事件。
+// 2026-12-26：处理器写出 101 后抛错不再补 500，避免污染已升级的连接。
 'use strict';
 
 const REASONS = {
@@ -26,6 +27,8 @@ function createUpgradeDispatcher({ routes, logger, contextProvider } = {}) {
   async function handleUpgrade(req, socket, head) {
     let pathname = '';
     let replied = false;
+    let bytesAtStart = 0;
+    try { bytesAtStart = Number(socket && socket.bytesWritten) || 0; } catch { /* 取不到就按 0 算 */ }
     const reply = (status, body) => {
       if (replied) return;
       replied = true;
@@ -51,7 +54,13 @@ function createUpgradeDispatcher({ routes, logger, contextProvider } = {}) {
       if (logger && typeof logger.warn === 'function') {
         logger.warn(`升级处理器异常 ${pathname}: ${error && error.message ? error.message : String(error)}`);
       }
-      reply(500, `升级处理器执行失败：${pathname}\n`);
+      // handler 已经把 101 或隧道数据写进 socket 后（异步升级已经完成），再回 500 会污染
+      // 已升级的连接。只要它写过字节就把连接交给它/ socket 自己收尾，不再补 HTTP 响应。
+      let wrote = true;
+      try { wrote = (Number(socket && socket.bytesWritten) || 0) > bytesAtStart; } catch { /* 取不到就保守不回 */ }
+      if (!replied && !(socket && socket.destroyed) && !wrote) {
+        reply(500, `升级处理器执行失败：${pathname}\n`);
+      }
     }
   }
 

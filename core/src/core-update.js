@@ -3,11 +3,17 @@
 // 2026-12-25：桌面端的完整核心静默换代。core.json 指向一份含 Node、core、前端与插件的
 // 资源包；下载校验后解到版本目录、原子切换指针，再让核心子进程退出，由常驻外壳按新指针拉起。
 // 外壳不更新、不重启，用户从安装那一次之后不再走安装流程。
+// 2026-12-26：指针写失败时清掉已解的新版本目录；指针落地后重启失败不再回收新版本。
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { compareVersions, targetKey, GITHUB_MIRROR_PREFIXES } = require('./package-manager.js');
+const {
+  compareVersions,
+  targetKey,
+  GITHUB_MIRROR_PREFIXES,
+  defaultRunCommand,
+} = require('./package-manager.js');
 
 const NODE_BIN = process.platform === 'win32' ? 'node.exe' : 'node';
 const MANIFEST_TIMEOUT_MS = 15_000;
@@ -69,7 +75,7 @@ function createCoreUpdater({
   resourcesDir,
   manifestUrls,
   fetchImpl = globalThis.fetch,
-  runCommand,
+  runCommand = defaultRunCommand,
   target = targetKey(),
   logger = () => {},
   restart = () => { setTimeout(() => process.exit(0), 300); },
@@ -154,6 +160,9 @@ function createCoreUpdater({
     const candidates = candidatesOf(plan.sources);
     const installDir = path.join(versionsDir, `AI-HUB-Server@${version}-${Date.now()}-${process.pid}`);
     const archive = `${installDir}.tar.gz`;
+    const pointerTmp = `${pointerFile}.next-${process.pid}`;
+    let installedDir = '';
+    let committed = false;
     let lastError = null;
     try {
       fs.mkdirSync(versionsDir, { recursive: true });
@@ -182,15 +191,33 @@ function createCoreUpdater({
       if (!root) throw new Error('核心包内容不完整，缺少内置 Node 或 core');
       const dir = root === installDir ? installDir : path.join(versionsDir, `AI-HUB-Server@${version}-resources-${Date.now()}`);
       if (root !== installDir) fs.renameSync(root, dir);
-      const pointerTmp = `${pointerFile}.next-${process.pid}`;
+      installedDir = dir;
+      // 压缩包和临时解包目录换完就删，别把它们留在数据目录里占空间。
+      // 清理失败不该把已经解好的换代当失败：下一次还能再清，指针必须先保住。
+      try { fs.rmSync(archive, { force: true }); } catch { /* 留给下次清理 */ }
+      if (root !== installDir) {
+        try { fs.rmSync(installDir, { recursive: true, force: true }); } catch { /* 同上 */ }
+      }
       fs.writeFileSync(pointerTmp, `${JSON.stringify({ version, dir }, null, 2)}\n`, 'utf8');
       fs.renameSync(pointerTmp, pointerFile);
+      committed = true;
       log(`核心已换代到 ${version}，重启核心子进程`);
-      restart();
+      try {
+        restart();
+      } catch (error) {
+        log(`核心已换代到 ${version}，但重启失败: ${error.message}`);
+        return { ok: true, version, dir, restarting: false };
+      }
       return { ok: true, version, dir, restarting: true };
     } catch (error) {
-      fs.rmSync(installDir, { recursive: true, force: true });
-      fs.rmSync(archive, { force: true });
+      try { fs.rmSync(pointerTmp, { force: true }); } catch { /* 临时指针清不掉不影响旧指针 */ }
+      if (!committed) {
+        if (installedDir) {
+          try { fs.rmSync(installedDir, { recursive: true, force: true }); } catch { /* 残留留给下次 */ }
+        }
+        try { fs.rmSync(installDir, { recursive: true, force: true }); } catch { /* 残留留给下次 */ }
+        try { fs.rmSync(archive, { force: true }); } catch { /* 残留留给下次 */ }
+      }
       return { ok: false, error: error.message };
     }
   }

@@ -4,6 +4,10 @@
 // 2026-12-13：补上图片引用、流式增量、工具卡、交付卡与跨重启序号的形状守卫。
 // 2026-12-13：补 fork / search / selectModel / projections 的宿主语义与 apiProxy 出口守卫。
 // 2026-12-23：守 bridge 版 workspace.list 在列清单前同步 ACP 项目根，且同步失败不拖垮列表。
+// 2026-12-26：补外部会话历史懒加载、v1 整消息/state_update、queue/steer 并发、外部摘要
+// 元数据与 seq 水位；fork 不支持时改为明确失败（不再本地伪造）；已有本地历史的 v2 会话
+// 重启后 resume 一次并按 messageId 去重（v1 仍只在无本地历史时加载）。
+// 2026-12-26：v2 同文回声认领、同文重复发言不误合并、ACP 退出补轮次收尾与排队放行。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -80,6 +84,30 @@ test('ACP 会话映射成插件的会话摘要行，并带上工作区与预览�
   mirror.dispose();
 });
 
+test('会话列表带上 ACP 给的更新时间/预览/运行态；ACP 失败回结构化空列表', async () => {
+  const acp = fakeAcp();
+  acp.sessions = [{
+    sessionId: 's1', title: '外部会话', cwd: '/tmp/project',
+    updatedAt: 1700000000000, lastActivityAt: 1700000001000, preview: '最后一句', running: true,
+  }];
+  const mirror = createSessionMirror(acp);
+  const listed = await mirror.list();
+  assert.equal(listed.result.ok, true);
+  const row = listed.result.value.items[0];
+  assert.equal(row.updatedAt, 1700000001000);
+  assert.equal(row.lastMessage, '最后一句');
+  assert.equal(row.running, true);
+  mirror.dispose();
+
+  const broken = fakeAcp();
+  broken.listSessions = async () => { throw new Error('ACP 断线'); };
+  const mirror2 = createSessionMirror(broken);
+  const empty = await mirror2.list();
+  assert.equal(empty.result.ok, true);
+  assert.deepEqual(empty.result.value.items, []);
+  mirror2.dispose();
+});
+
 test('交互中间层的挂起卡会进会话摘要，供回前台与监控读取', async () => {
   const acp = fakeAcp();
   const broker = createInteractionBroker();
@@ -131,6 +159,129 @@ test('发消息后历史含轮次边界，增量与整段助手消息分别落�
   const listed = await mirror.list();
   assert.equal(listed.result.value.items[0].lastMessage, '你好\n世界');
 
+  mirror.dispose();
+});
+
+test('v1 的整条 agent_message/user_message 与 state_update 也会进镜像', async () => {
+  const acp = fakeAcp();
+  const mirror = createSessionMirror(acp);
+  acp.emit('update', { sessionId: 's1', update: { sessionUpdate: 'state_update', state: 'running' } });
+  acp.emit('update', {
+    sessionId: 's1',
+    update: { sessionUpdate: 'user_message', content: [{ type: 'text', text: '桌面问' }] },
+  });
+  acp.emit('update', {
+    sessionId: 's1',
+    update: { sessionUpdate: 'agent_message', content: [{ type: 'text', text: '桌面答' }] },
+  });
+  acp.emit('update', {
+    sessionId: 's1',
+    update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+  });
+  const events = (await mirror.history({ sessionId: 's1' })).result.value.events;
+  assert.deepEqual(events.map((event) => event.type), [
+    'turn/start', 'user/message', 'assistant/message', 'turn/end',
+  ]);
+  assert.equal(events[1].data.content[0].text, '桌面问');
+  assert.equal(events[2].data.message.content[0].text, '桌面答');
+  mirror.dispose();
+});
+
+test('打开本地没有落盘的外部会话时，history 先让 ACP 回放一次', async () => {
+  const acp = fakeAcp();
+  let loads = 0;
+  acp.loadSession = async ({ sessionId }) => {
+    loads += 1;
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'user_message', content: [{ type: 'text', text: '外部问' }] },
+    });
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'agent_message', content: [{ type: 'text', text: '外部答' }] },
+    });
+  };
+  const mirror = createSessionMirror(acp);
+  const first = await mirror.history({ sessionId: 's1' });
+  assert.equal(loads, 1);
+  const events = first.result.value.events;
+  assert.deepEqual(events.map((event) => event.type), ['user/message', 'assistant/message']);
+  assert.equal(events[1].data.message.content[0].text, '外部答');
+  await mirror.history({ sessionId: 's1' });
+  assert.equal(loads, 1);
+  mirror.dispose();
+});
+
+test('v1 适配器 prompt 只回 messageId 时，等 state_update idle 再收尾并保持 running', async () => {
+  const acp = fakeAcp();
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'state_update', state: 'running' } });
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'agent_message', content: [{ type: 'text', text: '晚点回' }] },
+    });
+    return { messageId: 'm1' };
+  };
+  const mirror = createSessionMirror(acp);
+  await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '问' }] });
+
+  let events = (await mirror.history({ sessionId: 's1' })).result.value.events;
+  assert.equal(events.some((event) => event.type === 'turn/end'), false);
+  assert.equal(events.at(-1).type, 'assistant/message');
+  assert.equal((await mirror.list()).result.value.items[0].running, true);
+
+  acp.emit('update', {
+    sessionId: 's1',
+    update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+  });
+  events = (await mirror.history({ sessionId: 's1' })).result.value.events;
+  assert.equal(events.at(-1).type, 'turn/end');
+  assert.equal((await mirror.list()).result.value.items[0].running, false);
+  mirror.dispose();
+});
+
+test('ACP 报告该会话正在跑时不触发 history 的 loadSession，忙完再打开才回放', async () => {
+  const acp = fakeAcp();
+  let busy = true;
+  let loads = 0;
+  acp.isBusy = () => busy;
+  acp.loadSession = async ({ sessionId }) => {
+    loads += 1;
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'agent_message', content: [{ type: 'text', text: '回放' }] },
+    });
+  };
+  const mirror = createSessionMirror(acp);
+  assert.deepEqual((await mirror.history({ sessionId: 's1' })).result.value.events, []);
+  assert.equal(loads, 0);
+  busy = false;
+  assert.equal((await mirror.history({ sessionId: 's1' })).result.value.events.length, 1);
+  assert.equal(loads, 1);
+  mirror.dispose();
+});
+
+test('已有本地历史的 v1 会话不自动回放，避免没有 messageId 的整消息重复', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v1-resume-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  store.append('s1', {
+    seq: 1, time: 10, type: 'user/message',
+    data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '旧问' }] },
+  });
+  const acp = fakeAcp();
+  let loads = 0;
+  acp.loadSession = async ({ sessionId }) => {
+    loads += 1;
+    acp.emit('update', {
+      sessionId,
+      update: { sessionUpdate: 'user_message', content: [{ type: 'text', text: '旧问' }] },
+    });
+  };
+  const mirror = createSessionMirror(acp, store);
+  const events = (await mirror.history({ sessionId: 's1' })).result.value.events;
+  assert.equal(loads, 0);
+  assert.equal(events.length, 1);
   mirror.dispose();
 });
 
@@ -245,6 +396,51 @@ test('取消会为正在跑的一轮补 turn/end，异常收尾折成 error', as
   mirror.dispose();
 });
 
+test('同会话忙时 queue 串行等待、steer 报 session-busy；requestId 写进用户消息并作幂等键', async () => {
+  const acp = fakeAcp();
+  let calls = 0;
+  let releaseFirst = null;
+  const keys = [];
+  acp.prompt = (sessionId, blocks, options) => {
+    calls += 1;
+    keys.push(options && options.idempotencyKey);
+    if (calls === 1) {
+      return new Promise((resolve) => { releaseFirst = () => resolve({ stopReason: 'end_turn' }); });
+    }
+    return Promise.resolve({ stopReason: 'end_turn' });
+  };
+  const mirror = createSessionMirror(acp);
+  const first = mirror.prompt({
+    sessionId: 's1', requestId: 'mobile-prompt-1', content: [{ type: 'text', text: '一' }],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(typeof releaseFirst, 'function');
+
+  const steer = await mirror.prompt({
+    sessionId: 's1', mode: 'steer', content: [{ type: 'text', text: '插话' }],
+  });
+  assert.equal(steer.result.ok, false);
+  assert.equal(steer.result.error.code, 'session-busy');
+
+  const second = mirror.prompt({
+    sessionId: 's1', mode: 'queue', requestId: 'mobile-prompt-2', content: [{ type: 'text', text: '二' }],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(calls, 1);
+  releaseFirst();
+  await first;
+  await second;
+  assert.equal(calls, 2);
+  assert.deepEqual(keys, ['mobile-prompt-1', 'mobile-prompt-2']);
+
+  const events = (await mirror.history({ sessionId: 's1', maxMessages: 100 })).result.value.events;
+  const users = events.filter((event) => event.type === 'user/message');
+  assert.deepEqual(users.map((event) => event.data.content[0].text), ['一', '二']);
+  assert.equal(users[0].data.source.rpcId, 'mobile-prompt-1');
+  assert.equal(users[1].data.source.rpcId, 'mobile-prompt-2');
+  mirror.dispose();
+});
+
 test('重启后从落盘事件续 seq 与轮号', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-seq-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -270,6 +466,25 @@ test('重启后从落盘事件续 seq 与轮号', async (t) => {
   const listed = await mirror.list();
   assert.equal(listed.result.value.items[0].lastMessage, '你好\n世界');
   mirror.dispose();
+});
+
+test('不落盘的标题帧也推进持久 seq 水位，重启后新事件不撞号', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-watermark-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  const acp = fakeAcp();
+  const first = createSessionMirror(acp, store);
+  await first.create({ cwd: '/tmp/project' });
+  await first.rename({ sessionId: 's2', title: '新标题' });
+  assert.ok(store.maxSeq() > 0);
+  first.dispose();
+
+  const reopened = createSessionMirror(acp, store);
+  await reopened.prompt({ sessionId: 's1', content: [{ type: 'text', text: '再来' }] });
+  const events = (await reopened.history({ sessionId: 's1', maxMessages: 50 })).result.value.events;
+  const start = events.find((event) => event.type === 'turn/start');
+  assert.ok(start.seq > 1);
+  reopened.dispose();
 });
 
 test('建会话可用 workspaceId 解析目录，停止、改名、标题投影都能走通', async () => {
@@ -313,19 +528,19 @@ test('工作区与宿主动词走 bridge，缺失的方法结构化失败而不�
   assert.equal((await proxy.host.listDirectory({ path: '/' })).result.value.truncated, false);
   assert.deepEqual((await proxy.host.createDirectory({ path: '/tmp', name: '新目录' })).result.value, { path: '新目录' });
   assert.deepEqual(calls.map((entry) => (Array.isArray(entry) ? entry[0] : entry)), ['list', 'create', 'listDirectory', 'createDirectory']);
-  assert.equal((await proxy.workspace.rename({})).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.workspace.fork({})).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.host.unsupported({})).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.sessions.search({})).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.sessions.selectModel({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.workspace.rename({})).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.workspace.fork({})).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.host.unsupported({})).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.sessions.search({})).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.sessions.selectModel({})).result.error.code, 'host-unavailable');
 });
 
 test('bridge 缺席时 workspace.list 仍只读可用，其余动词结构化失败', async () => {
   const proxy = createApiProxy({}, () => ['/tmp/project']);
   assert.deepEqual((await proxy.workspace.list({})).result.value.items, [{ path: '/tmp/project' }]);
-  assert.equal((await proxy.workspace.create({ path: '/tmp/new' })).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.host.listDirectory({ path: '/' })).result.error.code, 'backend-unavailable');
-  assert.equal((await proxy.sessions.read({})).result.error.code, 'backend-unavailable');
+  assert.equal((await proxy.workspace.create({ path: '/tmp/new' })).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.host.listDirectory({ path: '/' })).result.error.code, 'host-unavailable');
+  assert.equal((await proxy.sessions.read({})).result.error.code, 'host-unavailable');
 });
 
 test('bridge 版 workspace.list 先同步 ACP 项目根再读清单，同步失败仍回已有登记', async () => {
@@ -423,41 +638,26 @@ test('fork 优先走 ACP session/fork，并把新会话登记进镜像', async (
   mirror.dispose();
 });
 
-test('fork 在 ACP 不支持时本地派生，只复制 atSeq 之前的历史并重排 seq', async (t) => {
+test('fork 在 ACP 不支持时明确报错，不新建会话也不伪造历史', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-gen-fork-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = createHistoryStore({ dir });
   const acp = fakeAcp();
   let acpForkCalls = 0;
+  let newSessionCalls = 0;
   acp.can = () => false;
   acp.forkSession = async () => { acpForkCalls += 1; return { sessionId: 'should-not-happen' }; };
-  let captured;
-  acp.newSession = async (args) => { captured = args; return { sessionId: 's4' }; };
+  acp.newSession = async () => { newSessionCalls += 1; return { sessionId: 's4' }; };
   const mirror = createSessionMirror(acp, store);
 
   store.append('s1', { seq: 1, time: 10, type: 'turn/start', data: { turn: 1 } });
-  store.append('s1', {
-    seq: 2, time: 11, type: 'user/message',
-    data: { id: 'u-1', role: 'user', content: [{ type: 'text', text: '旧问题' }] },
-  });
-  store.append('s1', {
-    seq: 3, time: 12, type: 'assistant/message',
-    data: { turn: 1, message: { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: '旧回答' }] } },
-  });
-  store.append('s1', {
-    seq: 4, time: 13, type: 'user/message',
-    data: { id: 'u-2', role: 'user', content: [{ type: 'text', text: '不该复制' }] },
-  });
 
   const forked = await mirror.fork({ sessionId: 's1', atSeq: 2 });
-  assert.equal(forked.result.value.sessionId, 's4');
+  assert.equal(forked.result.ok, false);
+  assert.equal(forked.result.error.code, 'host-unavailable');
   assert.equal(acpForkCalls, 0);
-  assert.deepEqual(captured, { cwd: '/tmp/project' });
-  const copied = (await mirror.history({ sessionId: 's4', maxMessages: 50 })).result.value.events;
-  assert.deepEqual(copied.map((event) => event.type), ['turn/start', 'user/message']);
-  assert.ok(copied.every((event, index) => index === 0 || event.seq > copied[index - 1].seq));
-  assert.ok(copied[0].seq > 4);
-  assert.equal(copied[1].data.content[0].text, '旧问题');
+  assert.equal(newSessionCalls, 0);
+  assert.deepEqual(store.list(), ['s1']);
   mirror.dispose();
 });
 
@@ -493,7 +693,7 @@ test('search 扫全部会话正文，按命中数排名、截到 20 条并限制
   mirror.dispose();
 });
 
-test('selectModel 走 ACP setModel 并刷新视图；不支持时明确 backend-unavailable', async () => {
+test('selectModel 走 ACP setModel 并刷新视图；不支持时明确 host-unavailable', async () => {
   const acp = fakeAcp();
   const calls = [];
   acp.can = (method) => method === 'session/set_model';
@@ -514,7 +714,7 @@ test('selectModel 走 ACP setModel 并刷新视图；不支持时明确 backend-
   const mirror2 = createSessionMirror(older);
   const denied = await mirror2.selectModel({ sessionId: 's1', provider: 'p', model: 'm' });
   assert.equal(denied.result.ok, false);
-  assert.equal(denied.result.error.code, 'backend-unavailable');
+  assert.equal(denied.result.error.code, 'host-unavailable');
   mirror.dispose();
   mirror2.dispose();
 });
@@ -603,4 +803,189 @@ test('apiProxy.respond 能把手机的提问答案交给交互中间层', async 
     rpcId: 'missing',
     result: { ok: true, value: { sessionId: 's1', answer: { answers: [] } } },
   }), { accepted: false, reason: 'not-pending' });
+});
+
+test('prompt 图片能力按 ACP 声明：明确 false 时早拒，且 projections 不再下发 imageLimits', async () => {
+  const acp = fakeAcp();
+  acp.promptCapabilities = () => ({ image: false, audio: false, embeddedContext: false });
+  let promptCalls = 0;
+  acp.prompt = async () => { promptCalls += 1; return { stopReason: 'end_turn' }; };
+  const mirror = createSessionMirror(acp);
+  try {
+    const png = pngFixture();
+    const result = await mirror.prompt({
+      sessionId: 's1',
+      content: [{ type: 'text', text: '看图' }, { type: 'image', data: png.toString('base64'), mimeType: 'image/png' }],
+    });
+    assert.equal(result.result.ok, false);
+    assert.equal(result.result.error.code, 'image-unsupported');
+    assert.equal(promptCalls, 0, '明确不支持图片的 Agent 不该收到已被静默丢图的 prompt');
+    const projections = await mirror.projections({ sessionId: 's1' });
+    assert.deepEqual(projections.result.value.values.promptCapabilities, { image: false });
+    assert.equal('imageLimits' in projections.result.value.values, false, '明确不支持时不能播报可用');
+  } finally {
+    mirror.dispose();
+  }
+});
+
+test('prompt 图片能力未声明时保持原行为（不把未知当不支持）', async () => {
+  const acp = fakeAcp();
+  const mirror = createSessionMirror(acp);
+  try {
+    const png = pngFixture();
+    const result = await mirror.prompt({
+      sessionId: 's1',
+      content: [{ type: 'text', text: '看图' }, { type: 'image', data: png.toString('base64'), mimeType: 'image/png' }],
+    });
+    assert.equal(result.result.ok, true);
+    const projections = await mirror.projections({ sessionId: 's1' });
+    assert.deepEqual(projections.result.value.values.promptCapabilities, { image: null });
+    assert.ok(projections.result.value.values.imageLimits, '未声明能力的旧适配仍按原行为放行');
+  } finally {
+    mirror.dispose();
+  }
+});
+
+test('桌面不提供手机读写的宿主设置/凭据：明确说去电脑上配置，不伪装成版本问题', async () => {
+  const proxy = createApiProxy({});
+  const settings = await proxy.settings.describe({});
+  assert.equal(settings.result.ok, false);
+  assert.equal(settings.result.error.code, 'host-unavailable');
+  assert.match(settings.result.error.message, /电脑上的 AI-HUB Server/);
+  assert.match(settings.result.error.message, /配置设置/);
+  const credentials = await proxy.credentials.describe({});
+  assert.equal(credentials.result.error.code, 'host-unavailable');
+  assert.match(credentials.result.error.message, /配置渠道和密钥/);
+  assert.doesNotMatch(credentials.result.error.message, /版本太旧/);
+});
+
+test('v2 回放与转录回声认领 App 用户消息，不重复（Codex / Cursor 形态）', async (t) => {
+  for (const scenario of [
+    { name: 'codex', vendorId: 'codex-item-1', live: false },
+    { name: 'cursor', vendorId: 'cursor-deadbeef-1', live: true, extra: { role: 'user' } },
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-echo-${scenario.name}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = createHistoryStore({ dir });
+    const acp = fakeAcp();
+    acp.protocolVersion = 2;
+    acp.prompt = async (sessionId) => {
+      if (scenario.live) {
+        acp.emit('update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'user_message',
+            messageId: scenario.vendorId,
+            ...scenario.extra,
+            content: [{ type: 'text', text: '同一句' }],
+          },
+        });
+      }
+      acp.emit('update', { sessionId, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+      return { stopReason: 'end_turn' };
+    };
+    const mirror = createSessionMirror(acp, store);
+    await mirror.prompt({
+      sessionId: 's1',
+      content: [{ type: 'text', text: '同一句' }],
+      requestId: 'mobile:client-1',
+    });
+    let users = (await mirror.history({ sessionId: 's1' })).result.value.events
+      .filter((event) => event.type === 'user/message');
+    assert.equal(users.length, 1, `${scenario.name} 发送后只有一条`);
+    mirror.dispose();
+
+    for (let round = 0; round < 2; round += 1) {
+      const next = fakeAcp();
+      next.protocolVersion = 2;
+      next.loadSession = async ({ sessionId }) => {
+        next.emit('update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'user_message',
+            messageId: scenario.vendorId,
+            ...scenario.extra,
+            content: [{ type: 'text', text: '同一句' }],
+          },
+        });
+        next.emit('update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message',
+            messageId: 'assistant-1',
+            content: [{ type: 'text', text: '收到' }],
+          },
+        });
+      };
+      const reopened = createSessionMirror(next, store);
+      users = (await reopened.history({ sessionId: 's1' })).result.value.events
+        .filter((event) => event.type === 'user/message');
+      assert.equal(users.length, 1, `${scenario.name} 第 ${round + 1} 次回放不重复`);
+      assert.equal(users[0].data.source.rpcId, 'mobile:client-1');
+      assert.equal(users[0].data.vendorMessageId, scenario.vendorId);
+      reopened.dispose();
+    }
+  }
+});
+
+test('v2 同文用户消息按条一对一认领，真正重复的发言不误合并', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-echo-repeat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  const acp = fakeAcp();
+  acp.protocolVersion = 2;
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+    return { stopReason: 'end_turn' };
+  };
+  const mirror = createSessionMirror(acp, store);
+  for (let index = 0; index < 2; index += 1) {
+    await mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '重复' }] });
+  }
+  assert.equal((await mirror.history({ sessionId: 's1' })).result.value.events
+    .filter((event) => event.type === 'user/message').length, 2);
+  mirror.dispose();
+
+  const next = fakeAcp();
+  next.protocolVersion = 2;
+  next.loadSession = async ({ sessionId }) => {
+    for (const id of ['vendor-1', 'vendor-2']) {
+      next.emit('update', {
+        sessionId,
+        update: { sessionUpdate: 'user_message', messageId: id, content: [{ type: 'text', text: '重复' }] },
+      });
+    }
+  };
+  const reopened = createSessionMirror(next, store);
+  const users = (await reopened.history({ sessionId: 's1' })).result.value.events
+    .filter((event) => event.type === 'user/message');
+  assert.equal(users.length, 2);
+  assert.deepEqual(users.map((event) => event.data.vendorMessageId).sort(), ['vendor-1', 'vendor-2']);
+  reopened.dispose();
+});
+
+test('ACP 退出时给仍在跑的轮次补 error 收尾，并放行排队的发送', async () => {
+  const acp = fakeAcp();
+  acp.protocolVersion = 2;
+  const mirror = createSessionMirror(acp);
+  acp.emit('update', { sessionId: 's1', update: { sessionUpdate: 'state_update', state: 'running' } });
+  assert.equal((await mirror.list()).result.value.items[0].running, true);
+
+  acp.emit('exit', { code: 1, signal: null });
+  const afterExit = (await mirror.history({ sessionId: 's1' })).result.value.events;
+  assert.equal(afterExit.at(-1).type, 'turn/end');
+  assert.equal(afterExit.at(-1).data.reason.kind, 'error');
+  assert.equal((await mirror.list()).result.value.items[0].running, false);
+
+  acp.prompt = async (sessionId) => {
+    acp.emit('update', { sessionId, update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } });
+    return { stopReason: 'end_turn' };
+  };
+  const outcome = await Promise.race([
+    mirror.prompt({ sessionId: 's1', content: [{ type: 'text', text: '退出后' }] }),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 200)),
+  ]);
+  assert.notEqual(outcome, 'timeout', '退出后排队发送不能继续等一个已经死掉的轮次');
+  assert.equal(outcome.result.ok, true);
+  mirror.dispose();
 });

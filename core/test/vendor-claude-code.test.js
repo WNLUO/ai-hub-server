@@ -2,11 +2,13 @@
 
 // 2026-12-13：Claude Code 厂商适配器的无头测试。spawn 是假体，不发网络、不启真 CLI、不上设备；
 // 用真实 JsonRpcPeer 串起适配器，验证事件形状、续聊、取消、凭据不落日志与并发保护。
+// 2026-12-26：补真实 AcpClient 门控、模型保留、流式标记、磁盘列表/回放、超时、图片、版本与 Windows 启动。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { JsonRpcPeer } = require('../src/jsonrpc.js');
+const { AcpClient } = require('../src/acp-client.js');
 const { createClaudeCodeAdapter, describeVendorLaunch } = require('../src/vendor-adapters/claude-code.js');
 
 function fakeVendor() {
@@ -188,4 +190,149 @@ test('同一会话并发 prompt 第二个明确报错，未知方法不假装支
   const unknown = await h.send('session/set_title', { sessionId, title: 'x' })
     .then(() => null, (error) => error);
   assert.ok(unknown);
+});
+
+test('模型选择跨轮保留，第二轮仍带 --model', async () => {
+  const h = harness();
+  const { sessionId } = await h.send('session/new');
+  await h.send('session/set_config_option', { sessionId, configId: 'model', value: 'sonnet' });
+  const first = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '一' }] });
+  assert.ok(h.spawns[0].args.includes('--model'));
+  h.spawns[0].vendor.emitEvent({ type: 'result', subtype: 'success', result: '一' });
+  await first;
+
+  const second = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '二' }] });
+  const args = h.spawns[1].args;
+  assert.equal(args[args.indexOf('--model') + 1], 'sonnet');
+  h.spawns[1].vendor.emitEvent({ type: 'result', subtype: 'success', result: '二' });
+  await second;
+});
+
+test('同一轮流式消息之后的非流式 assistant 正文不会被吞掉', async () => {
+  const h = harness();
+  const { sessionId } = await h.send('session/new');
+  const pending = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '一' }] });
+  const vendor = h.spawns[0].vendor;
+  vendor.emitEvent({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } });
+  vendor.emitEvent({ type: 'stream_event', event: { delta: { type: 'text_delta', text: 'A' } } });
+  vendor.emitEvent({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'A' }] } });
+  vendor.emitEvent({ type: 'assistant', message: { id: 'm2', content: [{ type: 'text', text: 'B' }] } });
+  vendor.emitEvent({ type: 'result', subtype: 'success', result: 'AB' });
+  await pending;
+  const texts = h.updates.filter((item) => item.update.sessionUpdate === 'agent_message_chunk')
+    .map((item) => item.update.content.text);
+  assert.deepEqual(texts, ['A', 'B']);
+});
+
+test('磁盘会话列表带标题与 cwd，load 与 prompt 校验会话存在', async () => {
+  const known = '11111111-1111-1111-1111-111111111111';
+  const unknown = '22222222-2222-2222-2222-222222222222';
+  const base = '/fakehome/.claude/projects';
+  const projectDir = `${base}/-repo`;
+  const file = `${projectDir}/${known}.jsonl`;
+  const content = [
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '开场' }] }, cwd: '/repo' }),
+    JSON.stringify({ type: 'user', message: { role: 'user', content: '磁盘会话' }, cwd: '/repo' }),
+  ].join('\n') + '\n';
+  const fsys = {
+    readFileSync(target) {
+      if (target === file) return content;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    readdirSync(dir) {
+      if (dir === base) return ['-repo'];
+      if (dir === projectDir) return [`${known}.jsonl`];
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    statSync(target) {
+      if (target === base || target === projectDir) return { size: 0, mtimeMs: 1, isDirectory: () => true };
+      if (target === file) return { size: Buffer.byteLength(content), mtimeMs: 100, isDirectory: () => false };
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    },
+    openSync() { return { file }; },
+    readSync(fd, buffer, offset, length, position) {
+      const bytes = Buffer.from(content, 'utf8');
+      const count = Math.max(0, Math.min(length, bytes.length - position));
+      bytes.copy(buffer, offset, position, position + count);
+      return count;
+    },
+    closeSync() {},
+  };
+  const h = harness({ homeDir: '/fakehome', fs: fsys });
+  const listed = await h.send('session/list');
+  assert.deepEqual(listed.sessions, [{ sessionId: known, title: '磁盘会话', cwd: '/repo' }]);
+
+  const loaded = await h.send('session/load', { sessionId: known });
+  assert.equal(loaded.sessionId, known);
+  const replayTexts = (kind) => h.updates.filter((item) => item.update.sessionUpdate === kind)
+    .flatMap((item) => item.update.content || [])
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text);
+  assert.deepEqual(replayTexts('user_message'), ['磁盘会话']);
+  assert.deepEqual(replayTexts('agent_message'), ['开场']);
+  await assert.rejects(h.send('session/load', { sessionId: unknown }), /找不到 Claude Code 会话/);
+  await assert.rejects(h.send('session/prompt', {
+    sessionId: unknown, prompt: [{ type: 'text', text: '在吗' }],
+  }), /找不到 Claude Code 会话/);
+});
+
+test('无输出超过空闲上限按 error 收尾；图片块明确报错；权限模式跟 CLI 对齐', async () => {
+  const h = harness({ idleTimeoutMs: 30 });
+  const { sessionId } = await h.send('session/new');
+  const pending = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '不会回来' }] });
+  assert.deepEqual(await pending, { stopReason: 'error' });
+  assert.equal(h.updates.at(-1).update.state, 'idle');
+  assert.equal(h.updates.at(-1).update.stopReason, 'error');
+
+  const imageHarness = harness();
+  const created = await imageHarness.send('session/new');
+  await assert.rejects(imageHarness.send('session/prompt', {
+    sessionId: created.sessionId,
+    prompt: [{ type: 'text', text: '看图' }, { type: 'image', data: 'AAAA' }],
+  }), /暂不支持图片/);
+  assert.equal(imageHarness.spawns.length, 0);
+
+  assert.throws(() => createClaudeCodeAdapter({
+    spawn: () => fakeVendor(), permissionMode: 'default',
+  }), /不支持的权限模式/);
+});
+
+test('Windows 的 .cmd shim 用 ComSpec 启动并保留参数引用', async () => {
+  const h = harness({
+    command: 'claude.cmd',
+    platform: 'win32',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+  });
+  const { sessionId } = await h.send('session/new');
+  const pending = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '带空格的 参数' }] });
+  const call = h.spawns[0];
+  assert.equal(call.command, 'C:\\Windows\\System32\\cmd.exe');
+  assert.deepEqual(call.args.slice(0, 3), ['/d', '/s', '/c']);
+  assert.match(call.args[3], /claude\.cmd/);
+  assert.match(call.args[3], /带空格的 参数/);
+  assert.equal(call.options.windowsVerbatimArguments, true);
+  call.vendor.emitEvent({ type: 'result', subtype: 'success', result: '好' });
+  await pending;
+});
+
+test('真实 AcpClient 的 v1 门控认到 Claude Code 的会话能力', async () => {
+  const adapter = createClaudeCodeAdapter({ spawn: () => fakeVendor() });
+  const client = new AcpClient();
+  await client.connect({ command: 'claude', createProcess: () => adapter });
+  assert.equal(client.protocolVersion, 1);
+  assert.equal(client.can('session/list'), true);
+  assert.equal(client.can('session/load'), true);
+  assert.equal(client.can('session/set_config_option'), true);
+  client.close();
+});
+
+test('Claude Code 低于最低版本时按 error 收尾', async () => {
+  const h = harness();
+  const { sessionId } = await h.send('session/new');
+  const pending = h.send('session/prompt', { sessionId, prompt: [{ type: 'text', text: '旧版' }] });
+  h.spawns[0].vendor.emitEvent({
+    type: 'system', subtype: 'init', session_id: sessionId, claude_code_version: '2.1.200',
+  });
+  assert.deepEqual(await pending, { stopReason: 'error' });
+  assert.equal(h.spawns[0].vendor.killed, true);
 });

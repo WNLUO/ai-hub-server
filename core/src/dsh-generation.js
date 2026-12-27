@@ -7,7 +7,7 @@
 // 2026-12-13：宿主更新折成 App 认识的事件形状：图片引用、流式增量、工具卡、
 // 交付卡，以及跨重启不撞号的 seq。
 // 2026-12-13：会话侧补齐 fork / search / selectModel / projections，让移动端
-// 那几个原本落到 backend-unavailable 的动词在桌面宿主打出真实结果。
+// 那几个原本落到 host-unavailable 的动词在桌面宿主打出真实结果。
 // 2026-12-13：宿主上下文补齐工作区按 id 查与目录只读浏览门面；插件索要但桌面端
 // 根本没有的宿主服务（schedule / agentTeams / textToSpeech 等）保持结构化拒绝。
 // 2026-12-13：把会话镜像的实时事件接成插件 apiProxy.events.mux/host 的异步帧序列，
@@ -17,6 +17,10 @@
 // 换代只刷新依赖不重建；没有客户端就停住，dispose 时一并摘掉定时器。
 // 2026-12-23：手机「添加工作区」不再限已登记根，目录浏览与建子目录接到 bridge。
 // 2026-12-23：bridge 覆盖 workspace.list 时先同步 ACP 项目根；apiProxy 挂进宿主服务表供插件宿主装配。
+// 2026-12-26：会话历史按需向 ACP 回放（外部已有会话不再空白）；v1 整消息与 state_update
+// 也进镜像；外部会话摘要带更新时间/预览/运行状态；seq 水位落盘、历史默认不截断。
+// 2026-12-26：v2 回放/转录的用户消息回声认领回 App 那条（不重复）；ACP 退出给运行中
+// 轮次补 error 收尾并放行排队发送。
 
 const os = require('node:os');
 const path = require('node:path');
@@ -154,6 +158,58 @@ function textOfEvent(event) {
     .join('');
 }
 
+/** ACP 摘要里的时间有的给毫秒数、有的给 ISO 字符串；只接受能解析的正值。 */
+function timestampOf(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    // 秒级 epoch 也认（个别适配器直接透传厂商的秒级时间戳）；毫秒值原样返回。
+    return value < 1e12 ? Math.round(value * 1000) : value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
+/** 更新里的 content 可能是数组、单个块，或直接在 update 上放 text。 */
+function contentBlocksOf(value) {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === 'object') return [value];
+  return [];
+}
+
+function contentTextOf(value) {
+  return contentBlocksOf(value)
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+}
+
+/** 不同适配器的摘要预览字段名不一；先认最贴近 App 的几种，再认常见的别名。 */
+function previewOf(item) {
+  if (!item || typeof item !== 'object') return '';
+  for (const key of ['lastMessage', 'lastMessageText', 'preview', 'lastMessagePreview', 'summary']) {
+    const value = item[key];
+    if (typeof value === 'string' && value.trim()) return value;
+    if (value && typeof value === 'object') {
+      if (typeof value.text === 'string' && value.text.trim()) return value.text;
+      const text = contentTextOf(value.content);
+      if (text.trim()) return text;
+      if (typeof value.message === 'string' && value.message.trim()) return value.message;
+    }
+  }
+  return '';
+}
+
+/** 厂商会把自己的提示包进信封（cross-session-message / user_query）；比对回显时先剥掉。 */
+function normalizeEchoText(value) {
+  return String(value == null ? '' : value)
+    .replace(/<cross-session-message[^>]*>([\s\S]*?)<\/cross-session-message>/g, '$1')
+    .replace(/<\/?user_query>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** 按 cwd 反查登记过的工作区 id。 */
 function workspaceIdOf(cwd, registry) {
   if (!cwd || !registry || typeof registry.list !== 'function') return '';
@@ -245,6 +301,39 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const approvalFrames = new Map();
   const approvalSummaries = new Map();
   let approvalSettledListener = null;
+  const loadedSessions = new Set();
+  const loadingSessions = new Map();
+  const hydratedSessions = new Set();
+  const knownSessions = new Set();
+  const sessionCwds = new Map();
+  let knownSessionsReady = false;
+  const pendingPromptTexts = new Map();
+  const usageUpdatedDuringTurn = new Set();
+  const contextWindowOverrides = new Map();
+  const backgroundStarted = new Map();
+  const runningTurns = new Set();
+  const promptTails = new Map();
+  const promptActive = new Set();
+
+  /**
+   * ACP 明确说不能收图时才拦；没声明（旧适配 / 第三方 Agent）保持未知，不擅自否掉。
+   * 返回 true / false / null（未知）。
+   */
+  const imagePromptState = () => {
+    if (typeof acp.promptCapabilities !== 'function') return null;
+    try {
+      const value = acp.promptCapabilities().image;
+      return typeof value === 'boolean' ? value : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** 不落盘的实时帧也占号；水位写失败不该拖垮会话。 */
+  const bumpSeqWatermark = (value) => {
+    if (!store || typeof store.bumpSeq !== 'function') return;
+    try { store.bumpSeq(value); } catch { /* 水位文件不可写时按旧路径继续 */ }
+  };
 
   const publish = (sessionId, entry) => {
     for (const listener of [...eventListeners]) {
@@ -254,7 +343,9 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
   /** 只上实时流、不进历史的信号（标题变化由投影给历史，重复落一份会画两遍）。 */
   const broadcastOnly = (sessionId, event) => {
-    publish(sessionId, { seq: ++seq, time: Date.now(), ...event });
+    const value = ++seq;
+    bumpSeqWatermark(value);
+    publish(sessionId, { seq: value, time: Date.now(), ...event });
   };
 
   const rootsOf = () => {
@@ -274,6 +365,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     return [...roots];
   };
 
+  // 不落盘帧的序号水位单独落盘；重启后先接上它，再从落盘事件里取最大值兜底。
+  if (store && typeof store.maxSeq === 'function') {
+    try { seq = Math.max(seq, Number(store.maxSeq()) || 0); } catch { /* 坏水位按 0 */ }
+  }
   // 重启后从落盘事件接着数：事件序号撞号会让插件按 seq 去重时把新消息当旧的丢掉。
   if (store && typeof store.list === 'function' && typeof store.read === 'function') {
     try {
@@ -305,6 +400,12 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     meta.set(sessionId, { ...current, updatedAt: Date.now(), running: running === true });
   };
 
+  /** 更新只抬更新时间，不能把正在跑的一轮顺手标成空闲。 */
+  const touchActivity = (sessionId) => {
+    const current = meta.get(sessionId) || {};
+    meta.set(sessionId, { ...current, updatedAt: Date.now(), running: current.running === true });
+  };
+
   /** 本进程事件与落盘事件按 seq 合成一份：重启后本进程是空的，反之下盘可能慢一步。 */
   const historyOf = (sessionId) => {
     const bySeq = new Map();
@@ -313,7 +414,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     }
     if (store && typeof store.read === 'function') {
       try {
-        const persisted = store.read(sessionId, { maxMessages: 5000 });
+        const persisted = store.read(sessionId, { maxMessages: Number.MAX_SAFE_INTEGER });
         for (const entry of Array.isArray(persisted?.events) ? persisted.events : []) {
           if (Number.isFinite(entry?.seq) && !bySeq.has(entry.seq)) bySeq.set(entry.seq, entry);
         }
@@ -343,10 +444,14 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
   const note = (sessionId, event, persist = true) => {
     const list = events.get(sessionId) || [];
-    const entry = { seq: ++seq, time: Date.now(), ...event };
+    const value = ++seq;
+    if (!persist) bumpSeqWatermark(value);
+    const entry = { seq: value, time: Date.now(), ...event };
     list.push(entry);
     events.set(sessionId, list);
-    touch(sessionId, event.type === 'turn/start');
+    if (event.type === 'turn/start') runningTurns.add(sessionId);
+    else if (event.type === 'turn/end') runningTurns.delete(sessionId);
+    touch(sessionId, runningTurns.has(sessionId));
     const text = textOfEvent(entry);
     if (text) {
       const current = meta.get(sessionId) || {};
@@ -383,6 +488,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
   const endTurn = (sessionId, stopReason, error) => {
     settleAssistant(sessionId);
+    pendingPromptTexts.delete(sessionId);
     if (interactionBroker) interactionBroker.cancelSession(sessionId, 'turn-ended');
     // server.js 先于本订阅拿到 respond，桌面端作答不会经过上面的包装；轮尾统一收卡。
     for (const [rpcId, sid] of [...pendingApprovals]) if (sid === sessionId) settleApproval(rpcId, 'unavailable');
@@ -395,8 +501,176 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     });
   };
 
-  const onUpdate = ({ sessionId, update }) => {
-    if (!sessionId || !update || !events.has(sessionId)) return;
+  const isSessionRunning = (sessionId) => runningTurns.has(sessionId)
+    || meta.get(sessionId)?.running === true || activeAssistant.has(sessionId);
+
+  /** 用于就地替换后的终态通知：不占新的落盘 seq，App 按消息 id 覆盖旧气泡。 */
+  const publishNoSeq = (sessionId, event) => {
+    publish(sessionId, { time: Date.now(), ...event });
+  };
+
+  /** v2 usage_update 是累积快照；折进 projections 读的四个桶，避免统计页偏小。 */
+  const applyUsageUpdate = (sessionId, update) => {
+    const used = isObject(update.used) ? update.used : null;
+    if (used) {
+      const number = (value) => {
+        const parsed = Number(value);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+      };
+      usages.set(sessionId, {
+        uncachedInputTokens: number(used.uncachedInputTokens ?? used.inputTokens ?? used.promptTokens),
+        cacheReadTokens: number(used.cacheReadTokens ?? used.cacheReadInputTokens),
+        cacheWriteTokens: number(used.cacheWriteTokens ?? used.cacheWriteInputTokens),
+        outputTokens: number(used.outputTokens ?? used.completionTokens),
+      });
+      usageUpdatedDuringTurn.add(sessionId);
+    }
+    if (isObject(update.size)) {
+      const contextWindow = Number(update.size.contextWindow);
+      if (Number.isFinite(contextWindow) && contextWindow > 0) {
+        contextWindowOverrides.set(sessionId, Math.floor(contextWindow));
+      }
+    }
+  };
+
+  /**
+   * ACP v2 的 background_update 在 App 没有对应帧；这里折成已有的 session/jobs 整帧，
+   * App 的任务面板就能看到仍在跑的后台调用。空列表照发，用来清掉上一轮的任务。
+   */
+  const publishBackgroundJobs = (sessionId, background) => {
+    if (!Array.isArray(background)) return;
+    const prior = backgroundStarted.get(sessionId) || new Map();
+    const next = new Map();
+    const jobs = [];
+    for (const [index, item] of background.entries()) {
+      if (!isObject(item)) continue;
+      const type = typeof item.type === 'string' && item.type ? item.type : 'background';
+      const ref = item.toolCallId ?? item.terminalId ?? item.sessionId ?? item.id ?? String(index);
+      const id = `${type}:${String(ref)}`;
+      if (next.has(id)) continue;
+      const startedAt = prior.get(id) || Date.now();
+      next.set(id, startedAt);
+      const title = typeof item.title === 'string' && item.title
+        ? item.title
+        : (typeof item.label === 'string' && item.label ? item.label : `${type} ${String(ref)}`);
+      jobs.push({
+        id,
+        kind: type,
+        label: title.trim() || type,
+        status: 'running',
+        startedAt,
+      });
+    }
+    if (next.size) backgroundStarted.set(sessionId, next);
+    else backgroundStarted.delete(sessionId);
+    publish(sessionId, { type: 'session/jobs', sessionId, jobs });
+  };
+
+  /** 历史回放里的 tool_call_update 常与本地已落盘的 tool/result 一模一样；同状态同内容不重复记。 */
+  const hasSameToolResult = (sessionId, data) => {
+    const content = JSON.stringify(data?.message?.content || []);
+    return (events.get(sessionId) || []).some((entry) => entry.type === 'tool/result'
+      && entry.data?.toolCallId === data.toolCallId
+      && entry.data?.status === data.status
+      && JSON.stringify(entry.data?.message?.content || []) === content
+      && Boolean(entry.data?.error) === Boolean(data.error));
+  };
+
+  /**
+   * ACP v1 的整条消息（Claude 桌面端 / Cursor 桌面端 / 支持 agent_message 的适配器）。
+   * 走和 v2 一样的 messageId 去重；没有 id 的整条消息就是一条新消息。
+   */
+  const recordWholeMessage = (sessionId, update, role) => {
+    const content = contentBlocksOf(update.content !== undefined
+      ? update.content
+      : (typeof update.text === 'string' ? [{ type: 'text', text: update.text }] : []));
+    if (!content.length) return;
+    const messageId = update.messageId ? String(update.messageId) : '';
+    if (role === 'user') {
+      const incoming = contentTextOf(content);
+      const pendingText = pendingPromptTexts.get(sessionId) || '';
+      if (pendingText) {
+        const left = normalizeEchoText(incoming);
+        const right = normalizeEchoText(pendingText);
+        if (left && right && (left === right || left.includes(right) || right.includes(left))) {
+          pendingPromptTexts.delete(sessionId);
+          return;
+        }
+      }
+      const message = {
+        id: messageId || `u-${seq + 1}`,
+        role: 'user',
+        content,
+        source: { kind: 'user' },
+      };
+      if (messageId) {
+        const found = (events.get(sessionId) || []).find((entry) => entry.type === 'user/message'
+          && String(entry.data?.id || '') === messageId);
+        if (found) {
+          found.data = { ...found.data, ...message };
+          found.time = Date.now();
+          if (store && typeof store.replace === 'function') {
+            store.replace(sessionId, found.seq, { ...found, data: found.data, time: found.time });
+          }
+          publishNoSeq(sessionId, { type: 'user/message', data: found.data });
+          return;
+        }
+      }
+      note(sessionId, { type: 'user/message', data: message });
+      return;
+    }
+    const active = activeAssistant.get(sessionId);
+    const message = {
+      id: messageId || (active && active.messageId) || `a-${seq + 1}`,
+      role: 'assistant',
+      content,
+    };
+    const turn = active ? active.turn : (turns.get(sessionId) || 0);
+    const step = Number.isFinite(update.step) ? update.step : (active ? active.step : 1);
+    if (active) activeAssistant.delete(sessionId);
+    const found = (events.get(sessionId) || []).find((entry) => entry.type === 'assistant/message'
+      && String(entry.data?.message?.id || '') === message.id);
+    if (found) {
+      found.data = {
+        ...found.data,
+        turn,
+        step,
+        message: { ...(isObject(found.data?.message) ? found.data.message : {}), ...message },
+      };
+      found.time = Date.now();
+      if (store && typeof store.replace === 'function') {
+        store.replace(sessionId, found.seq, { ...found, data: found.data, time: found.time });
+      }
+      publishNoSeq(sessionId, { type: 'assistant/message', data: found.data });
+      return;
+    }
+    note(sessionId, { type: 'assistant/message', data: { turn, step, message } });
+  };
+
+  const onUpdate = ({ sessionId, update } = {}) => {
+    if (!sessionId || !update || typeof update !== 'object') return;
+    if (!events.has(sessionId)) events.set(sessionId, []);
+    if (update.sessionUpdate === 'state_update') {
+      const state = String(update.state || '');
+      if (state === 'running') {
+        if (meta.get(sessionId)?.running !== true) {
+          const turn = (turns.get(sessionId) || 0) + 1;
+          turns.set(sessionId, turn);
+          note(sessionId, { type: 'turn/start', data: { turn } });
+        }
+      } else if (state === 'idle' && isSessionRunning(sessionId)) {
+        endTurn(sessionId, update.stopReason, update.error);
+      }
+      return;
+    }
+    if (update.sessionUpdate === 'user_message') {
+      recordWholeMessage(sessionId, update, 'user');
+      return;
+    }
+    if (update.sessionUpdate === 'agent_message') {
+      recordWholeMessage(sessionId, update, 'assistant');
+      return;
+    }
     if (update.sessionUpdate === 'agent_message_chunk') {
       const content = update.content || {};
       if (content.type === 'image') {
@@ -430,7 +704,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         active.textBlock = null;
         active.textIndex += 1;
         active.content.push(block);
-        touch(sessionId, false);
+        touchActivity(sessionId);
         return;
       }
       const text = String(content.text ?? '');
@@ -446,7 +720,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         type: 'assistant/chunk',
         data: { turn: turns.get(sessionId) || 0, step, chunk: { type: 'text-delta', index: active.textIndex, text } },
       });
-      touch(sessionId, false);
+      touchActivity(sessionId);
       return;
     }
     if (update.sessionUpdate === 'tool_call') {
@@ -462,7 +736,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       });
       // 旧形状留着兼容老插件；App 认的是上面这块 tool-call 与下面的 tool/result。
       note(sessionId, { type: 'tool/call', data: { toolCall } }, false);
-      touch(sessionId, false);
+      touchActivity(sessionId);
     } else if (update.sessionUpdate === 'tool_call_update') {
       const callId = String(update.toolCallId ?? update.toolCall?.id ?? '');
       const status = String(update.status || '');
@@ -475,15 +749,17 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         const text = typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput);
         if (text) parts.push({ type: 'text', text });
       }
-      note(sessionId, {
-        type: 'tool/result',
-        data: {
-          toolCallId: callId,
-          status,
-          message: { source: { callId }, content: parts, isError },
-          ...(isError ? { error: { code: 'tool-error' } } : {}),
-        },
-      });
+      const data = {
+        toolCallId: callId,
+        status,
+        message: { source: { callId }, content: parts, isError },
+        ...(isError ? { error: { code: 'tool-error' } } : {}),
+      };
+      if (hasSameToolResult(sessionId, data)) {
+        touchActivity(sessionId);
+        return;
+      }
+      note(sessionId, { type: 'tool/result', data });
       const paths = filePathsIn({ result: update.result, content: update.content, rawOutput: update.rawOutput }, rootsOf());
       if (paths.length) {
         const seen = presentedSeen.get(sessionId) || new Set();
@@ -500,7 +776,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
           note(sessionId, { type: 'deliverables/presented', data: { turn, callId, files } });
         }
       }
-      touch(sessionId, false);
+      touchActivity(sessionId);
       return;
     }
     // v2 压缩事件：App 认 compaction/start|end|summary，但三样都要求 data.compactionId。
@@ -544,15 +820,49 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const isV2 = () => Number(acp.protocolVersion) === 2;
   const seenV2ToolCalls = new Set();
   const v2Sessions = new Set();
+
+  /** 只有 App 发出的 user/message 带 source.app；旧数据靠 u-<seq> 形状认。 */
+  const isAppUserMessage = (entry) => {
+    if (!entry || entry.type !== 'user/message') return false;
+    const data = entry.data || {};
+    if (data.source && data.source.kind === 'user' && data.source.app === true) return true;
+    return /^u-\d+$/.test(String(data.id || ''));
+  };
+
+  /**
+   * 厂商回放 / 转录里同文的用户消息：认领到 App 已经落过的那条上，不另起一条。
+   * 只按「同文且尚未认领」一对一匹配；真的重复发言仍会各留一条。
+   */
+  const adoptUserEcho = (sessionId, vendorId, content) => {
+    const list = events.get(sessionId) || [];
+    if (list.some((entry) => entry.type === 'user/message'
+      && String(entry.data?.vendorMessageId || '') === vendorId)) return true;
+    const wanted = normalizeEchoText(contentTextOf(content));
+    if (!wanted) return false;
+    const target = list.find((entry) => isAppUserMessage(entry)
+      && !entry.data?.vendorMessageId
+      && normalizeEchoText(contentTextOf(entry.data?.content)) === wanted);
+    if (!target) return false;
+    target.data = { ...target.data, vendorMessageId: vendorId };
+    if (store && typeof store.replace === 'function') {
+      try { store.replace(sessionId, target.seq, { ...target }); } catch { /* 写盘失败仍保留内存里的认领 */ }
+    }
+    return true;
+  };
+
   const replaceV2Message = (sessionId, item) => {
     const list = events.get(sessionId) || [];
     const id = String(item.messageId || '');
-    const found = list.find((entry) => String(entry.data?.message?.id || entry.data?.id || '') === id);
+    const type = item.sessionUpdate === 'user_message' ? 'user/message' : 'assistant/message';
+    const found = list.find((entry) => entry.type === type
+      && String(entry.data?.message?.id || entry.data?.id || '') === id);
     const message = item.message || { id, role: item.sessionUpdate === 'user_message' ? 'user' : 'assistant' };
     const merged = { ...message, id, content: Array.isArray(item.content) ? item.content : (message.content || []) };
+    if (!found && type === 'user/message' && id && adoptUserEcho(sessionId, id, merged.content)) return;
     if (found) {
       const active = activeAssistant.get(sessionId);
-      const hasLiveDraft = active && String(active.messageId || active.data?.message?.id || '') === id;
+      const hasLiveDraft = type === 'assistant/message' && active
+        && String(active.messageId || active.data?.message?.id || '') === id;
       if (hasLiveDraft) {
         // 同一 id 的草稿增量已经推过实时帧：就地改旧 seq 手机收不到终局，草稿会一直挂着
         // 和这条消息画两遍。补一条新序号的落定消息，App 按 turn/step 收掉草稿。
@@ -563,28 +873,66 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         });
         return;
       }
+      const before = JSON.stringify(found.data);
       if (found.data.message) found.data.message = merged;
       else found.data = merged;
+      // 回放里大量消息与本地历史完全一样：不重写文件、不重复推终态帧。
+      if (JSON.stringify(found.data) === before) return;
       found.time = Date.now();
       if (store && typeof store.replace === 'function') {
         store.replace(sessionId, found.seq, { ...found, data: found.data, time: found.time });
       }
+      // 就地改旧 seq 不会让已经连着的 App 收到终态；补一条不带 seq 的覆盖帧（不占水位）。
+      publishNoSeq(sessionId, { type: found.type, data: found.data });
       return;
     }
-    const type = item.sessionUpdate === 'user_message' ? 'user/message' : 'assistant/message';
     note(sessionId, { type, data: type === 'user/message' ? merged : { message: merged } });
     const active = activeAssistant.get(sessionId);
     if (active && String(active.messageId || active.data?.message?.id || '') === id) activeAssistant.delete(sessionId);
   };
-  const dispatchUpdate = ({ sessionId, update }) => {
-    if (!isV2() || !update || typeof update !== 'object') {
+
+  /** ACP 进程退出/连接断开：给仍在跑的轮次补错误收尾，并放行排队的发送。 */
+  const connectionLost = (reason = 'Agent 进程已退出，轮次已取消') => {
+    for (const sessionId of new Set([...runningTurns, ...activeAssistant.keys()])) {
+      endTurn(sessionId, 'error', { message: reason });
+    }
+    for (const [sessionId, current] of meta) {
+      if (current && current.running === true) touch(sessionId, false);
+    }
+    activeAssistant.clear();
+    promptActive.clear();
+    promptTails.clear();
+    pendingPromptTexts.clear();
+    loadedSessions.clear();
+    for (const rpcId of [...pendingApprovals.keys()]) settleApproval(rpcId, 'cancelled');
+  };
+  const onMirrorExit = () => connectionLost();
+  if (typeof acp.on === 'function') acp.on('exit', onMirrorExit);
+  const dispatchUpdate = ({ sessionId, update } = {}) => {
+    if (!sessionId || !update || typeof update !== 'object') return;
+    if (!events.has(sessionId)) events.set(sessionId, []);
+    if (!isV2()) {
       onUpdate({ sessionId, update });
       return;
     }
     v2Sessions.add(sessionId);
     for (const item of normalizeV2Update(update, sessionId)) {
       if (item.sessionUpdate === 'turn_state') {
-        if (item.state === 'idle') endTurn(sessionId, item.stopReason, item.error);
+        if (item.state === 'idle') {
+          endTurn(sessionId, item.stopReason, item.error);
+        } else if (item.state === 'running' && !isSessionRunning(sessionId)) {
+          const turn = (turns.get(sessionId) || 0) + 1;
+          turns.set(sessionId, turn);
+          note(sessionId, { type: 'turn/start', data: { turn } });
+        }
+        continue;
+      }
+      if (item.sessionUpdate === 'usage_update') {
+        applyUsageUpdate(sessionId, item);
+        continue;
+      }
+      if (item.sessionUpdate === 'background_update') {
+        publishBackgroundJobs(sessionId, item.background);
         continue;
       }
       if (item.replace) {
@@ -677,78 +1025,142 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     acp.on('permission-cancelled', onPermissionCancelled);
   }
 
-  const api = {
-    async list() {
-      // 还没选 Agent / ACP 断线时，会话列表按空返回：手机那头的工作区仍然能出来，
-      // 不能因为一台设备暂时没有 Agent 就把整张列表打成 500。
-      let result;
+  const hasLocalHistory = (sessionId) => {
+    const current = events.get(sessionId);
+    if (Array.isArray(current) && current.length) return true;
+    if (store && typeof store.read === 'function') {
+      try { return store.read(sessionId, { maxMessages: 1 }).events.length > 0; } catch { return false; }
+    }
+    return false;
+  };
+
+  /**
+   * 重启后把本地落盘的历史装回内存，供 v2 回放按 messageId 去重；
+   * 不预灌的话，整条回放会被当成新消息再写一遍，历史就重复了。
+   */
+  const hydrateEventsFromStore = (sessionId) => {
+    if (!store || typeof store.read !== 'function' || hydratedSessions.has(sessionId)) return;
+    try {
+      const result = store.read(sessionId, { maxMessages: Number.MAX_SAFE_INTEGER });
+      const bySeq = new Map();
+      for (const entry of Array.isArray(result?.events) ? result.events : []) {
+        if (Number.isFinite(entry?.seq)) bySeq.set(entry.seq, entry);
+      }
+      for (const entry of events.get(sessionId) || []) {
+        if (Number.isFinite(entry?.seq)) bySeq.set(entry.seq, entry);
+      }
+      const merged = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+      events.set(sessionId, merged);
+      for (const entry of merged) {
+        if (entry.type === 'tool/result' && entry.data && entry.data.toolCallId) {
+          seenV2ToolCalls.add(`${sessionId}:${String(entry.data.toolCallId)}`);
+        }
+      }
+      hydratedSessions.add(sessionId);
+    } catch {
+      // 读不到旧历史时仍允许回放；去重退化成内存内去重。
+    }
+  };
+
+  const refreshKnownSessions = async () => {
+    if (typeof acp.listSessions !== 'function') return false;
+    try {
+      const result = await acp.listSessions();
+      for (const row of Array.isArray(result?.sessions) ? result.sessions : []) {
+        const id = String(row?.sessionId || '');
+        if (id) knownSessions.add(id);
+        if (id && typeof row?.cwd === 'string' && row.cwd) sessionCwds.set(id, row.cwd);
+      }
+      knownSessionsReady = true;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hasAcpSession = async (sessionId) => {
+    if (knownSessions.has(sessionId)) return true;
+    if (Array.isArray(acp.sessions)) {
+      for (const row of acp.sessions) {
+        const id = String(row?.sessionId || '');
+        if (id) knownSessions.add(id);
+        if (id && typeof row?.cwd === 'string' && row.cwd) sessionCwds.set(id, row.cwd);
+      }
+      if (knownSessions.has(sessionId)) return true;
+    }
+    if (!knownSessionsReady) {
+      const listed = await refreshKnownSessions();
+      if (knownSessions.has(sessionId)) return true;
+      if (listed) return false;
+    }
+    if (knownSessionsReady) return false;
+    // 列表能力不可用时让 loadSession 自己判断；失败在调用方按空历史处理。
+    return true;
+  };
+
+  /**
+   * App 打开一条本地没有落盘的会话时，先让 ACP 回放它的历史（session/load / resume）。
+   * 同一会话并发调用共用同一个 Promise；已加载过或 ACP 正在跑这一轮时不再加载。
+   */
+  const ensureHistoryLoaded = async (sessionId) => {
+    if (!sessionId || typeof acp.loadSession !== 'function') return false;
+    if (loadedSessions.has(sessionId)) return false;
+    // v1 适配器回放的是没有 messageId 的整条消息，已有本地历史时再回放只会多一份；
+    // 只有 v2 能用 messageId 去重，才在重启后对已有历史的会话补一次 resume。
+    if (hasLocalHistory(sessionId) && !isV2()) return false;
+    if (typeof acp.isBusy === 'function') {
+      try { if (acp.isBusy(sessionId)) return false; } catch { /* 查询失败时照旧尝试 */ }
+    }
+    const inflight = loadingSessions.get(sessionId);
+    if (inflight) return inflight;
+    const work = (async () => {
       try {
-        result = await acp.listSessions();
-        await syncAcpProjects(acp, registry, { refresh: false });
+        if (!(await hasAcpSession(sessionId))) return false;
+        if (hasLocalHistory(sessionId) && !isV2()) return false;
+        if (isV2()) hydrateEventsFromStore(sessionId);
+        if (isV2()) resetV2EventState(sessionId);
+        if (!events.has(sessionId)) events.set(sessionId, []);
+        const cwd = sessionCwds.get(sessionId);
+        await acp.loadSession({ sessionId, ...(cwd ? { cwd } : {}) });
+        loadedSessions.add(sessionId);
+        return true;
       } catch {
-        return { sessions: [] };
+        return false;
+      } finally {
+        loadingSessions.delete(sessionId);
       }
-      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
-      const snapshot = registry && typeof registry.list === 'function' ? registry.list() : null;
-      const items = sessions.map((item) => {
-        const sessionId = String(item.sessionId || '');
-        const title = String(item.title || '');
-        if (title) titles.set(sessionId, title);
-        const cwd = String(item.cwd || '');
-        const current = meta.get(sessionId) || {};
-        const approvalCard = [...approvalFrames.values()].find((frame) => frame.sessionId === sessionId) || null;
-        const questionCard = interactionBroker && typeof interactionBroker.pendingCard === 'function'
-          ? interactionBroker.pendingCard(sessionId)
-          : null;
-        const pendingInteraction = approvalCard ? 'approval' : questionCard ? 'question' : '';
-        const pendingCard = approvalCard || questionCard;
-        return {
-          sessionId,
-          title,
-          cwd,
-          workspaceId: String(item.workspaceId || workspaceIdOf(cwd, registry) || ''),
-          running: current.running === true,
-          blank: false,
-          lastMessage: String(current.lastMessage || ''),
-          updatedAt: current.updatedAt || 0,
-          ...(pendingInteraction ? { pendingInteraction } : {}),
-          ...(pendingCard ? { pendingCard } : {}),
-          projections: { values: { title } },
-        };
-      });
-      return ok({
-        items,
-        ...(snapshot ? {
-          revision: snapshot.revision,
-          emptyConfirmed: snapshot.emptyConfirmed === true,
-          generatedAt: snapshot.generatedAt,
-          archivedSessionIds: registry && typeof registry.archivedSessionIds === 'function' ? registry.archivedSessionIds() : [],
-          pinnedSessionIds: registry && typeof registry.pinnedSessionIds === 'function' ? registry.pinnedSessionIds() : [],
-        } : {}),
-      });
-    },
+    })();
+    loadingSessions.set(sessionId, work);
+    return work;
+  };
 
-    async history(args) {
-      const { sessionId, maxMessages = 50, beforeSeq } = payloadOf(args);
-      if (store) {
-        const result = store.read(sessionId, { maxMessages, beforeSeq });
-        return ok({ events: result.events, hasMore: result.hasMore });
-      }
-      const all = events.get(sessionId) || [];
-      const size = Number.isFinite(maxMessages) && maxMessages > 0 ? maxMessages : 50;
-      const window = all.slice(-size);
-      return ok({ events: window, hasMore: window.length < all.length });
-    },
+  /** 等一条正在跑的轮次结束：自己的 prompt 或桌面端直接发起的轮次都要等。 */
+  const waitForPromptTurn = async (sessionId) => {
+    while (promptActive.has(sessionId) || isSessionRunning(sessionId)
+      || (typeof acp.isBusy === 'function' && acp.isBusy(sessionId))) {
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    }
+  };
 
-    async prompt(args) {
-      const { sessionId, content } = payloadOf(args);
-      const blocks = Array.isArray(content) ? content : [];
-      let acpBlocks;
-      try {
-        acpBlocks = normalizeImageBlocks(blocks, imageStore);
-      } catch (error) {
-        return fail('bad-image-block', error.message);
-      }
+  const performPrompt = async (payload) => {
+    const sessionId = String(payload.sessionId || '');
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+    const blocks = Array.isArray(payload.content) ? payload.content : [];
+    if (!sessionId) return fail('bad-request', '需要 sessionId');
+    // 能力声明说不能收图的 Agent，别把图片静默转成空文本再发进去。
+    if (blocks.some((block) => block && block.type === 'image') && imagePromptState() === false) {
+      return fail('image-unsupported', '这个 Agent 不支持图片消息，请改用文字发送');
+    }
+    let acpBlocks;
+    try {
+      acpBlocks = normalizeImageBlocks(blocks, imageStore);
+    } catch (error) {
+      return fail('bad-image-block', error.message);
+    }
+    promptActive.add(sessionId);
+    try {
+      // 重启后第一条消息也要先把本地历史装回来并 resume（v2），否则模型上下文是断的。
+      await ensureHistoryLoaded(sessionId);
       for (const block of blocks) {
         if (block && block.type === 'image' && block.uploadId && imageStore) imageStore.ref(block.uploadId, sessionId);
       }
@@ -775,13 +1187,21 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       });
       const turn = (turns.get(sessionId) || 0) + 1;
       turns.set(sessionId, turn);
-      if (!events.has(sessionId)) {
+      if (!events.has(sessionId) && (isV2() || !hasLocalHistory(sessionId))) {
         events.set(sessionId, []);
         // 没见过的会话先恢复一次，否则跨重启的首条消息没有上下文。
         if (typeof acp.loadSession === 'function') {
-          try { await acp.loadSession({ sessionId }); } catch { /* 新会话本来就没有可恢复内容 */ }
+          try {
+            if (isV2()) hydrateEventsFromStore(sessionId);
+            if (isV2()) resetV2EventState(sessionId);
+            const cwd = sessionCwds.get(sessionId);
+            await acp.loadSession({ sessionId, ...(cwd ? { cwd } : {}) });
+            loadedSessions.add(sessionId);
+          } catch { /* 新会话本来就没有可恢复内容 */ }
         }
       }
+      pendingPromptTexts.set(sessionId, contentTextOf(userContent));
+      usageUpdatedDuringTurn.delete(sessionId);
       note(sessionId, { type: 'turn/start', data: { turn } });
       note(sessionId, {
         type: 'user/message',
@@ -789,20 +1209,141 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
           id: `u-${seq}`,
           role: 'user',
           content: userContent,
-          source: { kind: 'user' },
+          source: { kind: 'user', app: true, ...(requestId ? { rpcId: requestId } : {}) },
         },
       });
       let result;
       try {
-        result = await acp.prompt(sessionId, acpBlocks);
+        result = await acp.prompt(sessionId, acpBlocks, requestId ? { idempotencyKey: requestId } : {});
       } catch (error) {
-        // v2 的 idle state_update 已经收尾，这里再收一次会重复轮次边界。
-        if (!isV2()) endTurn(sessionId, 'error', { message: String(error?.message || error || '') });
+        pendingPromptTexts.delete(sessionId);
+        if (error && error.code === 'session-busy') {
+          if (isSessionRunning(sessionId)) endTurn(sessionId, 'error', { message: '该会话已有进行中的轮次' });
+          return fail('session-busy', '该会话已有进行中的轮次，请等它结束或先停止');
+        }
+        if (isSessionRunning(sessionId)) {
+          endTurn(sessionId, 'error', { message: String(error?.message || error || '') });
+        }
         throw error;
       }
-      addUsage(sessionId, result?.usage);
-      if (!isV2()) endTurn(sessionId, result?.stopReason);
+      if (!usageUpdatedDuringTurn.has(sessionId)) addUsage(sessionId, result?.usage);
+      usageUpdatedDuringTurn.delete(sessionId);
+      if (!isV2() && result?.stopReason !== undefined && result?.stopReason !== null
+        && isSessionRunning(sessionId)) {
+        endTurn(sessionId, result.stopReason);
+      }
       return ok({});
+    } finally {
+      promptActive.delete(sessionId);
+    }
+  };
+
+  const api = {
+    async list() {
+      // 还没选 Agent / ACP 断线时，会话列表按空返回：手机那头的工作区仍然能出来，
+      // 不能因为一台设备暂时没有 Agent 就把整张列表打成 500。
+      let result;
+      try {
+        result = await acp.listSessions();
+        await syncAcpProjects(acp, registry, { refresh: false });
+      } catch {
+        return ok({ items: [] });
+      }
+      knownSessionsReady = true;
+      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+      const snapshot = registry && typeof registry.list === 'function' ? registry.list() : null;
+      const items = sessions.map((item) => {
+        const sessionId = String(item.sessionId || '');
+        if (sessionId) knownSessions.add(sessionId);
+        const title = String(item.title || titles.get(sessionId) || '');
+        if (title) titles.set(sessionId, title);
+        const cwd = String(item.cwd || '');
+        if (sessionId && cwd) sessionCwds.set(sessionId, cwd);
+        const current = meta.get(sessionId) || {};
+        const itemUpdatedAt = Math.max(timestampOf(item.updatedAt), timestampOf(item.lastActivityAt),
+          timestampOf(item.lastActiveAt), timestampOf(item.modifiedAt));
+        const updatedAt = Math.max(current.updatedAt || 0, itemUpdatedAt);
+        const lastMessage = previewOf(item) || String(current.lastMessage || '');
+        const itemRunning = item.running === true || item.inProgress === true || item.active === true
+          || (typeof item.status === 'string' && /^(running|active|busy|working|in[_-]?progress)$/i.test(item.status));
+        const running = itemRunning || current.running === true;
+        const blank = item.blank === true;
+        meta.set(sessionId, { ...current, updatedAt, running, lastMessage, blank });
+        const approvalCard = [...approvalFrames.values()].find((frame) => frame.sessionId === sessionId) || null;
+        const questionCard = interactionBroker && typeof interactionBroker.pendingCard === 'function'
+          ? interactionBroker.pendingCard(sessionId)
+          : null;
+        const pendingInteraction = approvalCard ? 'approval' : questionCard ? 'question' : '';
+        const pendingCard = approvalCard || questionCard;
+        return {
+          sessionId,
+          title,
+          cwd,
+          workspaceId: String(item.workspaceId || workspaceIdOf(cwd, registry) || ''),
+          running,
+          blank,
+          lastMessage,
+          updatedAt,
+          ...(typeof item.origin === 'string' && item.origin ? { origin: item.origin } : {}),
+          ...(typeof item.parentSessionId === 'string' && item.parentSessionId ? { parentSessionId: item.parentSessionId } : {}),
+          ...(pendingInteraction ? { pendingInteraction } : {}),
+          ...(pendingCard ? { pendingCard } : {}),
+          projections: { values: { title } },
+        };
+      });
+      return ok({
+        items,
+        ...(snapshot ? {
+          revision: snapshot.revision,
+          emptyConfirmed: snapshot.emptyConfirmed === true,
+          generatedAt: snapshot.generatedAt,
+          archivedSessionIds: registry && typeof registry.archivedSessionIds === 'function' ? registry.archivedSessionIds() : [],
+          pinnedSessionIds: registry && typeof registry.pinnedSessionIds === 'function' ? registry.pinnedSessionIds() : [],
+        } : {}),
+      });
+    },
+
+    async history(args) {
+      const { sessionId, maxMessages = 50, beforeSeq } = payloadOf(args);
+      const id = String(sessionId || '');
+      if (!id) return ok({ events: [], hasMore: false });
+      await ensureHistoryLoaded(id);
+      if (store) {
+        const result = store.read(id, { maxMessages, beforeSeq });
+        return ok({ events: result.events, hasMore: result.hasMore });
+      }
+      const all = events.get(id) || [];
+      const size = Number.isFinite(maxMessages) && maxMessages > 0 ? maxMessages : 50;
+      const window = all.slice(-size);
+      return ok({ events: window, hasMore: window.length < all.length });
+    },
+
+    async prompt(args) {
+      const payload = payloadOf(args);
+      const sessionId = String(payload.sessionId || '');
+      if (!sessionId) return fail('bad-request', '需要 sessionId');
+      const mode = payload.mode === 'steer' ? 'steer' : 'queue';
+      if (mode === 'steer') {
+        const busy = promptActive.has(sessionId) || promptTails.has(sessionId)
+          || isSessionRunning(sessionId)
+          || (typeof acp.isBusy === 'function' && acp.isBusy(sessionId));
+        if (busy) {
+          return fail('session-busy', '当前会话正在运行，这个 Agent 不支持插话；请等这一轮结束或先停止');
+        }
+        return performPrompt(payload);
+      }
+      // queue（也是缺省值）：同一会话的发送按到达顺序串行，等上一轮真正结束再开下一轮。
+      const previous = promptTails.get(sessionId) || Promise.resolve();
+      const task = previous.catch(() => {}).then(async () => {
+        await waitForPromptTurn(sessionId);
+        return performPrompt(payload);
+      });
+      const tail = task.catch(() => {});
+      promptTails.set(sessionId, tail);
+      tail.then(() => {
+        if (promptTails.get(sessionId) === tail) promptTails.delete(sessionId);
+      });
+      return task;
     },
 
     async models(args) {
@@ -812,9 +1353,18 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       // ACP 的 configOptions / modes 才是真实模型目录；本地 JSON 只是离线兜底。
       const readOptions = () => (id && typeof acp.configOptions === 'function' ? acp.configOptions(id) : null);
       let options = readOptions();
-      if (id && typeof acp.loadSession === 'function'
+      const canReplay = id && typeof acp.loadSession === 'function' && !loadedSessions.has(id)
+        && (isV2() || !hasLocalHistory(id));
+      if (canReplay
         && (!options || !Array.isArray(options.groups) || options.groups.length === 0)) {
-        try { await acp.loadSession({ sessionId: id }); } catch { /* 会话可能还没落盘，目录仍可走全局缓存 */ }
+        try {
+          if (isV2()) hydrateEventsFromStore(id);
+          if (isV2()) resetV2EventState(id);
+          if (!events.has(id)) events.set(id, []);
+          const cwd = sessionCwds.get(id);
+          await acp.loadSession({ sessionId: id, ...(cwd ? { cwd } : {}) });
+          loadedSessions.add(id);
+        } catch { /* 会话可能还没落盘，目录仍可走全局缓存 */ }
         options = readOptions();
       }
       let live = typeof acp.models === 'function' ? acp.models() : null;
@@ -907,6 +1457,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     /** /api/sessions/:id/prompt 是直接打 ACP 的本机入口，也要在插件的历史里留下同一轮。 */
     noteExternalPromptStart(sessionId, text) {
       if (!events.has(sessionId)) events.set(sessionId, []);
+      pendingPromptTexts.set(sessionId, String(text || ''));
       const turn = (turns.get(sessionId) || 0) + 1;
       turns.set(sessionId, turn);
       note(sessionId, { type: 'turn/start', data: { turn } });
@@ -922,7 +1473,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     },
 
     noteExternalPromptEnd(sessionId, stopReason) {
-      if (!isV2()) endTurn(sessionId, stopReason);
+      // Claude 桌面端 / Cursor 的 v1 prompt 回包只有 messageId，没有 stopReason；等 state_update idle。
+      if (!isV2() && stopReason !== undefined && stopReason !== null && isSessionRunning(sessionId)) {
+        endTurn(sessionId, stopReason);
+      }
     },
 
     async cancel(args) {
@@ -930,17 +1484,19 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       await acp.cancel(sessionId);
       // v2 的 idle state_update 才是收尾点，这里再写一条会重复轮次边界。
       if (isV2()) settleAssistant(sessionId);
-      else if (turns.has(sessionId)) endTurn(sessionId, 'cancelled');
+      else if (isSessionRunning(sessionId)) endTurn(sessionId, 'cancelled');
       else settleAssistant(sessionId);
-      touch(sessionId, false);
+      touchActivity(sessionId);
       return ok({});
     },
 
     async load(args) {
       const { sessionId, cwd } = payloadOf(args);
+      if (isV2()) hydrateEventsFromStore(sessionId);
       if (isV2()) resetV2EventState(sessionId);
       if (!events.has(sessionId)) events.set(sessionId, []);
       if (typeof acp.loadSession === 'function') await acp.loadSession({ sessionId, cwd });
+      loadedSessions.add(sessionId);
       return ok({ sessionId });
     },
 
@@ -956,6 +1512,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       if (isV2()) resetV2EventState(sessionId);
       events.set(sessionId, []);
       meta.set(sessionId, { updatedAt: Date.now(), running: false, lastMessage: '' });
+      loadedSessions.add(sessionId);
       return ok({ sessionId });
     },
 
@@ -969,41 +1526,31 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       return ok({ title: String(title) });
     },
 
-    /** ACP 声明了 session/fork 就交给它；没声明时本地派生，历史只写本机落盘。 */
+    /** 只在 ACP 真的声明并实现 session/fork 时走它；没有就明确失败，绝不本地伪造上下文。 */
     async fork(args) {
       const payload = payloadOf(args);
       const sourceId = String(payload.sessionId || '');
-      const rows = typeof acp.sessions === 'function' ? acp.sessions() : (Array.isArray(acp.sessions) ? acp.sessions : []);
-      const source = (Array.isArray(rows) ? rows : []).find((item) => item && String(item.sessionId || '') === sourceId) || {};
+      if (!sourceId) return fail('bad-request', '需要 sessionId');
       const request = {
         sessionId: sourceId,
         ...(payload.atSeq !== undefined && payload.atSeq !== null ? { atSeq: payload.atSeq } : {}),
         ...(payload.increaseTitle !== undefined ? { increaseTitle: payload.increaseTitle } : {}),
       };
       const canFork = typeof acp.forkSession === 'function'
-        && (typeof acp.can !== 'function' || acp.can('session/fork') !== false);
-      if (canFork) {
-        try {
-          const forked = await acp.forkSession(request);
-          const newId = String(forked?.sessionId || '');
-          events.set(newId, []);
-          meta.set(newId, { updatedAt: Date.now(), running: false, lastMessage: '' });
-          return ok({ sessionId: newId });
-        } catch {
-          // 能力声明缺失或 Agent 没实现：退回本地派生。
-        }
+        && (typeof acp.can !== 'function' || acp.can('session/fork') === true);
+      if (!canFork) return fail('host-unavailable', '当前 Agent 不支持会话分叉（session/fork）');
+      try {
+        const forked = await acp.forkSession(request);
+        const newId = String(forked?.sessionId || '');
+        if (!newId) return fail('host-unavailable', 'Agent 没有返回分叉后的会话 id');
+        if (isV2()) resetV2EventState(newId);
+        events.set(newId, []);
+        meta.set(newId, { updatedAt: Date.now(), running: false, lastMessage: '' });
+        loadedSessions.add(newId);
+        return ok({ sessionId: newId });
+      } catch (error) {
+        return fail('host-unavailable', `当前 Agent 的会话分叉失败: ${error && error.message ? error.message : String(error)}`);
       }
-      const created = await acp.newSession({ cwd: source.cwd || undefined });
-      const newId = String(created?.sessionId || '');
-      events.set(newId, []);
-      meta.set(newId, { updatedAt: Date.now(), running: false, lastMessage: '' });
-      if (turns.has(sourceId)) turns.set(newId, turns.get(sourceId));
-      const sourceHistory = historyOf(sourceId);
-      // 外部落盘的事件不经过 note：先把它纳入序号，复制出来才不会和老事件撞号。
-      for (const entry of sourceHistory) if (Number.isFinite(entry.seq)) seq = Math.max(seq, entry.seq);
-      const copied = sourceHistory.filter((entry) => payload.atSeq === undefined || payload.atSeq === null || entry.seq <= payload.atSeq);
-      for (const entry of copied) note(newId, { type: entry.type, data: entry.data });
-      return ok({ sessionId: newId });
     },
 
     /** 扫本机全部会话的 user / assistant 正文，命中数优先、同分按最新事件。 */
@@ -1060,12 +1607,14 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         ...(payload.reasoningEffort ? { reasoningEffort: String(payload.reasoningEffort) } : {}),
       };
       const canSelect = typeof acp.setModel === 'function'
-        && (typeof acp.can !== 'function' || acp.can('session/set_model') !== false);
-      if (!canSelect) return fail('backend-unavailable', '这台电脑的宿主不支持切换模型（session/set_model）');
+        && (typeof acp.can !== 'function'
+          || acp.can('session/set_model') === true
+          || acp.can('session/set_config_option') === true);
+      if (!canSelect) return fail('host-unavailable', '这台电脑的宿主不支持切换模型');
       try {
         await acp.setModel({ sessionId, ...selected });
       } catch (error) {
-        return fail('backend-unavailable', `切换模型失败: ${error && error.message ? error.message : String(error)}`);
+        return fail('host-unavailable', `切换模型失败: ${error && error.message ? error.message : String(error)}`);
       }
       selections.set(sessionId, selected);
       return ok({ selected: { ...selected } });
@@ -1076,8 +1625,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       const entries = historyOf(sessionId);
       const usage = usageOf(sessionId);
       const options = sessionId && typeof acp.configOptions === 'function' ? acp.configOptions(sessionId) : null;
-      const contextWindow = Number.isFinite(options?.contextWindow) ? options.contextWindow
-        : Number.isFinite(options?.maxContextTokens) ? options.maxContextTokens : 0;
+      const overrideWindow = contextWindowOverrides.get(sessionId) || 0;
+      const contextWindow = overrideWindow > 0 ? overrideWindow
+        : Number.isFinite(options?.contextWindow) ? options.contextWindow
+          : Number.isFinite(options?.maxContextTokens) ? options.maxContextTokens : 0;
       const pressureTokens = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens;
       let messageChars = 0;
       for (const entry of entries) messageChars += Array.from(textOfEvent(entry)).length;
@@ -1092,6 +1643,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       const plan = { active, ...(pending === undefined ? {} : { pending }) };
       const selected = selections.get(sessionId)
         || (options && options.current && typeof options.current === 'object' ? options.current : null);
+      const imagePrompt = imagePromptState();
       return ok({
         asOfSeq: entries.length ? entries.at(-1).seq : 0,
         values: {
@@ -1107,14 +1659,19 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
           plan,
           planMode: { ...plan },
           modelSelection: { next: selected || null, lastUsed: selected || null },
-          imageLimits: {
-            maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
-            maxImagesPerMessage: 20,
-            maxMessageImageBytes: DEFAULT_MAX_TOTAL_BYTES,
-            maxImagePixels: 64_000_000,
-            maxImageDimension: 8192,
-            mediaTypes: [...ALLOWED_MEDIA_TYPES],
-          },
+          // 只报告 Agent 自己说过的能力：true / false / null（未知，老适配或没声明的）。
+          promptCapabilities: { image: imagePrompt },
+          // 明确不能收图就不下发 attachments 上限，免得 App 把它当成可用能力。
+          ...(imagePrompt === false ? {} : {
+            imageLimits: {
+              maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
+              maxImagesPerMessage: 20,
+              maxMessageImageBytes: DEFAULT_MAX_TOTAL_BYTES,
+              maxImagePixels: 64_000_000,
+              maxImageDimension: 8192,
+              mediaTypes: [...ALLOWED_MEDIA_TYPES],
+            },
+          }),
         },
         // ACP 更新没有逐轮耗时字段；这几个值保持 0，并在此说明来源，不用时间戳拼数字。
         statsSource: {
@@ -1141,6 +1698,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       if (typeof acp.off === 'function') {
         acp.off('permission', onPermission);
         acp.off('permission-cancelled', onPermissionCancelled);
+        acp.off('exit', onMirrorExit);
       }
       eventListeners.clear();
       pendingApprovals.clear();
@@ -1152,6 +1710,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   // 这两个是桌面端内部接口，不给手机的网关会话白名单新增动词：属性不可枚举，
   // 但 events.mux 直接按属性名取得到。
   Object.defineProperties(api, {
+    connectionLost: {
+      enumerable: false,
+      value: connectionLost,
+    },
     subscribe: {
       enumerable: false,
       value: (listener) => {
@@ -1295,6 +1857,8 @@ async function* muxFrames(args, signal, source, interactionBroker = null) {
       transform: (entry) => {
         if (!entry || typeof entry !== 'object') return null;
         if ((entry.sessionId || sessionId) !== sessionId) return null;
+        // 后台任务走 App 已有的整帧类型，不能包成 session/event（那条路不认 jobs）。
+        if (entry.type === 'session/jobs') return { payload: entry };
         // tool/call 只为老插件留着；App 不认它，正文里的 tool-call 块才是唯一一张卡。
         if (entry.type === 'tool/call') return null;
         return { payload: { type: 'session/event', sessionId, event: entry } };
@@ -1366,10 +1930,10 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
       }
       return ok(shape ? shape(out) : out);
     } catch (error) {
-      return fail('backend-unavailable', `工作区后端调用失败: ${namespace}.${String(method)}: ${error.message}`);
+      return fail('host-unavailable', `工作区后端调用失败: ${namespace}.${String(method)}: ${error.message}`);
     }
   };
-  const unavailable = (namespace, method) => async () => fail('backend-unavailable', `后端还没接上: ${namespace}.${String(method)}`);
+  const unavailable = (namespace, method) => async () => fail('host-unavailable', `后端还没接上: ${namespace}.${String(method)}`);
 
   return new Proxy({}, {
     get(_, namespace) {
@@ -1511,6 +2075,18 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
           host: (__args, requestSignal) => hostFrames(requestSignal, workspace),
         };
       }
+      if (namespace === 'settings' || namespace === 'credentials') {
+        // 桌面端没有把宿主设置整棵 / 凭据槽搬到手机：这里不是「服务器没起来」，
+        // 而是产品边界。说清楚去哪配，别让 App 猜成版本太旧或显示「未设置 Key」。
+        const message = namespace === 'settings'
+          ? '桌面端请在电脑上的 AI-HUB Server 里配置设置；这台电脑不提供手机读写的宿主设置'
+          : '桌面端请在电脑上的 AI-HUB Server 里配置渠道和密钥；这台电脑不提供手机代填的凭据';
+        return new Proxy({}, {
+          get() {
+            return async () => fail('host-unavailable', message);
+          },
+        });
+      }
       return new Proxy({}, {
         get(__, method) {
           return unavailable(String(namespace), method);
@@ -1535,6 +2111,8 @@ async function create({ dir, pkg, shell, id }) {
   if (typeof speechToText.setPackageDir === 'function') speechToText.setPackageDir(dir);
 
   const historyStore = services.historyStore || (services.historyStore = createHistoryStore({ dir: path.join(dataDir, 'history') }));
+  // 统计采集只认会话数据源；桌面端的会话历史在这份 historyStore，不在 DSH 的 $DSH_HOME/sessions。
+  services.desktopHistory = historyStore;
   const imageStore = services.imageStore || (services.imageStore = createDesktopImageStore({ dir: path.join(dataDir, 'images') }));
   const modelCatalog = services.modelCatalog || (services.modelCatalog = createModelCatalog({
     configPath: path.join(dataDir, 'model-catalog.json'),
@@ -1577,7 +2155,7 @@ async function create({ dir, pkg, shell, id }) {
     schedule: scheduleService,
   }));
 
-  // 工作区写桥接是可选模块：没装上时下面所有写动词都走结构化的 backend-unavailable。
+  // 工作区写桥接是可选模块：没装上时下面所有写动词都走结构化的 host-unavailable。
   let workspaceBridge = null;
   try {
     const { createWorkspaceBridge } = require('./workspace-bridge.js');

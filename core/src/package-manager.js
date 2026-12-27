@@ -9,6 +9,7 @@
  * 数据目录的 packages 下，成功后原子换指针；启动时按版本与随包那份择新（见
  * chooseStartupPackage）。历史里只认本渠道装过的版本，旧版从 npm 装下的指针会被
  * 忽略，不会盖住随包版本。
+ * 2026-12-26：版本比较按 semver 处理预发布与构建元数据。
  */
 
 'use strict';
@@ -77,15 +78,40 @@ function defaultRunCommand(program, args, opts = {}) {
 }
 
 function compareVersions(a, b) {
-  const left = String(a || '').split(/[.+-]/);
-  const right = String(b || '').split(/[.+-]/);
-  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-    const x = left[i];
-    const y = right[i];
+  // 2026-12-26：按 semver 的规则比：先比数字段，再比预发布段；正式版高于同号预发布，
+  // 构建元数据不参与比较。旧实现把 "0.1.13-beta.1" 拆成 0.1.0，会把预发布当新版。
+  const parse = (value) => {
+    const raw = String(value || '').trim().split('+')[0];
+    const dash = raw.indexOf('-');
+    return {
+      core: (dash >= 0 ? raw.slice(0, dash) : raw).split('.'),
+      pre: dash >= 0 && raw.slice(dash + 1) ? raw.slice(dash + 1).split('.') : [],
+    };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  const coreLength = Math.max(left.core.length, right.core.length);
+  for (let i = 0; i < coreLength; i += 1) {
+    const x = left.core[i] === undefined ? '0' : left.core[i];
+    const y = right.core[i] === undefined ? '0' : right.core[i];
+    if (x === y) continue;
+    if (/^\d+$/.test(x) && /^\d+$/.test(y)) return Number(x) < Number(y) ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  if (!left.pre.length && !right.pre.length) return 0;
+  if (!left.pre.length) return 1;
+  if (!right.pre.length) return -1;
+  for (let i = 0; i < Math.max(left.pre.length, right.pre.length); i += 1) {
+    const x = left.pre[i];
+    const y = right.pre[i];
     if (x === undefined) return -1;
     if (y === undefined) return 1;
     if (x === y) continue;
-    if (/^\d+$/.test(x) && /^\d+$/.test(y)) return Number(x) < Number(y) ? -1 : 1;
+    const xNumeric = /^\d+$/.test(x);
+    const yNumeric = /^\d+$/.test(y);
+    if (xNumeric && yNumeric) return Number(x) < Number(y) ? -1 : 1;
+    if (xNumeric) return -1;
+    if (yNumeric) return 1;
     return x < y ? -1 : 1;
   }
   return 0;
@@ -478,4 +504,5 @@ module.exports = {
   DEFAULT_NPM_MANIFEST_URL,
   GITHUB_MIRROR_PREFIXES,
   NPM_MIRROR_PREFIXES,
+  defaultRunCommand,
 };

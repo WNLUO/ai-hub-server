@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ensurePluginHostDefaults } = require('../src/server.js');
+const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
 
 function tempFile(t, content) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-defaults-'));
@@ -45,4 +46,29 @@ test('旧适配层写进 0 端口的状态会补成合法局域网端口', (t) =
   assert.equal(saved.enabled, true);
   assert.equal(saved.lanEnabled, true);
   assert.equal(saved.lanPort, 51887);
+});
+
+test('首次启动就把实例身份与票据补齐，后加载的两份状态读到同一份', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-defaults-identity-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const file = path.join(dir, 'relay.json');
+  const packageDir = pluginDir;
+  ensurePluginHostDefaults(file, { packageDir });
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.match(saved.instanceId, /^[0-9a-f]{32}$/);
+  assert.ok(typeof saved.pairingTicket === 'string' && saved.pairingTicket.length > 20);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.lanEnabled, true);
+  assert.equal(saved.lanPort, 51887);
+
+  // 插件宿主与分代适配各自 loadState：文件里已经有完整身份，两边读到的 instanceId 必须一致。
+  const core = require(path.join(packageDir, 'lib', 'relay', 'core.js'));
+  assert.equal(core.loadState().instanceId, saved.instanceId);
+  assert.equal(core.loadState().pairingTicket, saved.pairingTicket);
 });

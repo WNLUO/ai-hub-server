@@ -14,10 +14,11 @@
       {
         "label": "main",
         "title": "AI-HUB Server",
-        "width": 900,
-        "height": 640,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "width": 1040,
+        "height": 720,
+        "minWidth": 760,
+        "minHeight": 560,
+        "center": true
       }
     ],
     "security": {

@@ -2,6 +2,7 @@
 
 // 2026-12-13：控制口加固的命中回归：Agent 激活前校验、CORS/跨源写、配置面只读端点、
 // 待审批列表、包回滚、总控 404 放宽与设备版本。全部走本机临时端口与注入假体。
+// 2026-12-26：插件宿主注册的非移动写也必须过 Origin/控制令牌闸。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -28,6 +29,8 @@ function call(base, method, pathname, body, options = {}) {
       method,
       headers: {
         ...(payload !== null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
+        ...(method !== 'GET' && method !== 'OPTIONS' && !options.noOrigin
+          ? { origin: 'http://127.0.0.1:5173' } : {}),
         ...(options.headers || {}),
       },
     }, (res) => {
@@ -107,6 +110,37 @@ test('activate 把目录命令和发布方式交给 launcher，mock 保留工作
   assert.equal(result.cwd, path.resolve(__dirname, '..', '..'));
 });
 
+test('Windows .cmd：通用 ACP 经 cmd.exe 包装，厂商适配器保留原始命令', () => {
+  const launcher = {
+    resolve: (spec) => ({ ok: true, launch: { command: spec.command, args: spec.args } }),
+  };
+  const generic = resolveActivation({
+    launcher,
+    catalog: {
+      resolveLaunch: () => ({ ok: true, command: 'C:\\tools\\gemini.cmd', args: ['--acp'] }),
+      get: () => null,
+    },
+    id: 'gemini',
+    platform: 'win32',
+  });
+  assert.equal(generic.ok, true);
+  assert.equal(generic.command, process.env.ComSpec || 'cmd.exe');
+  assert.deepEqual(generic.args, ['/d', '/s', '/c', '""C:\\tools\\gemini.cmd" "--acp""']);
+  assert.equal(generic.windowsVerbatimArguments, true);
+
+  const vendor = resolveActivation({
+    launcher,
+    catalog: {
+      resolveLaunch: () => ({ ok: true, command: 'C:\\tools\\claude.cmd', args: [], vendor: 'claude-code' }),
+      get: () => null,
+    },
+    id: 'claude',
+    platform: 'win32',
+  });
+  assert.equal(vendor.command, 'C:\\tools\\claude.cmd');
+  assert.equal(vendor.windowsVerbatimArguments, undefined);
+});
+
 test('CORS 只回本机界面来源，网页来源拿不到 allow-origin', async (t) => {
   const { base } = await startServer(t, { deps: {} });
   const dev = await call(base, 'GET', '/api/mode', undefined, { headers: { origin: 'http://127.0.0.1:5173' } });
@@ -123,7 +157,7 @@ test('CORS 只回本机界面来源，网页来源拿不到 allow-origin', async
   assert.equal(plain.headers['access-control-allow-origin'], '*');
 });
 
-test('写接口挡跨源页面，放行本机界面、显式令牌与无 Origin 的本机直连', async (t) => {
+test('写接口挡跨源页面与无 Origin 的本机直连，放行本机界面与显式令牌', async (t) => {
   const calls = [];
   const deps = {
     pairingManager: {
@@ -142,12 +176,90 @@ test('写接口挡跨源页面，放行本机界面、显式令牌与无 Origin 
     headers: { origin: 'https://evil.example', 'x-dsh-control-token': server.controlToken },
   });
   assert.equal(withToken.status, 200);
-  const local = await call(base, 'POST', '/api/pairing/code', {});
-  assert.equal(local.status, 200);
+  const local = await call(base, 'POST', '/api/pairing/code', {}, { noOrigin: true });
+  assert.equal(local.status, 401);
+  assert.equal(local.json.error, 'cross-origin-write-denied');
+  assert.equal(calls.length, 2);
+  const script = await call(base, 'POST', '/api/pairing/code', {}, {
+    noOrigin: true,
+    headers: { 'x-dsh-control-token': server.controlToken },
+  });
+  assert.equal(script.status, 200);
   assert.equal(calls.length, 3);
 
   // 手机路径从局域网桥进来，不套控制口令牌闸。
   const mobile = await call(base, 'POST', '/api/mobile/v1/probe', {}, { headers: { origin: 'https://evil.example' } });
+  assert.equal(mobile.status, 404);
+});
+
+test('插件宿主注册的非移动写也过 Origin/令牌闸，移动路径仍豁免', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-plugin-write-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-plugin-write-home-'));
+  const previous = {
+    pluginHost: process.env.DSH_DESKTOP_PLUGIN_HOST,
+    desktopHome: process.env.DSH_DESKTOP_HOME,
+    dshHome: process.env.DSH_HOME,
+    packageDir: process.env.DSH_DESKTOP_PACKAGE,
+  };
+  t.after(() => {
+    for (const [key, value] of [
+      ['DSH_DESKTOP_PLUGIN_HOST', previous.pluginHost],
+      ['DSH_DESKTOP_HOME', previous.desktopHome],
+      ['DSH_HOME', previous.dshHome],
+      ['DSH_DESKTOP_PACKAGE', previous.packageDir],
+    ]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: 'dsh-plugin-write-probe',
+    version: '0.0.0',
+    type: 'module',
+  }));
+  fs.writeFileSync(path.join(dir, 'lib', 'index.js'), [
+    'export const name = "dsh-plugin-write-probe";',
+    'export function apply(ctx) {',
+    '  ctx.webServer.register({',
+    '    path: "/api/cloudflare/probe",',
+    '    auth: "local",',
+    '    handler: (req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, route: "probe" })); },',
+    '  });',
+    '}',
+  ].join('\n'));
+  const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
+  const cordisDir = path.dirname(require.resolve('@deepseek-ai/cordis/package.json', { paths: [pluginDir] }));
+  fs.mkdirSync(path.join(dir, 'node_modules', '@deepseek-ai'), { recursive: true });
+  fs.symlinkSync(cordisDir, path.join(dir, 'node_modules', '@deepseek-ai', 'cordis'), 'dir');
+
+  process.env.DSH_DESKTOP_PLUGIN_HOST = '1';
+  process.env.DSH_DESKTOP_HOME = home;
+  process.env.DSH_DESKTOP_PACKAGE = dir;
+  delete process.env.DSH_HOME;
+  const { server, base } = await startServer(t, { deps: { marker: {} } });
+  assert.ok(server.pluginHost, '测试需要真实的插件宿主');
+  for (let i = 0; i < 300 && server.pluginHost.status().state !== 'ready'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(server.pluginHost.status().state, 'ready', server.pluginHost.status().error || '');
+
+  const denied = await call(base, 'POST', '/api/cloudflare/probe', {}, { noOrigin: true });
+  assert.equal(denied.status, 401);
+  assert.equal(denied.json.error, 'cross-origin-write-denied');
+  const allowed = await call(base, 'POST', '/api/cloudflare/probe', {}, {
+    headers: { origin: 'http://tauri.localhost' },
+  });
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(allowed.json, { ok: true, route: 'probe' });
+  const token = await call(base, 'POST', '/api/cloudflare/probe', {}, {
+    noOrigin: true,
+    headers: { 'x-dsh-control-token': server.controlToken },
+  });
+  assert.equal(token.status, 200);
+  const mobile = await call(base, 'POST', '/api/mobile/v1/probe', {}, { noOrigin: true });
   assert.equal(mobile.status, 404);
 });
 

@@ -2,12 +2,14 @@
 
 // 2026-12-24：Cursor / Grok Build 桌面端与本机共享守护进程的识别。
 // 只做存在性、可执行性和套接字路径判断；不启动进程、不读凭据。
+// 2026-12-26：补 Grok 真实守护套接字（~/.grok/agent-host/daemon*.sock）与 Cursor 的
+// agent-host 目录；有桌面应用时按应用判产品，避免装了 Cursor 却被 grok CLI 抢走。
+// Windows 的命名管道无法用 stat.isSocket 判定，本轮诚实报不支持。
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const MAC_APPS = ['Grok Build.app', 'Cursor.app'];
 const WINDOW_EXES = [
   path.join('Programs', 'Grok Build', 'Grok Build.exe'),
   path.join('Programs', 'Cursor', 'Cursor.exe'),
@@ -39,27 +41,87 @@ function isSocket(fsys, candidate) {
   }
 }
 
-function socketCandidates({ platform, homeDir, pathModule, env }) {
-  const override = text(env.CURSOR_DESKTOP_DAEMON_SOCKET);
-  const roots = [pathModule.join(homeDir, '.cursor-agents'), pathModule.join(homeDir, '.grok', 'agent-host-daemon')];
-  const names = platform === 'win32' ? ['daemon.sock', 'daemon.pipe'] : ['daemon.sock', 'daemon.daemon'];
-  const list = override ? [override] : [];
-  for (const root of roots) {
-    for (const name of names) list.push(pathModule.join(root, name));
+function productOfApp(candidate) {
+  const name = String(candidate).split(/[\\/]/).pop() || '';
+  return /grok/i.test(name) ? 'grok' : 'cursor';
+}
+
+function daemonSocketsIn(fsys, root, pathModule) {
+  try {
+    return fsys.readdirSync(root)
+      .filter((name) => /^(daemon(?:-.*)?\.(?:sock|pipe)|daemon\.daemon)$/.test(name))
+      .map((name) => pathModule.join(root, name))
+      .sort((a, b) => {
+        try { return fsys.statSync(b).mtimeMs - fsys.statSync(a).mtimeMs; } catch { return 0; }
+      });
+  } catch {
+    return [];
   }
+}
+
+function cursorSocketCandidates({ platform, homeDir, pathModule, fs: fsys = fs, env = {} }) {
+  const root = pathModule.join(homeDir, '.cursor-agents');
+  const hostRoot = pathModule.join(homeDir, '.cursor', 'agent-host');
+  const legacyRoot = pathModule.join(homeDir, '.cursor-agent');
+  const list = [
+    pathModule.join(root, 'daemon.sock'),
+    pathModule.join(root, 'daemon.daemon'),
+    pathModule.join(hostRoot, 'daemon.sock'),
+    pathModule.join(hostRoot, 'daemon.daemon'),
+    ...daemonSocketsIn(fsys, hostRoot, pathModule),
+    pathModule.join(legacyRoot, 'daemon.sock'),
+    pathModule.join(legacyRoot, 'daemon.daemon'),
+    ...daemonSocketsIn(fsys, legacyRoot, pathModule),
+    ...(platform === 'win32' ? [pathModule.join(root, 'daemon.pipe')] : []),
+  ];
+  if (text(env.CURSOR_DESKTOP_DAEMON_SOCKET)) list.unshift(text(env.CURSOR_DESKTOP_DAEMON_SOCKET));
   return [...new Set(list)];
 }
 
-function cliCandidates({ platform, homeDir, pathModule, env }) {
-  const override = text(env.CURSOR_DESKTOP_CLI);
+function grokSocketCandidates({ homeDir, pathModule, fs: fsys = fs, env = {} }) {
+  const root = pathModule.join(homeDir, '.grok', 'agent-host');
+  const list = [
+    pathModule.join(root, 'daemon.sock'),
+    pathModule.join(homeDir, '.grok', 'leader.sock.daemon'),
+    ...daemonSocketsIn(fsys, root, pathModule),
+    pathModule.join(homeDir, '.grok', 'agent-host-daemon', 'daemon.sock'),
+    pathModule.join(homeDir, '.grok', 'agent-host-daemon', 'daemon.daemon'),
+  ];
+  if (text(env.CURSOR_DESKTOP_DAEMON_SOCKET)) list.unshift(text(env.CURSOR_DESKTOP_DAEMON_SOCKET));
+  return [...new Set(list)];
+}
+
+/** 默认 Cursor 优先；传 product 时把该产品的候选排前面。 */
+function socketCandidates({ platform, homeDir, pathModule, env, fs: fsys = fs, product = 'cursor' }) {
+  const cursor = cursorSocketCandidates({ platform, homeDir, pathModule, env, fs: fsys });
+  const grok = grokSocketCandidates({ homeDir, pathModule, env, fs: fsys });
+  const ordered = product === 'grok' ? [...grok, ...cursor] : [...cursor, ...grok];
+  return [...new Set(ordered)];
+}
+
+function cursorCliCandidates({ platform, homeDir, pathModule, env }) {
   const ext = platform === 'win32' ? '.exe' : '';
-  const list = override ? [override] : [
+  return [
+    pathModule.join(homeDir, '.local', 'bin', `cursor-agent${ext}`),
+    pathModule.join(homeDir, '.cursor-agent', `cursor-agent${ext}`),
+    ...(text(env.CURSOR_DESKTOP_CLI) ? [text(env.CURSOR_DESKTOP_CLI)] : []),
+  ];
+}
+
+function grokCliCandidates({ platform, homeDir, pathModule, env }) {
+  const ext = platform === 'win32' ? '.exe' : '';
+  return [
     pathModule.join(homeDir, '.grok', 'bin', `grok${ext}`),
     pathModule.join(homeDir, '.local', 'bin', `grok${ext}`),
-    pathModule.join(homeDir, '.local', 'bin', `cursor-agent${ext}`),
-    pathModule.join(homeDir, '.local', 'bin', `agent${ext}`),
+    ...(text(env.CURSOR_DESKTOP_CLI) ? [text(env.CURSOR_DESKTOP_CLI)] : []),
   ];
-  return [...new Set(list)];
+}
+
+function cliCandidates({ platform, homeDir, pathModule, env, product = 'cursor' }) {
+  const cursor = cursorCliCandidates({ platform, homeDir, pathModule, env });
+  const grok = grokCliCandidates({ platform, homeDir, pathModule, env });
+  const ordered = product === 'grok' ? [...grok, ...cursor] : [...cursor, ...grok];
+  return [...new Set(ordered)];
 }
 
 function appCandidates({ platform, homeDir, pathModule, env }) {
@@ -80,6 +142,19 @@ function appCandidates({ platform, homeDir, pathModule, env }) {
   return [];
 }
 
+function chooseProduct({ platform, homeDir, pathModule, env, fs: fsys }) {
+  const override = text(env.CURSOR_DESKTOP_PRODUCT).toLowerCase();
+  if (override === 'cursor' || override === 'grok') return override;
+  const apps = appCandidates({ platform, homeDir, pathModule, env }).filter((p) => fsys.existsSync(p));
+  if (apps.length === 1) return productOfApp(apps[0]);
+  if (apps.length > 1) return 'cursor'; // 两个都装时以 Cursor 为准，避免 grok 抢走
+  const cursor = cursorCliCandidates({ platform, homeDir, pathModule, env }).find((p) => isFile(fsys, p, platform));
+  const grok = grokCliCandidates({ platform, homeDir, pathModule, env }).find((p) => isFile(fsys, p, platform));
+  if (cursor && !grok) return 'cursor';
+  if (grok && !cursor) return 'grok';
+  return 'cursor';
+}
+
 function detectCursorDesktop({
   platform = process.platform,
   env = process.env,
@@ -87,22 +162,27 @@ function detectCursorDesktop({
   homeDir = os.homedir(),
   pathModule = path,
 } = {}) {
-  const appPath = appCandidates({ platform, homeDir, pathModule, env }).find((p) => fsys.existsSync(p)) || '';
-  const cliPath = cliCandidates({ platform, homeDir, pathModule, env })
+  const product = chooseProduct({ platform, homeDir, pathModule, env, fs: fsys });
+  const apps = appCandidates({ platform, homeDir, pathModule, env });
+  const appPath = apps.find((p) => fsys.existsSync(p) && productOfApp(p) === product)
+    || apps.find((p) => fsys.existsSync(p)) || '';
+  const cliPath = cliCandidates({ platform, homeDir, pathModule, env, product })
     .find((p) => isFile(fsys, p, platform)) || '';
-  const socketPath = socketCandidates({ platform, homeDir, pathModule, env })
-    .find((p) => isSocket(fsys, p)) || '';
-  // 只有能起共享服务的命令行，或已经有在跑的守护进程，才算可接入；只装了桌面应用不够。
-  const found = Boolean(cliPath || socketPath);
-  const reason = found ? '' : 'unsupported-platform';
+  const sockets = socketCandidates({ platform, homeDir, pathModule, env, fs: fsys, product });
+  const socketPath = sockets.find((p) => isSocket(fsys, p)) || '';
+  const supported = platform !== 'win32';
+  const found = supported && Boolean(cliPath || socketPath);
   return {
     found,
-    reason,
+    reason: supported ? (found ? '' : 'not-found') : 'unsupported-platform',
+    product,
     cliPath,
     appPath,
     socketPath,
-    socketCandidates: socketCandidates({ platform, homeDir, pathModule, env }),
-    leaderPath: pathModule.join(homeDir, '.cursor-agents', 'daemon'),
+    socketCandidates: sockets,
+    leaderPath: product === 'grok'
+      ? pathModule.join(homeDir, '.grok', 'leader.sock')
+      : pathModule.join(homeDir, '.cursor-agents', 'daemon'),
     desktopSocketPath: pathModule.join(homeDir, '.cursor-agents', 'daemon.sock'),
   };
 }

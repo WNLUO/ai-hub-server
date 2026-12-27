@@ -4,6 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI-HUB Server</title>
+    <script>
+      // 2026-12-25：首帧前先挂主题，深色系统/深色选择不再先闪一下白。
+      try {
+        var stored = localStorage.getItem('dsh-desktop-theme');
+        var dark = stored === 'dark'
+          || (!stored && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.classList.add(dark ? 'dark' : 'light');
+        document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      } catch (error) {
+        /* 存不了主题就按默认浅色，不影响页面。 */
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

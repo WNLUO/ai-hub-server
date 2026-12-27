@@ -2,6 +2,7 @@
 
 // 2026-12-13：ACP v2 更新归约的本地假体测试。只喂假更新序列，不起服务、不碰设备。
 // 2026-12-13：状态按 sessionId 隔离；空整消息 upsert 不再产出空消息项。
+// 2026-12-26：idle 收尾要清 lastMessageId，下一轮的无 id 增量不能续到上一轮。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -313,4 +314,18 @@ test('无 content 且无可合并文本的整消息 upsert 不产出消息项', 
   assert.deepEqual(normalizeV2Update({ sessionUpdate: 'agent_message' }, 'generated'), []);
   const generatedChunk = normalizeV2Update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'y' } }, 'generated');
   assert.match(generatedChunk[0].messageId, /^_v2-agent_message-/);
+});
+
+test('idle 收尾清 lastMessageId，下一轮不带 id 的增量不再续到上一轮', () => {
+  resetV2EventState();
+  normalizeV2Update({ sessionUpdate: 'agent_message', messageId: 'turn1', content: [{ type: 'text', text: 'A' }] }, 's1');
+  const running = normalizeV2Update({ sessionUpdate: 'state_update', state: 'running' }, 's1');
+  assert.equal(running[0].sessionUpdate, 'turn_state');
+  const before = normalizeV2Update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'B' } }, 's1');
+  assert.equal(before[0].messageId, 'turn1');
+
+  normalizeV2Update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }, 's1');
+  const after = normalizeV2Update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'C' } }, 's1');
+  assert.notEqual(after[0].messageId, 'turn1');
+  assert.match(after[0].messageId, /^_v2-agent_message-/);
 });

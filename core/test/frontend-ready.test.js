@@ -25,6 +25,7 @@ function call(base, method, pathname, body) {
       method,
       headers: {
         ...(payload !== null ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
+        ...(method !== 'GET' && method !== 'OPTIONS' ? { origin: 'http://127.0.0.1:5173' } : {}),
       },
     }, (res) => {
       const chunks = [];

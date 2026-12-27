@@ -2,6 +2,7 @@
  * 2026-12-23：无头服务器 core/内置 Node 自更新的定向测试。
  *
  * 清单、下载、解包与 systemctl 全部走假体，不联网、不碰系统目录。
+ * 2026-12-26：补两级软链换代、最高版本优先、写状态失败回滚与旧版测试的时序稳定。
  */
 
 'use strict';
@@ -57,6 +58,9 @@ test('版本号按数字段比较，不用字典序', () => {
   assert.ok(versionCompare('0.1.9', '0.1.8') > 0);
   assert.ok(versionCompare('0.1.10', '0.1.9') > 0);
   assert.equal(versionCompare('0.1.9', '0.1.9'), 0);
+  assert.ok(versionCompare('0.1.13', '0.1.13-beta.1') > 0);
+  assert.ok(versionCompare('0.1.13-beta.2', '0.1.13-beta.1') > 0);
+  assert.equal(versionCompare('0.1.13+sha.2', '0.1.13'), 0);
 });
 
 test('多条线路按首段实测速度择胜，只在新版本更高时换代并重启服务', async (t) => {
@@ -212,7 +216,13 @@ test('首段快但持续慢的线路超时后自动换下一条线路', async (t
   const fetchImpl = async (url, opts = {}) => {
     if (url.endsWith('/latest.json')) return fakeResponse('{"version":"0.1.9"}');
     if (url.endsWith('/checksums.txt')) return fakeResponse(`${want}  ${image}`);
-    if (opts.headers && opts.headers.Range) return fakeResponse(bytes, { status: 206 });
+    if (opts.headers && opts.headers.Range) {
+      // 让首段探测稳定选到慢线路（快线路每次都慢 80ms），再验证下载中的持续速度判定。
+      if (opts.headers.Range === 'bytes=0-65535' && url.includes('fast.example')) {
+        await new Promise((ok) => setTimeout(ok, 80));
+      }
+      return fakeResponse(bytes, { status: 206 });
+    }
     if (url.endsWith('/' + image)) {
       if (url.includes('slow.example')) {
         return {
@@ -238,7 +248,9 @@ test('首段快但持续慢的线路超时后自动换下一条线路', async (t
     minSteadyBps: 100 * 1024,
     logger: (text) => logs.push(text),
   });
-  const result = await updater.install(await updater.check());
+  const plan = await updater.check();
+  assert.equal(plan.base, 'https://slow.example/d/server/');
+  const result = await updater.install(plan);
   assert.equal(result.ok, true);
   assert.match(logs.join('\n'), /slow\.example.*线路持续速度过慢/s);
   assert.equal(fs.readlinkSync(resourcesDir), path.join(dataHome, 'packages', 'ai-hub-server@0.1.9'));
@@ -267,7 +279,7 @@ test('换线续传已下载部分，校验和覆盖整份安装包', async (t) =
       return { ok: true, status: 206, body: bodyOf(rest) };
     }
     if (opts.headers && opts.headers.Range === 'bytes=0-65535') return fakeResponse(bytes, { status: 206 });
-    if (url.endsWith('/' + image) && url.includes('slow.example')) {
+    if (url.endsWith('/' + image)) {
       return {
         ok: true, status: 200,
         body: {
@@ -299,4 +311,159 @@ test('换线续传已下载部分，校验和覆盖整份安装包', async (t) =
   assert.equal(result.ok, true);
   assert.deepEqual(ranges, ['bytes=15-']);
   assert.equal(fs.readlinkSync(resourcesDir), path.join(dataHome, 'packages', 'ai-hub-server@0.1.9'));
+});
+
+test('多条线路版本不同：先取最高版本，再在同版本里选最快线路', async (t) => {
+  const root = tempRoot(t);
+  const { dataHome, resourcesDir } = setupFiles(root, '0.1.8');
+  const fast = 'https://fast.example/d/server/';
+  const slow = 'https://slow.example/d/server/';
+  const oldBytes = Buffer.from('old-version-image');
+  const newBytes = Buffer.from('new-version-image');
+  const imageOf = (version) => `AI-HUB-Server-${version}-linux-x86_64.AppImage`;
+  const digest = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+  const fetchImpl = async (url, opts = {}) => {
+    const isFast = url.startsWith(fast);
+    const isSlow = url.startsWith(slow);
+    if (!isFast && !isSlow) return fakeResponse('', { status: 404 });
+    const version = isFast ? '0.1.9' : '0.1.10';
+    const bytes = isFast ? oldBytes : newBytes;
+    if (url.endsWith('/latest.json')) return fakeResponse(`{"version":"${version}"}`);
+    if (url.endsWith('/checksums.txt')) return fakeResponse(`${digest(bytes)}  ${imageOf(version)}`);
+    if (opts.headers && opts.headers.Range) return fakeResponse(bytes, { status: 206 });
+    if (url.endsWith('/' + imageOf(version))) return fakeResponse(bytes);
+    return fakeResponse('', { status: 404 });
+  };
+  const updater = createHeadlessCoreUpdater({
+    resourcesDir, dataHome, target: 'linux-x86_64',
+    manifestUrls: () => [`${fast}core.json`, `${slow}core.json`],
+    fetchImpl,
+    extractor: fakeExtractor,
+    spawnImpl: () => ({ unref() {} }),
+  });
+  const plan = await updater.check();
+  assert.equal(plan.available, true);
+  assert.equal(plan.latestVersion, '0.1.10');
+  assert.equal(plan.version, '0.1.10');
+  assert.equal(plan.base, slow);
+  assert.deepEqual(plan.alternatives, []);
+  const result = await updater.install(plan);
+  assert.equal(result.ok, true, result.error || '');
+  assert.equal(fs.readlinkSync(resourcesDir), path.join(dataHome, 'packages', 'ai-hub-server@0.1.10'));
+});
+
+test('resources 是两级软链时按入口还原公开路径换代，不改名正在用的版本目录', async (t) => {
+  const root = tempRoot(t);
+  const dataHome = path.join(root, 'data');
+  const packagesDir = path.join(dataHome, 'packages');
+  const currentDir = path.join(packagesDir, 'ai-hub-server@0.1.11');
+  fs.mkdirSync(path.join(currentDir, 'core', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(currentDir, 'core', 'src', 'server.js'), '// old');
+  const legacyDir = path.join(packagesDir, 'ai-hub-server@legacy');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'keep'), 'old');
+  const slot = path.join(packagesDir, 'ai-hub-server@0.1.10');
+  fs.symlinkSync(currentDir, slot, 'dir');
+  const staleLink = path.join(packagesDir, 'ai-hub-server@0.1.11.next-47250');
+  fs.symlinkSync(currentDir, staleLink, 'dir');
+  fs.mkdirSync(path.join(root, 'opt'), { recursive: true });
+  const visible = path.join(root, 'opt', 'resources');
+  fs.symlinkSync(slot, visible, 'dir');
+
+  const image = 'AI-HUB-Server-0.1.12-linux-x86_64.AppImage';
+  const bytes = Buffer.from('next-version-image');
+  const want = crypto.createHash('sha256').update(bytes).digest('hex');
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/latest.json')) return fakeResponse('{"version":"0.1.12"}');
+    if (url.endsWith('/checksums.txt')) return fakeResponse(`${want}  ${image}`);
+    if (opts.headers && opts.headers.Range) return fakeResponse(bytes, { status: 206 });
+    if (url.endsWith('/' + image)) return fakeResponse(bytes);
+    return fakeResponse('', { status: 404 });
+  };
+  const updater = createHeadlessCoreUpdater({
+    resourcesDir: fs.realpathSync(visible),
+    entryPath: path.join(visible, 'core', 'src', 'server.js'),
+    dataHome, target: 'linux-x86_64',
+    manifestUrls: () => ['https://fast.example/d/server/core.json'],
+    fetchImpl,
+    extractor: fakeExtractor,
+    spawnImpl: () => ({ unref() {} }),
+  });
+  // 没有版本文件时也要能顺着两级软链认出版本目录。
+  assert.equal(updater.currentVersion(), '0.1.11');
+  const plan = await updater.check();
+  const result = await updater.install(plan);
+  assert.equal(result.ok, true, result.error || '');
+  assert.equal(fs.readlinkSync(visible), path.join(packagesDir, 'ai-hub-server@0.1.12'));
+  assert.equal(fs.existsSync(path.join(currentDir, 'core', 'src', 'server.js')), true);
+  assert.equal(fs.readFileSync(path.join(legacyDir, 'keep'), 'utf8'), 'old');
+  assert.equal(fs.existsSync(path.join(packagesDir, 'ai-hub-server@0.1.12', 'node')), true);
+  assert.deepEqual(
+    fs.readdirSync(path.dirname(visible)).filter((name) => name.includes('.next-')),
+    [],
+  );
+  assert.equal(fs.existsSync(staleLink), false);
+});
+
+test('换代中途写版本状态失败时恢复原软链', async (t) => {
+  const root = tempRoot(t);
+  const { dataHome, resourcesDir } = setupFiles(root, '0.1.8');
+  const oldTarget = fs.readlinkSync(resourcesDir);
+  const stateDir = path.join(dataHome, 'state-is-a-directory');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const image = 'AI-HUB-Server-0.1.9-linux-x86_64.AppImage';
+  const bytes = Buffer.from('rollback-image');
+  const want = crypto.createHash('sha256').update(bytes).digest('hex');
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/latest.json')) return fakeResponse('{"version":"0.1.9"}');
+    if (url.endsWith('/checksums.txt')) return fakeResponse(`${want}  ${image}`);
+    if (opts.headers && opts.headers.Range) return fakeResponse(bytes, { status: 206 });
+    if (url.endsWith('/' + image)) return fakeResponse(bytes);
+    return fakeResponse('', { status: 404 });
+  };
+  const updater = createHeadlessCoreUpdater({
+    resourcesDir, dataHome, target: 'linux-x86_64',
+    versionFile: stateDir,
+    manifestUrls: () => ['https://fast.example/d/server/core.json'],
+    fetchImpl,
+    extractor: fakeExtractor,
+    spawnImpl: () => { throw new Error('不该重启'); },
+  });
+  const result = await updater.install(await updater.check());
+  assert.equal(result.ok, false);
+  assert.equal(fs.readlinkSync(resourcesDir), oldTarget);
+  assert.equal(fs.existsSync(oldTarget), true);
+});
+
+test('老安装的 legacy 备份名已被占用时换一个名字，不再 EISDIR', async (t) => {
+  const root = tempRoot(t);
+  const { dataHome, resourcesDir } = setupFiles(root, '0.1.8', { legacy: true });
+  const legacyDir = path.join(dataHome, 'packages', 'ai-hub-server@legacy');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'keep'), 'old');
+  const image = 'AI-HUB-Server-0.1.9-linux-x86_64.AppImage';
+  const bytes = Buffer.from('legacy-collision-image');
+  const want = crypto.createHash('sha256').update(bytes).digest('hex');
+  const fetchImpl = async (url, opts = {}) => {
+    if (url.endsWith('/latest.json')) return fakeResponse('{"version":"0.1.9"}');
+    if (url.endsWith('/checksums.txt')) return fakeResponse(`${want}  ${image}`);
+    if (opts.headers && opts.headers.Range) return fakeResponse(bytes, { status: 206 });
+    if (url.endsWith('/' + image)) return fakeResponse(bytes);
+    return fakeResponse('', { status: 404 });
+  };
+  const updater = createHeadlessCoreUpdater({
+    resourcesDir, dataHome, target: 'linux-x86_64',
+    manifestUrls: () => ['https://fast.example/d/server/core.json'],
+    fetchImpl,
+    extractor: fakeExtractor,
+    spawnImpl: () => ({ unref() {} }),
+  });
+  const result = await updater.install(await updater.check());
+  assert.equal(result.ok, true, result.error || '');
+  assert.equal(fs.lstatSync(resourcesDir).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(legacyDir, 'keep'), 'utf8'), 'old');
+  assert.equal(
+    fs.existsSync(path.join(dataHome, 'packages', 'ai-hub-server@legacy-1', 'core', 'src', 'server.js')),
+    true,
+  );
 });

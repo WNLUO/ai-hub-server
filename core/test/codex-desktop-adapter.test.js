@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { createCodexDesktopAdapter } = require('../src/vendor-adapters/codex-desktop.js');
 
@@ -94,7 +95,7 @@ function tempDir(t) {
   return dir;
 }
 
-function mount(t, handlers) {
+function mount(t, handlers, options = {}) {
   const dir = tempDir(t);
   const fake = createFakeBackend(handlers);
   const child = createCodexDesktopAdapter({
@@ -103,6 +104,7 @@ function mount(t, handlers) {
     env: {},
     platform: 'darwin',
     homeDir: dir,
+    ...options,
   });
   t.after(() => child.kill());
   return { dir, fake, child, peer: createPeer(child) };
@@ -868,4 +870,206 @@ test('macOS 重启桌面端按主进程路径判定，不把辅助进程当活�
   assert.equal(macMainPattern('/Applications/ChatGPT.app/'), '/Applications/ChatGPT.app/Contents/MacOS/');
   assert.equal(macMainPattern('/Applications/Codex.app'), '/Applications/Codex.app/Contents/MacOS/');
   assert.doesNotMatch(macMainPattern('/Applications/ChatGPT.app'), /Sparkle|Updater|crashpad/);
+});
+
+test('每次 session/resume 都重放厂商历史，已有本地历史文件也不再跳过', async (t) => {
+  const { dir, fake, peer } = mount(t, {
+    'model/list': MODELS,
+    'thread/resume': {},
+    'thread/read': THREAD,
+    'thread/turns/list': {
+      data: [{
+        id: 'old-turn',
+        items: [
+          { id: 'u-old', type: 'userMessage', content: [{ type: 'text', text: '旧问题' }] },
+          { id: 'a-old', type: 'agentMessage', text: '旧回答' },
+        ],
+      }],
+    },
+  });
+  fs.mkdirSync(path.join(dir, 'history'), { recursive: true });
+  const historyName = `${createHash('sha256').update('thread-1').digest('hex')}.jsonl`;
+  fs.writeFileSync(path.join(dir, 'history', historyName), '{"seq":1}\n');
+  await initialize(peer);
+
+  for (const id of [2, 3]) {
+    peer.send({ jsonrpc: '2.0', id, method: 'session/resume', params: { sessionId: 'thread-1' } });
+    const user = await peer.wait((message) => message.method === 'session/update'
+      && message.params.update.sessionUpdate === 'user_message');
+    assert.equal(user.params.update.messageId, 'u-old');
+    const agent = await peer.wait((message) => message.method === 'session/update'
+      && message.params.update.sessionUpdate === 'agent_message');
+    assert.equal(agent.params.update.messageId, 'a-old');
+    await peer.wait((message) => message.id === id);
+  }
+  assert.equal(fake.calls.filter((call) => call.method === 'thread/turns/list').length, 2);
+});
+
+test('历史拉取失败后，下一次 session/resume 仍会重试回放', async (t) => {
+  let calls = 0;
+  const { peer } = mount(t, {
+    'model/list': MODELS,
+    'thread/resume': {},
+    'thread/read': THREAD,
+    'thread/turns/list': () => {
+      calls += 1;
+      if (calls === 1) throw new Error('临时失败');
+      return {
+        data: [{ id: 'turn-2', items: [{ id: 'a-retry', type: 'agentMessage', text: '回来了' }] }],
+      };
+    },
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/resume', params: { sessionId: 'thread-1' } });
+  await peer.wait((message) => message.id === 2);
+  assert.equal(calls, 1);
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/resume', params: { sessionId: 'thread-1' } });
+  const agent = await peer.wait((message) => message.method === 'session/update'
+    && message.params.update.sessionUpdate === 'agent_message');
+  assert.equal(agent.params.update.content[0].text, '回来了');
+  await peer.wait((message) => message.id === 3);
+  assert.equal(calls, 2);
+});
+
+test('session/list 用首条消息预览补空标题', async (t) => {
+  const { peer } = mount(t, {
+    'model/list': MODELS,
+    'thread/list': {
+      data: [
+        { id: 'thread-named', name: '改过名', preview: '忽略这段' },
+        { id: 'thread-preview', preview: '  第一行\n第二行  ' },
+      ],
+    },
+    'project/list': { data: [] },
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/list', params: {} });
+  const listed = await peer.wait((message) => message.id === 2);
+  assert.equal(listed.result.sessions.find((row) => row.sessionId === 'thread-named').title, '改过名');
+  assert.equal(listed.result.sessions.find((row) => row.sessionId === 'thread-preview').title, '第一行 第二行');
+});
+
+test('桌面端自己发起的轮次也向 App 推 running 与 idle', async (t) => {
+  const { fake, peer } = mount(t, { 'model/list': MODELS });
+  await initialize(peer);
+  fake.emitter.emit('notification', {
+    method: 'turn/started',
+    params: { threadId: 'thread-1', turn: { id: 'turn-desktop' } },
+  });
+  const running = await peer.wait((message) => message.method === 'session/update'
+    && message.params.update.sessionUpdate === 'state_update'
+    && message.params.update.state === 'running');
+  assert.equal(running.params.sessionId, 'thread-1');
+  fake.emitter.emit('notification', {
+    method: 'turn/completed',
+    params: { threadId: 'thread-1', turn: { id: 'turn-desktop', status: 'completed' } },
+  });
+  const idle = await peer.wait((message) => message.method === 'session/update'
+    && message.params.update.sessionUpdate === 'state_update'
+    && message.params.update.state === 'idle');
+  assert.equal(idle.params.update.stopReason, 'end_turn');
+});
+
+test('审批超时按拒绝回给 Codex，并撤销手机侧挂起项', async (t) => {
+  const { fake, peer } = mount(t, {
+    'model/list': MODELS,
+    'turn/start': { turn: { id: 'turn-timeout', status: 'inProgress' } },
+  }, { approvalTimeoutMs: 30 });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: {
+    sessionId: 'thread-1',
+    prompt: [{ type: 'text', text: 'run' }],
+  } });
+  await peer.wait((message) => message.id === 2);
+
+  const responses = [];
+  fake.emitter.emit('request', {
+    id: 99,
+    method: 'item/commandExecution/requestApproval',
+    params: { threadId: 'thread-1', itemId: 'exec-99', command: 'echo hi', cwd: '/tmp/project' },
+    respond: (result) => responses.push(result),
+  });
+  const permission = await peer.wait((message) => message.method === 'session/request_permission');
+  await waitFor(() => responses.length === 1);
+  assert.deepEqual(responses[0], { decision: 'decline' });
+  const cancel = await peer.wait((message) => message.method === '$/cancel_request');
+  assert.equal(cancel.params.requestId, permission.id);
+  peer.send({
+    jsonrpc: '2.0',
+    id: permission.id,
+    result: { outcome: { outcome: 'selected', optionId: 'allow' } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(responses.length, 1);
+});
+
+test('切换模型按目录校验，不存在的模型或推理强度直接报错', async (t) => {
+  const { peer } = mount(t, {
+    'model/list': {
+      data: [{
+        id: 'gpt-6-luna',
+        name: 'Luna',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }],
+      }],
+    },
+    'thread/start': THREAD,
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp/project' } });
+  await peer.wait((message) => message.id === 2);
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'codex', value: 'no-such-model',
+  } });
+  const badModel = await peer.wait((message) => message.id === 3);
+  assert.match(badModel.error.message, /没有这个模型/);
+  peer.send({ jsonrpc: '2.0', id: 4, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'effort', value: 'medium',
+  } });
+  const badEffort = await peer.wait((message) => message.id === 4);
+  assert.match(badEffort.error.message, /不支持推理强度/);
+});
+
+test('session/list 的默认模型取模型目录的默认项，不拿第一条 thread 的模型', async (t) => {
+  const { peer } = mount(t, {
+    'model/list': {
+      data: [
+        { id: 'first', name: 'First', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+        { id: 'default', name: 'Default', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      ],
+    },
+    'thread/list': { data: [{ id: 'thread-1', model: 'first', reasoningEffort: 'low' }] },
+    'project/list': { data: [] },
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/list', params: {} });
+  const listed = await peer.wait((message) => message.id === 2);
+  assert.equal(listed.result.configOptions.find((item) => item.id === 'codex').currentValue, 'default');
+  assert.equal(listed.result.configOptions.find((item) => item.id === 'effort').currentValue, 'high');
+});
+
+test('图片附件超过上限时清掉最旧的，避免目录无限增长', async (t) => {
+  const { dir, peer } = mount(t, {
+    'model/list': MODELS,
+    'thread/start': THREAD,
+    'turn/start': { turn: { id: 'turn-image', status: 'inProgress' } },
+  });
+  const attachments = path.join(dir, 'codex-attachments');
+  fs.mkdirSync(attachments, { recursive: true });
+  for (let index = 0; index < 205; index += 1) {
+    const file = path.join(attachments, `old-${index}.png`);
+    fs.writeFileSync(file, 'old');
+    const time = new Date(Date.now() - (1000 - index) * 1000);
+    fs.utimesSync(file, time, time);
+  }
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: {
+    sessionId: 'thread-1',
+    prompt: [
+      { type: 'text', text: 'look' },
+      { type: 'image', mimeType: 'image/png', data: PNG_1X1 },
+    ],
+  } });
+  await peer.wait((message) => message.id === 2);
+  const files = fs.readdirSync(attachments);
+  assert.ok(files.length <= 200, `附件数应被压到 200 以内，实际 ${files.length}`);
 });

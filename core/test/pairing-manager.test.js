@@ -275,3 +275,32 @@ test('revoke 支持等价 API；非法 deviceId 明确拒绝且不碰凭据库',
   }
   assert.equal(calls.length, 1);
 });
+
+test('身份轮换后按现读实例号查凭据和吊销', () => {
+  let current = { instanceId: 'inst-old' };
+  const calls = [];
+  const credentials = {
+    listDevicesWithHistory: (instanceId) => {
+      calls.push(['list', instanceId]);
+      return instanceId === 'inst-new' ? [{ deviceId: 'phone-1' }] : [];
+    },
+    revokeDevice: (instanceId, deviceId) => {
+      calls.push(['revoke', instanceId, deviceId]);
+      return 1;
+    },
+  };
+  const manager = createPairingManager({
+    state: current,
+    credentials,
+    core: { loadState: () => current },
+  });
+  assert.equal(manager.status().paired, false);
+  current = { instanceId: 'inst-new' };
+  assert.equal(manager.status().paired, true);
+  assert.equal(manager.revoke({ deviceId: 'phone-1' }).ok, true);
+  assert.deepEqual(calls, [
+    ['list', 'inst-old'],
+    ['list', 'inst-new'],
+    ['revoke', 'inst-new', 'phone-1'],
+  ]);
+});

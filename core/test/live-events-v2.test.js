@@ -2,6 +2,7 @@
 
 // 2026-12-13：ACP v2 透传类型的收口守卫。没有 App 帧的类型明确丢弃；压缩事件只在
 // 真的带 compactionId 时折帧；形状风险（草稿与整消息替换、fork seq）在此固定现状。
+// 2026-12-26：fork 不支持时改为明确失败；补 usage_update / background_update 的消费守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -115,7 +116,7 @@ test('整消息替换碰上草稿时补新序号的落定帧，App 不会把草�
   mirror.dispose();
 });
 
-test('fork 把落盘事件复制进新会话时按 note 重排 seq，不复用源会话序号', async (t) => {
+test('v2 fork 在 ACP 不支持时明确报错，不把落盘事件复制进新会话', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-live-fork-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const store = createHistoryStore({ dir });
@@ -136,11 +137,135 @@ test('fork 把落盘事件复制进新会话时按 note 重排 seq，不复用�
   store.append('s1', { seq: 4, time: 13, type: 'turn/end', data: { turn: 1, reason: { kind: 'end_turn' } } });
 
   const forked = await mirror.fork({ sessionId: 's1', atSeq: 3 });
-  assert.equal(forked.result.value.sessionId, 's4');
-  const copied = (await mirror.history({ sessionId: 's4', maxMessages: 5000 })).result.value.events;
-  assert.deepEqual(copied.map((e) => e.type), ['turn/start', 'user/message', 'assistant/message']);
-  // 固定现状：复制事件经 note 重排，新会话内 seq 连续且全部大于源会话的最大序号。
-  assert.ok(copied.every((e, index) => index === 0 || e.seq === copied[index - 1].seq + 1));
-  assert.ok(copied[0].seq > 4);
+  assert.equal(forked.result.ok, false);
+  assert.equal(forked.result.error.code, 'host-unavailable');
+  assert.deepEqual(store.list(), ['s1']);
+  assert.deepEqual((await mirror.history({ sessionId: 's4', maxMessages: 5000 })).result.value.events, []);
+  mirror.dispose();
+});
+
+test('v2 同一 messageId 的整消息再更新会推覆盖帧，但历史仍只留一条', async () => {
+  const acp = v2Acp();
+  const mirror = createSessionMirror(acp);
+  await mirror.create({ cwd: '/tmp/project' });
+  const seen = [];
+  mirror.subscribe((__sid, entry) => {
+    if (entry.type !== 'assistant/message') return;
+    seen.push({
+      text: entry.data.message.content[0].text,
+      sequenced: Object.prototype.hasOwnProperty.call(entry, 'seq'),
+    });
+  });
+
+  emit(acp, 's2', { sessionUpdate: 'agent_message', messageId: 'm1', content: [{ type: 'text', text: '第一版' }] });
+  emit(acp, 's2', { sessionUpdate: 'agent_message', messageId: 'm1', content: [{ type: 'text', text: '第二版' }] });
+
+  assert.deepEqual(seen, [
+    { text: '第一版', sequenced: true },
+    { text: '第二版', sequenced: false },
+  ]);
+  const stored = (await mirror.history({ sessionId: 's2', maxMessages: 5000 })).result.value.events
+    .filter((entry) => entry.type === 'assistant/message');
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].data.message.content[0].text, '第二版');
+  mirror.dispose();
+});
+
+test('usage_update 更新投影用量；background_update 折成 App 认的 session/jobs 整帧', async () => {
+  const acp = v2Acp();
+  const mirror = createSessionMirror(acp);
+  await mirror.create({ cwd: '/tmp/project' });
+  const live = [];
+  mirror.subscribe((__sid, entry) => live.push(entry));
+
+  emit(acp, 's2', {
+    sessionUpdate: 'usage_update',
+    used: { inputTokens: 11, outputTokens: 3 },
+    size: { contextWindow: 1000 },
+  });
+  const projected = (await mirror.projections({ sessionId: 's2' })).result.value.values;
+  assert.equal(projected.tokenUsage.uncachedInputTokens, 11);
+  assert.equal(projected.tokenUsage.outputTokens, 3);
+  assert.equal(projected.contextPressure.contextWindow, 1000);
+
+  emit(acp, 's2', {
+    sessionUpdate: 'state_update',
+    state: 'running',
+    background: [{ type: 'tool_call', toolCallId: 'c1' }],
+  });
+  const jobs = live.find((entry) => entry.type === 'session/jobs');
+  assert.ok(jobs);
+  assert.equal(jobs.jobs.length, 1);
+  assert.equal(jobs.jobs[0].id, 'tool_call:c1');
+  assert.equal(jobs.jobs[0].status, 'running');
+
+  emit(acp, 's2', { sessionUpdate: 'state_update', state: 'idle', background: [] });
+  const cleared = live.filter((entry) => entry.type === 'session/jobs').at(-1);
+  assert.deepEqual(cleared.jobs, []);
+  mirror.dispose();
+});
+
+test('已有本地历史的 v2 会话：首次 history 会 resume 一次、旧消息只留一份，并补回离线新消息', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v2-resume-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  store.append('s1', {
+    seq: 1, time: 10, type: 'user/message',
+    data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '旧问' }] },
+  });
+  store.append('s1', {
+    seq: 2, time: 11, type: 'assistant/message',
+    data: { turn: 1, message: { id: 'a1', role: 'assistant', content: [{ type: 'text', text: '旧答' }] } },
+  });
+  const acp = v2Acp();
+  let loads = 0;
+  acp.loadSession = async ({ sessionId }) => {
+    loads += 1;
+    emit(acp, sessionId, { sessionUpdate: 'user_message', messageId: 'u1', content: [{ type: 'text', text: '旧问' }] });
+    emit(acp, sessionId, { sessionUpdate: 'agent_message', messageId: 'a1', content: [{ type: 'text', text: '旧答' }] });
+    emit(acp, sessionId, { sessionUpdate: 'agent_message', messageId: 'a2', content: [{ type: 'text', text: '离线新答' }] });
+  };
+  const mirror = createSessionMirror(acp, store);
+
+  const events = (await mirror.history({ sessionId: 's1', maxMessages: 100 })).result.value.events;
+  assert.equal(loads, 1);
+  assert.deepEqual(events.map((entry) => entry.data?.message?.id || entry.data?.id), ['u1', 'a1', 'a2']);
+  assert.equal(events.find((entry) => entry.data?.message?.id === 'a2').data.message.content[0].text, '离线新答');
+  assert.equal(events.filter((entry) => entry.type === 'assistant/message').length, 2);
+
+  await mirror.history({ sessionId: 's1', maxMessages: 100 });
+  assert.equal(loads, 1);
+  const stored = store.read('s1', { maxMessages: 1000 }).events;
+  assert.equal(stored.filter((entry) => entry.type === 'assistant/message').length, 2);
+  mirror.dispose();
+});
+
+test('v2 resume 回放的历史工具结果同状态同内容时不重复落盘', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-v2-tool-resume-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  store.append('s1', {
+    seq: 1,
+    time: 10,
+    type: 'tool/result',
+    data: {
+      toolCallId: 't1',
+      status: 'completed',
+      message: { source: { callId: 't1' }, content: [{ type: 'text', text: '输出' }], isError: false },
+    },
+  });
+  const acp = v2Acp();
+  acp.loadSession = async ({ sessionId }) => {
+    emit(acp, sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 't1',
+      status: 'completed',
+      content: [{ type: 'content', text: '输出' }],
+    });
+  };
+  const mirror = createSessionMirror(acp, store);
+  const events = (await mirror.history({ sessionId: 's1', maxMessages: 100 })).result.value.events;
+  assert.equal(events.filter((entry) => entry.type === 'tool/result').length, 1);
+  assert.equal(store.read('s1', { maxMessages: 1000 }).events.length, 1);
   mirror.dispose();
 });

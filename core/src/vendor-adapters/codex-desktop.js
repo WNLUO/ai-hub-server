@@ -11,16 +11,20 @@
 // 只有真被别的程序占了才换端口——换端口才是那个会让桌面端必须重启的情况。
 // 2026-12-24：Windows 读不到桌面端启动环境变量，记下我们带正确地址拉起的进程号，
 // 避免刚点完「打开 / 重启」又立刻提示「要重启一次」。
+// 2026-12-26：共享 app-server 不随适配器普通 close / 换代被杀；历史每次 resume 重放，
+// 审批加超时，桌面端自己发起的轮次也向 App 推 running/idle。Windows 路径只有单测假体，真机未验。
+// 2026-12-26：Windows 上经 npm 装的 codex.cmd 由 windows-shell.js 包 cmd.exe 后启动。
 
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
-const { randomUUID, createHash } = require('node:crypto');
+const { randomUUID } = require('node:crypto');
 const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn: defaultSpawn, execFile: defaultExecFile } = require('node:child_process');
 const { detectCodexDesktop } = require('../codex-desktop-install.js');
+const { wrapShellCommand } = require('../windows-shell.js');
 
 const NAME = 'codex-desktop-vendor-adapter';
 const VERSION = '0.1.0';
@@ -29,7 +33,11 @@ const APPROVAL_OPTIONS = Object.freeze([
   { optionId: 'reject', kind: 'reject_once', name: '拒绝' },
 ]);
 const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_FILE_CHANGE_CACHE = 200;
+const MAX_ATTACHMENTS = 200;
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+const SESSION_TITLE_MAX_CODE_POINTS = 80;
 const ELICITATION_FORM_MODES = new Set(['form', 'openai/form', 'openaiForm']);
 const URL_QUESTION_ID = 'url';
 const SKIPPED_ANSWER = '（跳过）';
@@ -40,6 +48,20 @@ function isObject(value) {
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+/** 会话名优先用 Codex 自己起的名字；没改过名时退回首条消息预览（截短，避免整段正文当标题）。 */
+function sessionTitleOf(thread, fallback = '') {
+  const named = text(thread && (thread.name ?? thread.title));
+  if (named) return named;
+  const previous = text(fallback);
+  if (previous) return previous;
+  const preview = isObject(thread) ? text(thread.preview).replace(/\s+/g, ' ') : '';
+  if (!preview) return '';
+  const points = Array.from(preview);
+  return points.length > SESSION_TITLE_MAX_CODE_POINTS
+    ? `${points.slice(0, SESSION_TITLE_MAX_CODE_POINTS).join('')}…`
+    : preview;
 }
 
 function interactionAnswers(value) {
@@ -245,10 +267,6 @@ function rawPath(value) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function sha256(value) {
-  return createHash('sha256').update(String(value)).digest('hex');
 }
 
 function mimeOfPath(file) {
@@ -581,6 +599,11 @@ function createCodexDesktopBackend({
   /** 独立会话与共享桌面端各记各的端口，不互相接管。 */
   portFileName = 'codex-app-server.json',
   allowAdopt = true,
+  /**
+   * 共享给 Codex 桌面窗口的服务不归适配器所有：普通 close / 换代只断开自己这条
+   * WebSocket，不能把桌面窗口正在用的 app-server 杀掉。独立 CLI 的后台传 false。
+   */
+  keepServerOnClose = false,
 } = {}) {
   const emitter = new EventEmitter();
   let proc = null;
@@ -590,6 +613,7 @@ function createCodexDesktopBackend({
   let closed = false;
   let connecting = null;
   let nextId = 1;
+  let serverUserAgent = '';
   const pending = new Map();
 
   const portFile = path.join(dataDir, portFileName);
@@ -746,10 +770,13 @@ function createCodexDesktopBackend({
   }
 
   async function initializeSession() {
-    await request('initialize', {
+    const result = await request('initialize', {
       clientInfo: { name: 'dsh-desktop', version: VERSION },
       capabilities: { experimentalApi: true },
     });
+    // app-server 会回自己的 userAgent（如 dsh-desktop/0.178.0-alpha.5）；握手失败时带上它，
+    // 至少能看出是哪个版本，不用把“版本不兼容”变成一句空话。
+    serverUserAgent = text(result?.userAgent) || text(result?.serverInfo?.name) || '';
     sendRaw({ method: 'initialized', params: {} });
   }
 
@@ -806,10 +833,13 @@ function createCodexDesktopBackend({
       delete childEnv.CODEX_APP_SERVER_USE_LOCAL_DAEMON;
       delete childEnv.CODEX_APP_SERVER_FORCE_CLI;
       delete childEnv.CODEX_CLI_PATH;
-      proc = spawn(cliPath, ['app-server', '--listen', url], {
+      const argv = ['app-server', '--listen', url];
+      const wrapped = wrapShellCommand(cliPath, argv, { platform, env: childEnv });
+      proc = spawn(wrapped ? wrapped.command : cliPath, wrapped ? wrapped.args : argv, {
         env: childEnv,
         stdio: 'ignore',
         windowsHide: true,
+        ...(wrapped ? { windowsVerbatimArguments: true } : {}),
       });
       if (proc && typeof proc.on === 'function') {
         proc.on('error', (error) => {
@@ -844,21 +874,22 @@ function createCodexDesktopBackend({
       try {
         await initializeSession();
       } catch (error) {
-        throw new Error(`Codex 共享服务握手失败，可能是桌面端版本不兼容: ${error.message || error}`);
+        const version = serverUserAgent ? `（${serverUserAgent}）` : '';
+        throw new Error(`Codex 共享服务握手失败，可能是桌面端版本不兼容${version}: ${error.message || error}`);
       }
       connected = true;
     })();
     try {
       await connecting;
     } catch (error) {
-      await close();
+      await close({ force: true });
       throw error;
     } finally {
       connecting = null;
     }
   }
 
-  async function close() {
+  async function close({ force = false } = {}) {
     if (closed && !socket && !proc) return;
     closed = true;
     connected = false;
@@ -871,7 +902,11 @@ function createCodexDesktopBackend({
       try { socket.close(); } catch { /* 已断开 */ }
       socket = null;
     }
-    if (proc && typeof proc.kill === 'function') {
+    const keep = keepServerOnClose && !force;
+    if (keep && proc && typeof proc.unref === 'function') {
+      try { proc.unref(); } catch { /* 只影响父进程退出，不影响服务本身 */ }
+    }
+    if (!keep && proc && typeof proc.kill === 'function') {
       const dying = proc;
       try { dying.kill('SIGTERM'); } catch { /* 已退出 */ }
       // 服务不响应 SIGTERM 时补一刀，避免留下占着端口的孤儿进程。
@@ -902,6 +937,8 @@ function userContent(value) {
       out.push({ type: 'text', text: item.text });
     } else if (item.type === 'localImage' && text(item.path)) {
       try {
+        // 历史回放里的图片会整段塞进一条 JSON；超大文件跳过，避免一页历史变成几十 MB。
+        if (fs.statSync(item.path).size > MAX_INLINE_IMAGE_BYTES) continue;
         out.push({
           type: 'image',
           mediaType: mimeOfPath(item.path),
@@ -985,6 +1022,8 @@ function createCodexDesktopAdapter({
   detector = detectCodexDesktop,
   launchDesktop = null,
   desktopWaitMs = 800,
+  /** 手机没回审批时的兜底时限；与交互请求一致，默认 5 分钟。 */
+  approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
   /** true = 独立会话（Codex CLI）：只起自己的 app-server，不碰桌面窗口。 */
   standalone = false,
   dataDir = process.env.DSH_DESKTOP_HOME || pathModule.join(os.homedir(), '.dsh-desktop'),
@@ -996,7 +1035,7 @@ function createCodexDesktopAdapter({
   const pendingCodexApprovals = new Map();
   const pendingCodexInteractions = new Map();
   const fileChangePaths = new Map();
-  const replayed = new Set();
+  const replaying = new Map();
   let acpSeq = 0;
   let backend = null;
   let backendReady = null;
@@ -1009,6 +1048,9 @@ function createCodexDesktopAdapter({
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   const MAX_RECONNECT_ATTEMPTS = 3;
+  const approvalTimeout = Number.isFinite(Number(approvalTimeoutMs)) && Number(approvalTimeoutMs) > 0
+    ? Math.min(Number(approvalTimeoutMs), DEFAULT_APPROVAL_TIMEOUT_MS)
+    : DEFAULT_APPROVAL_TIMEOUT_MS;
 
   const child = new EventEmitter();
   child.stdout = new PassThrough();
@@ -1097,6 +1139,36 @@ function createCodexDesktopAdapter({
   function clearPendingInteractions() {
     for (const entry of [...pendingCodexInteractions.values()]) entry.finish({ outcome: 'cancelled' });
     pendingCodexInteractions.clear();
+  }
+
+  /** 审批挂起项与交互请求一样有超时；退出或换代时必须把计时器一起清掉。 */
+  function clearPendingApprovals() {
+    for (const entry of pendingCodexApprovals.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    pendingCodexApprovals.clear();
+  }
+
+  function trackApproval(requestId, acpId, onTimeout) {
+    const entry = { acpId, timer: null };
+    pendingCodexApprovals.set(requestId, entry);
+    entry.timer = setTimeout(() => {
+      if (pendingCodexApprovals.get(requestId) !== entry) return;
+      pendingCodexApprovals.delete(requestId);
+      try { onTimeout(); } catch { /* 请求方已经断开 */ }
+      sendAcpNotification('$/cancel_request', { requestId: acpId });
+      abortAcpRequest(acpId);
+    }, approvalTimeout);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    return entry;
+  }
+
+  function takeApproval(requestId) {
+    const entry = pendingCodexApprovals.get(requestId);
+    if (!entry) return null;
+    pendingCodexApprovals.delete(requestId);
+    if (entry.timer) clearTimeout(entry.timer);
+    return entry;
   }
 
   function rememberFileChange(item) {
@@ -1191,6 +1263,7 @@ function createCodexDesktopAdapter({
           appPath: detected.appPath,
           platform,
           dataDir,
+          keepServerOnClose: true,
           env: { ...process.env, ...(env || {}) },
           spawn,
           execFile,
@@ -1221,9 +1294,9 @@ function createCodexDesktopAdapter({
         if (closed) return;
         desktopConnected = false;
         clearPendingInteractions();
+        clearPendingApprovals();
         for (const pending of pendingAcp.values()) pending.reject(new Error('Codex 服务已断开'));
         pendingAcp.clear();
-        pendingCodexApprovals.clear();
         fileChangePaths.clear();
         for (const [sessionId, prompt] of prompts) {
           if (!prompt.settled) {
@@ -1456,7 +1529,7 @@ function createCodexDesktopAdapter({
     const row = {
       ...previous,
       cwd: rawPath(thread?.cwd ?? fallback.cwd ?? previous.cwd),
-      title: text(thread?.name ?? thread?.title ?? fallback.title ?? previous.title),
+      title: sessionTitleOf(thread, fallback.title ?? previous.title),
       model,
       effort,
     };
@@ -1470,61 +1543,59 @@ function createCodexDesktopAdapter({
     return row;
   }
 
-  function historyFile(threadId) {
-    return pathModule.join(dataDir, 'history', `${sha256(threadId)}.jsonl`);
-  }
-
-  function shouldReplay(threadId) {
-    if (replayed.has(threadId)) return false;
-    try {
-      const file = historyFile(threadId);
-      return !(fsys.existsSync(file) && fsys.statSync(file).size > 0);
-    } catch {
-      return true;
-    }
-  }
-
+  /**
+   * 每次 resume 都把厂商历史重放一遍：App 的历史是另一份镜像，离线期间桌面端新说的话
+   * 只能靠这次回放补回来。整条消息按 messageId 幂等替换，重复回放不会多出气泡。
+   * 同一会话的并发 resume 共用一次在途回放，失败后下次 resume 还能重试。
+   */
   async function replayHistory(threadId) {
-    if (!shouldReplay(threadId)) return;
-    replayed.add(threadId);
-    const turns = [];
-    let cursor = null;
-    for (let page = 0; page < 20; page += 1) {
-      let result;
-      try {
-        result = await backend.request('thread/turns/list', {
-          threadId,
-          limit: 200,
-          itemsView: 'full',
-          sortDirection: 'asc',
-          ...(cursor ? { cursor } : {}),
-        });
-      } catch {
-        return;
-      }
-      const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.turns) ? result.turns : []);
-      turns.push(...rows);
-      cursor = text(result?.nextCursor);
-      if (!cursor || rows.length === 0) break;
-    }
-    for (const turn of turns) {
-      const items = Array.isArray(turn?.items) ? turn.items : [];
-      for (const item of items) {
-        if (!isObject(item) || !text(item.id)) continue;
-        if (item.type === 'userMessage') {
-          const content = userContent(item.content);
-          if (content.length) emitUpdate(threadId, { sessionUpdate: 'user_message', messageId: item.id, content });
-        } else if (item.type === 'agentMessage' && text(item.text)) {
-          emitUpdate(threadId, {
-            sessionUpdate: 'agent_message',
-            messageId: item.id,
-            content: [{ type: 'text', text: item.text }],
+    if (replaying.has(threadId)) return replaying.get(threadId);
+    const job = (async () => {
+      const turns = [];
+      let cursor = null;
+      for (let page = 0; page < 20; page += 1) {
+        let result;
+        try {
+          result = await backend.request('thread/turns/list', {
+            threadId,
+            limit: 200,
+            itemsView: 'full',
+            sortDirection: 'asc',
+            ...(cursor ? { cursor } : {}),
           });
-        } else {
-          // 命令、改文件、MCP 调用这些过程也回放，和实时轮次看到的一致。
-          emitTool(item, threadId);
+        } catch {
+          return;
+        }
+        const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.turns) ? result.turns : []);
+        turns.push(...rows);
+        cursor = text(result?.nextCursor);
+        if (!cursor || rows.length === 0) break;
+      }
+      for (const turn of turns) {
+        const items = Array.isArray(turn?.items) ? turn.items : [];
+        for (const item of items) {
+          if (!isObject(item) || !text(item.id)) continue;
+          if (item.type === 'userMessage') {
+            const content = userContent(item.content);
+            if (content.length) emitUpdate(threadId, { sessionUpdate: 'user_message', messageId: item.id, content });
+          } else if (item.type === 'agentMessage' && text(item.text)) {
+            emitUpdate(threadId, {
+              sessionUpdate: 'agent_message',
+              messageId: item.id,
+              content: [{ type: 'text', text: item.text }],
+            });
+          } else {
+            // 命令、改文件、MCP 调用这些过程也回放，和实时轮次看到的一致。
+            emitTool(item, threadId);
+          }
         }
       }
+    })();
+    replaying.set(threadId, job);
+    try {
+      await job;
+    } finally {
+      if (replaying.get(threadId) === job) replaying.delete(threadId);
     }
   }
 
@@ -1555,10 +1626,9 @@ function createCodexDesktopAdapter({
     }
     if (method === 'turn/started') {
       const prompt = prompts.get(sessionId);
-      if (prompt) {
-        if (!prompt.messageId) prompt.messageId = text(params.turn?.id);
-        emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'running' });
-      }
+      if (prompt && !prompt.messageId) prompt.messageId = text(params.turn?.id);
+      // 桌面窗口里发起的轮次也要让 App 看到“正在跑”，不能只在本地有 prompt 时才推。
+      emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'running' });
       return;
     }
     if (method === 'item/agentMessage/delta') {
@@ -1596,7 +1666,6 @@ function createCodexDesktopAdapter({
     }
     if (method === 'turn/completed') {
       const prompt = prompts.get(sessionId);
-      if (!prompt) return;
       const turn = params.turn || {};
       const raw = text(turn.status);
       const failed = raw === 'failed' || raw === 'error';
@@ -1605,8 +1674,11 @@ function createCodexDesktopAdapter({
       const error = failed
         ? { message: text(turn.error?.message) || 'Codex 轮次失败' }
         : undefined;
-      prompt.settled = true;
-      prompts.delete(sessionId);
+      if (prompt) {
+        prompt.settled = true;
+        prompts.delete(sessionId);
+      }
+      // 桌面端自己发起的轮次没有本地 prompt，同样要推 idle，否则 App 会一直停在运行态。
       emitUpdate(sessionId, {
         sessionUpdate: 'state_update',
         state: 'idle',
@@ -1617,9 +1689,8 @@ function createCodexDesktopAdapter({
     }
     if (method === 'serverRequest/resolved') {
       const requestId = text(String(params.requestId ?? ''));
-      const approval = pendingCodexApprovals.get(requestId);
+      const approval = takeApproval(requestId);
       if (approval) {
-        pendingCodexApprovals.delete(requestId);
         sendAcpNotification('$/cancel_request', { requestId: approval.acpId });
       }
       const interaction = pendingCodexInteractions.get(requestId);
@@ -1676,21 +1747,18 @@ function createCodexDesktopAdapter({
       ...(reason ? { reason } : {}),
     });
     const requestId = String(request.id);
-    pendingCodexApprovals.set(requestId, { acpId: pending.id });
+    const timeoutResponse = kind === 'permissions'
+      ? { permissions: {}, scope: 'turn' }
+      : { decision: 'decline' };
+    trackApproval(requestId, pending.id, () => request.respond(timeoutResponse));
     let result;
     try {
       result = await pending.promise;
     } catch {
-      if (pendingCodexApprovals.has(requestId)) {
-        pendingCodexApprovals.delete(requestId);
-        request.respond(kind === 'permissions'
-          ? { permissions: {}, scope: 'turn' }
-          : { decision: 'decline' });
-      }
+      if (takeApproval(requestId)) request.respond(timeoutResponse);
       return;
     }
-    if (!pendingCodexApprovals.has(requestId)) return;
-    pendingCodexApprovals.delete(requestId);
+    if (!takeApproval(requestId)) return;
     const outcome = isObject(result?.outcome) ? result.outcome : result;
     const optionId = text(outcome?.optionId ?? result?.optionId);
     const cancelled = outcome?.outcome === 'cancelled';
@@ -1792,19 +1860,15 @@ function createCodexDesktopAdapter({
       reason: url ? `${message}\n${url}` : message,
     });
     const requestId = String(request.id);
-    pendingCodexApprovals.set(requestId, { acpId: pending.id });
+    trackApproval(requestId, pending.id, () => request.respond({ action: 'decline' }));
     let result;
     try {
       result = await pending.promise;
     } catch {
-      if (pendingCodexApprovals.has(requestId)) {
-        pendingCodexApprovals.delete(requestId);
-        request.respond({ action: 'decline' });
-      }
+      if (takeApproval(requestId)) request.respond({ action: 'decline' });
       return;
     }
-    if (!pendingCodexApprovals.has(requestId)) return;
-    pendingCodexApprovals.delete(requestId);
+    if (!takeApproval(requestId)) return;
     const outcome = isObject(result?.outcome) ? result.outcome : result;
     const optionId = text(outcome?.optionId ?? result?.optionId);
     if (outcome?.outcome === 'cancelled') {
@@ -1929,10 +1993,30 @@ function createCodexDesktopAdapter({
       fsys.mkdirSync(dir, { recursive: true });
       const file = pathModule.join(dir, `${randomUUID()}.${ext || 'png'}`);
       fsys.writeFileSync(file, Buffer.from(base64, 'base64'));
+      pruneAttachments(dir);
       return file;
     } catch {
       return null;
     }
+  }
+
+  /** 只保留最近 200 张；旧图被清掉后历史回放会跳过它，不编造占位图。 */
+  function pruneAttachments(dir) {
+    try {
+      const names = fsys.readdirSync(dir);
+      if (names.length <= MAX_ATTACHMENTS) return;
+      const rows = [];
+      for (const name of names) {
+        const file = pathModule.join(dir, name);
+        try {
+          rows.push({ file, mtime: fsys.statSync(file).mtimeMs || 0 });
+        } catch { /* 读不到 stat 的条目不动 */ }
+      }
+      rows.sort((a, b) => a.mtime - b.mtime);
+      for (const row of rows.slice(0, Math.max(0, rows.length - MAX_ATTACHMENTS))) {
+        try { fsys.unlinkSync(row.file); } catch { /* 已被清掉 */ }
+      }
+    } catch { /* 目录不存在或读不到时不影响发图 */ }
   }
 
   async function handlePrompt(sessionId, params, respond) {
@@ -2001,6 +2085,9 @@ function createCodexDesktopAdapter({
     const current = await ensureBackend();
     const rows = [];
     let cursor = null;
+    // archived:false 先保持不动：Codex 的归档状态没有进入 ACP session/list 的字段，
+    // App 的归档集合又只认 workspaceRegistry.archivedSessionIds；这里若把归档会话
+    // 一起列出来只会混进普通列表。等宿主镜像补上归档通道后再接。
     for (let page = 0; page < 10; page += 1) {
       const result = await current.request('thread/list', {
         limit: 200,
@@ -2021,7 +2108,7 @@ function createCodexDesktopAdapter({
       const cached = sessions.get(id) || {};
       out.push({
         sessionId: id,
-        title: text(item.name ?? item.title) || cached.title || '',
+        title: sessionTitleOf(item, cached.title),
         cwd: rawPath(item.cwd) || cached.cwd || '',
       });
     }
@@ -2033,16 +2120,13 @@ function createCodexDesktopAdapter({
     let projects = [];
     try {
       await models();
-      let currentModel = text(rows[0]?.model);
-      let currentEffort = text(rows[0]?.reasoningEffort);
-      if (!currentModel) {
-        const fallback = (Array.isArray(modelCatalog) ? modelCatalog : []).find((row) => row && row.isDefault)
-          || (Array.isArray(modelCatalog) ? modelCatalog[0] : null)
-          || {};
-        currentModel = text(fallback.id ?? fallback.model);
-        currentEffort = text(fallback.defaultReasoningEffort)
-          || text((Array.isArray(fallback.supportedReasoningEfforts) ? fallback.supportedReasoningEfforts[0]?.reasoningEffort : ''));
-      }
+      // 会话列表的当前模型取目录的默认模型，不能拿第一条 thread 的模型冒充全局默认。
+      const fallback = (Array.isArray(modelCatalog) ? modelCatalog : []).find((row) => row && row.isDefault)
+        || (Array.isArray(modelCatalog) ? modelCatalog[0] : null)
+        || {};
+      const currentModel = text(fallback.id ?? fallback.model);
+      const currentEffort = text(fallback.defaultReasoningEffort)
+        || text((Array.isArray(fallback.supportedReasoningEfforts) ? fallback.supportedReasoningEfforts[0]?.reasoningEffort : ''));
       configOptions = configOptionsFor(currentModel, currentEffort);
     } catch {
       configOptions = [];
@@ -2104,14 +2188,34 @@ function createCodexDesktopAdapter({
     if (configId === 'model' || configId === 'codex') patch.model = value;
     else if (configId === 'effort') patch.effort = value;
     else throw new Error(`不支持的配置项: ${configId}`);
+    let catalog = null;
+    try {
+      catalog = await models();
+    } catch {
+      // 目录暂时拿不到就不拦，下一轮失败时由 Codex 自己报错。
+    }
+    if (Array.isArray(catalog) && catalog.length) {
+      const modelId = (item) => text(item && (item.id ?? item.model));
+      const effortsOf = (item) => (Array.isArray(item?.supportedReasoningEfforts)
+        ? item.supportedReasoningEfforts
+        : (Array.isArray(item?.reasoningEfforts) ? item.reasoningEfforts : []))
+        .map((entry) => text(entry?.reasoningEffort ?? entry?.id ?? entry?.value))
+        .filter(Boolean);
+      const chosen = patch.model
+        ? catalog.find((item) => modelId(item) === patch.model)
+        : null;
+      if (patch.model && !chosen) throw new Error(`Codex 没有这个模型: ${patch.model}`);
+      const active = chosen || (row.model ? catalog.find((item) => modelId(item) === text(row.model)) : null);
+      if (patch.effort && active) {
+        const efforts = effortsOf(active);
+        if (efforts.length && !efforts.includes(patch.effort)) {
+          throw new Error(`模型 ${modelId(active)} 不支持推理强度: ${patch.effort}`);
+        }
+      }
+    }
     // 新选的值记在会话上，下一轮 turn/start 带给 Codex；协议里没有 thread/settings/update 请求。
     if (patch.model) row.model = patch.model;
     if (patch.effort) row.effort = patch.effort;
-    try {
-      await models();
-    } catch {
-      // 保留已有目录。
-    }
     row.configOptions = configOptionsFor(row.model, row.effort);
     sessions.set(sessionId, row);
     return { configOptions: row.configOptions };
@@ -2297,9 +2401,9 @@ function createCodexDesktopAdapter({
     managedDesktop = null;
     cancelReconnect();
     clearPendingInteractions();
+    clearPendingApprovals();
     for (const pending of pendingAcp.values()) pending.reject(new Error('适配器已关闭'));
     pendingAcp.clear();
-    pendingCodexApprovals.clear();
     fileChangePaths.clear();
     prompts.clear();
     try {

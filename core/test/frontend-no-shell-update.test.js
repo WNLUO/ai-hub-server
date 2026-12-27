@@ -2,6 +2,8 @@
 
 // 2026-12-25：需求变更后的守卫——桌面外壳永久常驻，界面不得再触发外壳下载安装与重启。
 // 换代统一由 core 的静默更新承担，用户只走一次安装流程。
+// 2026-12-26：界面新增「检查更新」按钮，触发的是核心的静默换代，不涉及外壳下载安装与重启；
+// 这条需求变化后，「检查更新」不再属于违禁词，外壳自更新的下载/重启入口仍然禁止。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,7 +15,7 @@ const FORBIDDEN = [
   /@tauri-apps\/plugin-updater/,
   /@tauri-apps\/plugin-process/,
   /\bdownloadAndInstall\b/,
-  /立即重启|重启以完成更新|检查更新/,
+  /立即重启|重启以完成更新|重启桌面端/,
 ];
 
 function sources(dir) {

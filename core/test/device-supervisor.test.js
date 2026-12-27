@@ -154,7 +154,8 @@ test('start 用注入 spawn 拉起独立子进程，env 带齐配对身份且重
   assert.equal(call.options.cwd, rootDir);
   assert.equal(call.options.env.DSH_DESKTOP_HOME, path.join(homeDir, 'slots', device.id));
   assert.equal(call.options.env.DSH_DESKTOP_PORT, String(device.port));
-  assert.equal(call.options.env.DSH_DESKTOP_LAN_PORT, '0');
+  assert.equal(call.options.env.DSH_DESKTOP_LAN_PORT, String(device.lanPort));
+  assert.equal(call.options.env.DSH_DESKTOP_SUPERVISOR_PID, String(process.pid));
   assert.equal(call.options.env.DSH_DESKTOP_DEVICE_NAME, '工作机');
   assert.deepEqual(JSON.parse(call.options.env.DSH_DESKTOP_AGENT), {
     command: 'codex', args: ['--x'], cwd: '/proj', agentId: 'agent-1',
@@ -170,6 +171,34 @@ test('start 用注入 spawn 拉起独立子进程，env 带齐配对身份且重
 
   assert.equal((await supervisor.start('不存在')).ok, false);
   assert.equal(records.length, 1);
+});
+
+test('多个槽位各分到独立局域网端口，并写进各自的 relay.json', async (t) => {
+  const { rootDir, homeDir } = setup(t);
+  const records = [];
+  const supervisor = createDeviceSupervisor({
+    rootDir, homeDir, spawn: fakeSpawn(records), basePort: 38500, probePort: freePort, sleep: fastSleep,
+  });
+  const a = (await supervisor.add({ name: '局域网甲', agentId: 'a' })).device;
+  const b = (await supervisor.add({ name: '局域网乙', agentId: 'b' })).device;
+  assert.ok(Number.isInteger(a.lanPort) && a.lanPort >= 1024);
+  assert.ok(Number.isInteger(b.lanPort) && b.lanPort >= 1024);
+  assert.notEqual(a.lanPort, b.lanPort);
+  assert.notEqual(a.lanPort, a.port);
+  assert.notEqual(b.lanPort, b.port);
+
+  await supervisor.start(a.id);
+  await supervisor.start(b.id);
+  const started = new Map(records.map((record) => [
+    path.basename(record.options.env.DSH_DESKTOP_HOME),
+    Number(record.options.env.DSH_DESKTOP_LAN_PORT),
+  ]));
+  assert.equal(started.get(a.id), a.lanPort);
+  assert.equal(started.get(b.id), b.lanPort);
+  for (const device of [a, b]) {
+    const relay = JSON.parse(fs.readFileSync(path.join(homeDir, 'slots', device.id, 'relay.json'), 'utf8'));
+    assert.equal(relay.lanPort, device.lanPort);
+  }
 });
 
 test('stderr 末尾进 error，限长、脱敏；异常退出标记 failed', async (t) => {

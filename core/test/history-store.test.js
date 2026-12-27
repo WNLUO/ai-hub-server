@@ -1,6 +1,7 @@
 'use strict';
 
 // 2026-12-12：会话历史落盘的测试，只用临时目录，t.after 只删自己建的目录。
+// 2026-12-26：守默认不裁剪、seq 水位跨实例保留与 append 不再每条整文件回读。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -77,6 +78,28 @@ test('maxEvents 超限时只留最新的事件', (t) => {
   const got = store.read('s1', { maxMessages: 10 });
   assert.deepEqual(got.events.map((item) => item.seq), [3, 4, 5]);
   assert.equal(got.hasMore, false);
+});
+
+test('默认不裁剪：超过 5000 条事件也完整保留', (t) => {
+  const dir = tempDir(t, 'nocap');
+  const store = createHistoryStore({ dir });
+  for (let i = 1; i <= 5200; i += 1) store.append('s1', event(i, 'x', { i }));
+  const got = store.read('s1', { maxMessages: 6000 });
+  assert.equal(got.events.length, 5200);
+  assert.equal(got.events[0].seq, 1);
+  assert.equal(got.hasMore, false);
+});
+
+test('maxSeq/bumpSeq 跨实例保留不落盘帧占用的水位', (t) => {
+  const dir = tempDir(t, 'seq');
+  const first = createHistoryStore({ dir });
+  assert.equal(first.maxSeq(), 0);
+  first.bumpSeq(41);
+  first.close();
+  const second = createHistoryStore({ dir });
+  assert.equal(second.maxSeq(), 41);
+  second.bumpSeq(40);
+  assert.equal(second.maxSeq(), 41);
 });
 
 test('超长、带斜杠的 sessionId 不会越出目录', (t) => {

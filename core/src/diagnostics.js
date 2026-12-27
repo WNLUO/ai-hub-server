@@ -3,6 +3,7 @@
 // 2026-12-13：桌面核心的诊断出口。ACP 日志与设备自启错误先脱敏再按设备落盘，
 // health 把设备 / Agent / 适配层 / 局域网 / 配对的状态汇成一句中文结论。设备 id
 // 只经 sha256 参与路径，任何目录穿越都被拒绝；凭据一律不进日志文件。
+// 2026-12-26：health 的 pairing 允许调用方直接传 deviceCount（总控按设备数组计数）。
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -109,6 +110,9 @@ function health(snapshot) {
   if (!lanHealthy) note(reasons, '局域网无可用地址，手机无法配对');
 
   const pairingDevices = Array.isArray(pairing.devices) ? pairing.devices : [];
+  const pairingCount = Number.isInteger(pairing.deviceCount) && pairing.deviceCount >= 0
+    ? pairing.deviceCount
+    : pairingDevices.length;
   const badPairing = pairingDevices.some((item) => item && typeof item === 'object'
     && (item.hasAddress === false || (typeof item.error === 'string' && item.error.trim() !== '')));
   if (badPairing) note(reasons, '配对设备无可用地址或状态异常');
@@ -129,7 +133,7 @@ function health(snapshot) {
       agent: { healthy: agentHealthy, connected: agentConnected, agentId: redact(safeText(agent.agentId)) },
       generation: { healthy: generationHealthy, loaded, version: redact(safeText(generation.version)) },
       lan: { healthy: lanHealthy, port: safeText(lan.port), hasAddress },
-      pairing: { healthy: pairingHealthy, paired: pairing.paired === true, deviceCount: pairingDevices.length },
+      pairing: { healthy: pairingHealthy, paired: pairing.paired === true, deviceCount: pairingCount },
     },
     devices,
     summary: healthy ? `全部检查通过（${devices.length} 台设备）` : reasons.join('；'),

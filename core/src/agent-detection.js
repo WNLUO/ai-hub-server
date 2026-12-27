@@ -4,6 +4,7 @@
 // Cursor 是 cursor-agent、Mistral Vibe 是 vibe、Qoder 是 qodercli——只按 id 或清单里的 bin 找会漏。
 // 这里一张表写清每个 Agent 该探哪些命令；探测顺序是 PATH → 常见安装目录 → 绝对路径直判，
 // 结论一律给出解析到的绝对路径，找不到就是没装，不猜。
+// 2026-12-26：Windows 扩展名优先 .exe/.cmd/.bat，无扩展名的 sh 脚本排最后。
 // 只做命令查找，不执行命令；版本由调用方按解析到的路径取。
 
 const fs = require('node:fs');
@@ -93,7 +94,9 @@ function createAgentDetector({
 } = {}) {
   const pathDirs = (Array.isArray(pathEnv) ? pathEnv : text(pathEnv).split(path.delimiter)).filter(Boolean);
   const extras = installDirs({ platform, homeDir, env });
-  const extensions = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  // Windows 上 npm 全局安装常同时留一个无扩展名的 shell 脚本和 .cmd 启动器；优先能直接 spawn 的
+  // .exe/.cmd，别把无扩展名的 sh 脚本当成可执行文件。
+  const extensions = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
   const cache = new Map();
 
   function executable(file) {

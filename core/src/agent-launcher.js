@@ -5,12 +5,18 @@
 // 「未安装 / 不可执行 / 不支持」变成明确的 error，不静默放行。只校验：不下载
 // 二进制包、不安装运行时、不展开 shell，也绝不执行被测命令。fs、pathEnv、logger
 // 全部由调用方注入，测试用临时目录与假 fs，不联网、不起真进程。
+// 2026-12-26：Windows 上按 PATH 补扩展名；.cmd / .bat 不经 shell 起不来，提前给明确错误。
+// 日志描述对敏感参数名后的值做脱敏。
+// 2026-12-26：允许调用方显式放行 .cmd/.bat（厂商适配器或通用 ACP 会自己经 cmd.exe 包装）。
 
 const path = require('node:path');
+const { isShellScript } = require('./windows-shell.js');
 
 const BINARY_MESSAGE = '二进制分发请先把可执行文件放到 PATH 或填自定义绝对路径；本轮不代为下载';
 const DEFAULT_TIMEOUT_MS = 5000;
 const SUPPORTED_TYPES = new Set(['npx', 'uvx', 'binary']);
+const WINDOWS_COMMAND_EXTENSIONS = ['', '.exe', '.cmd', '.bat'];
+const SENSITIVE_ARG_NAME = /(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|access[-_]?key|private[-_]?key)/i;
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -29,13 +35,33 @@ function dirsFrom(pathEnv) {
   return text(pathEnv).split(path.delimiter).filter(Boolean);
 }
 
+/** 日志只留参数形状；`--token` / `--api-key` 这类值打码，原始入参不动。 */
+function redactArgs(args) {
+  const source = Array.isArray(args) ? args.map((arg) => String(arg)) : [];
+  const out = [];
+  for (let index = 0; index < source.length; index += 1) {
+    const arg = source[index];
+    const withValue = /^(--?[^=]+)=(.*)$/.exec(arg);
+    if (withValue && SENSITIVE_ARG_NAME.test(withValue[1])) {
+      out.push(`${withValue[1]}=***`);
+      continue;
+    }
+    out.push(arg);
+    if (/^--?[^=]+$/.test(arg) && SENSITIVE_ARG_NAME.test(arg) && index + 1 < source.length) {
+      out.push('***');
+      index += 1;
+    }
+  }
+  return out;
+}
+
 /**
  * 纯函数，只用于日志：返回 command / args / cwd 与 env 的键名。
  * 绝不把 env 里的值带出来，调用方可以安全地把它直接写进日志。
  */
 function describeLaunch(launch) {
   const source = isObject(launch) ? launch : {};
-  const args = Array.isArray(source.args) ? source.args.map((arg) => String(arg)) : [];
+  const args = redactArgs(source.args);
   const envKeys = isObject(source.env) ? Object.keys(source.env).sort() : [];
   return {
     command: text(source.command),
@@ -48,6 +74,7 @@ function describeLaunch(launch) {
 function createAgentLauncher({
   fs: fsys = require('node:fs'),
   pathEnv = process.env.PATH,
+  platform = process.platform,
   logger = null,
 } = {}) {
   const dirs = dirsFrom(pathEnv);
@@ -89,6 +116,18 @@ function createAgentLauncher({
     return first || Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
   }
 
+  /** Windows 的 PATH 查找要补 .exe/.cmd/.bat；返回解析到的绝对路径，找不到返回空串。 */
+  function findWindowsCommand(command) {
+    if (platform !== 'win32' || path.isAbsolute(command) || command.includes('/') || command.includes('\\')) return '';
+    for (const dir of dirs) {
+      for (const ext of WINDOWS_COMMAND_EXTENSIONS) {
+        const candidate = path.join(dir, `${command}${ext}`);
+        if (!canAccess(candidate)) return candidate;
+      }
+    }
+    return '';
+  }
+
   function accessError(command, error) {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
       return reject('command-not-found', `命令不存在或不在 PATH 中: ${command}`);
@@ -106,7 +145,7 @@ function createAgentLauncher({
     }
   }
 
-  function resolve(spec) {
+  function resolve(spec, options = {}) {
     if (!isObject(spec)) return reject('invalid-spec', 'Agent 配置必须是对象');
 
     const distribution = isObject(spec.distribution) ? spec.distribution : null;
@@ -116,7 +155,7 @@ function createAgentLauncher({
     }
     const isBinary = !!distribution && (distribution.binary === true || type === 'binary');
 
-    const command = text(spec.command);
+    let command = text(spec.command);
     if (!command) {
       return isBinary
         ? reject('binary-not-installed', BINARY_MESSAGE)
@@ -129,11 +168,21 @@ function createAgentLauncher({
       return reject('invalid-cwd', 'cwd 必须是字符串');
     }
 
+    if (platform === 'win32') {
+      const resolved = findWindowsCommand(command);
+      if (resolved) command = resolved;
+    }
     const accessFailure = checkCommand(command);
     if (accessFailure) {
       return isBinary
         ? reject('binary-not-installed', BINARY_MESSAGE)
         : accessError(command, accessFailure);
+    }
+    if (isShellScript(command, platform) && !(options && options.allowShellScript)) {
+      return reject(
+        'command-needs-shell',
+        `Windows 的 .cmd/.bat 启动器需要经由 cmd.exe 才能运行，当前 ACP 启动不经过 shell；请安装 .exe 版本或填 .exe 的绝对路径: ${command}`,
+      );
     }
 
     const cwd = text(spec.cwd);
@@ -250,4 +299,4 @@ function createAgentLauncher({
   return { resolve, probe };
 }
 
-module.exports = { createAgentLauncher, describeLaunch };
+module.exports = { createAgentLauncher, describeLaunch, redactArgs };

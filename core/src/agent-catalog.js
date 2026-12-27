@@ -9,6 +9,9 @@
 // 2026-12-24：加 Cursor / Grok Build 桌面端内置条目，走本机共享 agent-host 守护进程。
 // 2026-12-24：Antigravity CLI（agy）按原生 ACP 启动，避免落到交互式 TUI。
 // 2026-12-24：加 Claude 桌面端内置条目，按本机收件箱套接字发现在线会话。
+// 2026-12-26：ACP 注册表条目并入列表可见面；修它读真实 binary 平台表和能力分类；
+// 只有真的能按 ACP 启动的本机命令才进列表，Claude 桌面端不再被同步清单的同名条目顶掉。
+// 2026-12-26：注册表分发条目一律标 installed=false；npx/uvx 在 PATH 只说明可按需下载，不代表本机装了这个 Agent。
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -17,8 +20,7 @@ const { execFileSync } = require('node:child_process');
 const { detectCodexDesktop } = require('./codex-desktop-install.js');
 const { detectCursorDesktop } = require('./vendor-adapters/cursor-desktop-install.js');
 const { discoverClaudeSessions } = require('./vendor-adapters/claude-desktop.js');
-const { detectInstalled, normName } = require('./magpie-detect.js');
-const { createAgentDetector } = require('./agent-detection.js');
+const { createAgentDetector, DETECTION_COMMANDS } = require('./agent-detection.js');
 // 2026-12-17：本机已装 Agent 清单从 magpie 同步（tools/sync-magpie-agents.mjs），
 // 列表只展示确实装在这台机器上的那些。
 const SYNCED_AGENTS = require(path.join(__dirname, '..', 'data', 'agents.json'));
@@ -45,16 +47,90 @@ const CODEX_DESKTOP_ID = 'codex-desktop';
 const CURSOR_DESKTOP_ID = 'cursor-desktop';
 const CLAUDE_DESKTOP_ID = 'claude-desktop';
 
+// 同步清单里只有这些本机命令能直接按 ACP 启动（参数取自 ACP 官方注册表的当前条目）。
+// 清单里其余程序只是「本机装了」，不代表它是 ACP Agent：不能把它们当 Agent 展示并拉起。
+// 命令名与产品名对不上的已在检测表里统一，这里是它们各自的 ACP 启动参数。
+const SYNCED_ACP_ARGS = Object.freeze({
+  agy: Object.freeze(['acp']),
+  antigravity: Object.freeze(['acp']),
+  gemini: Object.freeze(['--acp']),
+  cline: Object.freeze(['--acp']),
+  goose: Object.freeze(['acp']),
+  cursor: Object.freeze(['acp']),
+  devin: Object.freeze(['acp']),
+  kimi: Object.freeze(['acp']),
+  'minimax-code': Object.freeze(['acp']),
+  opencode: Object.freeze(['acp']),
+  qwen: Object.freeze(['--acp', '--experimental-skills']),
+  qodercli: Object.freeze(['--acp']),
+  qodercncli: Object.freeze(['--acp']),
+  copilot: Object.freeze(['--acp']),
+  grokbuildcli: Object.freeze(['agent', 'stdio']),
+  droid: Object.freeze(['exec', '--output-format', 'acp-daemon']),
+  codebuddy: Object.freeze(['--acp']),
+  muse: Object.freeze(['acp']),
+  mistralvibe: Object.freeze([]),
+});
+const SYNCED_IDS = new Set((Array.isArray(SYNCED_AGENTS) ? SYNCED_AGENTS : [])
+  .map((item) => item && item.id)
+  .filter((id) => typeof id === 'string' && id));
+
+// 注册表里的产品 id 与 magpie 同步清单不完全同名；本机已经识别到同产品时不再把注册表那条
+// 当作第二只 Agent 列出来（产品重复比「列表少一条」更难判断）。
+const REGISTRY_ALIASES = Object.freeze({
+  'antigravity-acp': ['agy', 'antigravity'],
+  'claude-acp': ['claude'],
+  'codebuddy-code': ['codebuddy'],
+  'codex-acp': ['codex'],
+  'factory-droid': ['droid'],
+  'github-copilot-cli': ['copilot'],
+  'grok-build': ['grokbuildcli'],
+  'kimi-code': ['kimi'],
+  'mistral-vibe': ['mistralvibe'],
+  'muse-code': ['muse'],
+  'opencode-v2': ['opencode', 'opencode2'],
+  'qoder': ['qodercli', 'qodercncli'],
+  'qwen-code': ['qwen'],
+});
+
+// 注册表只给 id/name，不带 magpie 那套图标名；这里把能对上本仓图标资产的补上。
+const REGISTRY_ICONS = Object.freeze({
+  'antigravity-acp': 'antigravity-color',
+  'claude-acp': 'claude-color',
+  cline: 'cline',
+  'codebuddy-code': 'codebuddy-color',
+  'codex-acp': 'codex-color',
+  cursor: 'cursor',
+  devin: 'devin',
+  dimcode: 'dim-color',
+  'factory-droid': 'factory',
+  gemini: 'geminicli-color',
+  'github-copilot-cli': 'githubcopilot',
+  goose: 'goose',
+  'grok-build': 'grok',
+  kimi: 'kimi',
+  'kimi-code': 'kimi',
+  'minimax-code': 'minimax-color',
+  opencode: 'opencode',
+  'opencode-v2': 'opencode',
+  qoder: 'qoder',
+  'qwen-code': 'qwen-color',
+});
+
+/** Windows 上 npm 全局安装常落 .cmd / .bat 启动器，识别产品时不能只看裸名。 */
+function commandBase(command) {
+  const name = String(command || '').split(/[\\/]/).pop().toLowerCase();
+  return name.replace(/\.(?:exe|cmd|bat)$/i, '');
+}
+
 /** 本机 codex 命令本身（不是 uvx codex-acp 那类第三方桥）才走 Codex CLI 适配器。 */
 function isCodexCli(command) {
-  const name = String(command || '').split(/[\\/]/).pop().toLowerCase();
-  return name === 'codex' || name === 'codex.exe';
+  return commandBase(command) === 'codex';
 }
 
 /** 本机 claude 命令走 Claude Code 适配器；别家的同名命令不猜。 */
 function isClaudeCli(command) {
-  const name = String(command || '').split(/[\\/]/).pop().toLowerCase();
-  return name === 'claude' || name === 'claude.exe';
+  return commandBase(command) === 'claude';
 }
 const BUILTIN_IDS = new Set([...BUILTIN_AGENTS.map((agent) => agent.id), CODEX_DESKTOP_ID, CURSOR_DESKTOP_ID, CLAUDE_DESKTOP_ID]);
 
@@ -80,60 +156,112 @@ function stringArgs(value) {
   return Array.isArray(value) ? value.filter((arg) => typeof arg === 'string') : [];
 }
 
-function defaultFetchJson(url) {
-  const https = require('node:https');
+const REGISTRY_FETCH_TIMEOUT_MS = 15000;
+const REGISTRY_FETCH_MAX_BYTES = 2 * 1024 * 1024;
+const REGISTRY_MAX_REDIRECTS = 5;
+
+/** 取 ACP 注册表：限时、限大小、跟重定向；失败的文案不带 URL 上的查询参数。 */
+function defaultFetchJson(url, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : REGISTRY_FETCH_TIMEOUT_MS;
+  const maxBytes = Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+    ? Math.floor(opts.maxBytes)
+    : REGISTRY_FETCH_MAX_BYTES;
+  const maxRedirects = Number.isInteger(opts.maxRedirects) && opts.maxRedirects >= 0
+    ? opts.maxRedirects
+    : REGISTRY_MAX_REDIRECTS;
+
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { accept: 'application/json' } }, (res) => {
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        res.resume();
-        reject(new Error(`注册表请求失败: HTTP ${res.statusCode}`));
+    let settled = false;
+    function finish(error, value) {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    }
+
+    function request(target, redirects) {
+      let parsed;
+      try {
+        parsed = new URL(target);
+      } catch {
+        finish(new Error('注册表 URL 无效'));
         return;
       }
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { body += chunk; });
-      res.on('end', () => {
-        try { resolve(JSON.parse(body)); } catch (error) { reject(error); }
-      });
-    }).on('error', reject);
-  });
-}
-
-function createCommandFinder({ fs: fsys, pathEnv, platform }) {
-  const dirs = Array.isArray(pathEnv) ? pathEnv : text(pathEnv).split(path.delimiter);
-  const extensions = platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
-  const cache = new Map();
-
-  function canAccess(candidate) {
-    try {
-      fsys.accessSync(candidate, (fsys.constants && fsys.constants.X_OK) || 1);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function isAvailable(command) {
-    const cmd = text(command);
-    if (!cmd) return false;
-    if (cache.has(cmd)) return cache.get(cmd);
-    let found = false;
-    if (cmd.includes('/') || cmd.includes('\\')) {
-      found = canAccess(cmd);
-    } else {
-      for (const dir of dirs) {
-        if (!dir) continue;
-        if (extensions.some((ext) => canAccess(path.join(dir, `${cmd}${ext}`)))) {
-          found = true;
-          break;
-        }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        finish(new Error('注册表只支持 HTTP(S)'));
+        return;
       }
+      const transport = parsed.protocol === 'http:' ? require('node:http') : require('node:https');
+      let req;
+      try {
+        req = transport.get(parsed, { headers: { accept: 'application/json' } }, (res) => {
+          const status = Number(res.statusCode) || 0;
+          if (status >= 300 && status < 400 && res.headers && res.headers.location) {
+            res.resume();
+            if (redirects >= maxRedirects) {
+              finish(new Error('注册表重定向次数过多'));
+              return;
+            }
+            let next;
+            try {
+              next = new URL(String(res.headers.location), parsed).toString();
+            } catch {
+              finish(new Error('注册表重定向地址无效'));
+              return;
+            }
+            request(next, redirects + 1);
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            res.resume();
+            finish(new Error(`注册表请求失败: HTTP ${status}`));
+            return;
+          }
+          let body = '';
+          let bytes = 0;
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (settled) return;
+            bytes += Buffer.byteLength(String(chunk), 'utf8');
+            if (bytes > maxBytes) {
+              finish(new Error(`注册表响应过大（超过 ${maxBytes} 字节）`));
+              res.destroy();
+              return;
+            }
+            body += chunk;
+          });
+          res.on('end', () => {
+            if (settled) return;
+            try {
+              finish(null, JSON.parse(body));
+            } catch {
+              finish(new Error('注册表响应不是合法 JSON'));
+            }
+          });
+          res.on('error', (error) => finish(error));
+          res.on('aborted', () => finish(new Error('注册表响应中断')));
+        });
+      } catch (error) {
+        finish(error);
+        return;
+      }
+      const timer = setTimeout(() => {
+        finish(new Error(`注册表请求超时（${timeoutMs}ms）`));
+        try { req.destroy(); } catch { /* 请求可能已经结束 */ }
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      req.on('error', (error) => {
+        clearTimeout(timer);
+        finish(error);
+      });
+      req.on('close', () => clearTimeout(timer));
     }
-    cache.set(cmd, found);
-    return found;
-  }
-  isAvailable.clear = () => cache.clear();
-  return isAvailable;
+
+    request(url, 0);
+  });
 }
 
 function platformKeys(platform, arch) {
@@ -168,8 +296,11 @@ function normalizeDistribution(raw, platform, arch) {
     };
   }
   if (type === 'binary') {
+    // 官方注册表把平台直接铺在 distribution.binary 下面（darwin-aarch64: {...}）；
+    // 旧测试假体和早期写法多包一层 platform。两种都认，避免把真实 binary 条目全丢掉。
     const platforms = body.platform && typeof body.platform === 'object' && !Array.isArray(body.platform)
-      ? body.platform : null;
+      ? body.platform
+      : (body && typeof body === 'object' && !Array.isArray(body) ? body : null);
     if (!platforms) return null;
     const key = platformKeys(platform, arch).find((candidate) => platforms[candidate] && text(platforms[candidate].cmd));
     if (!key) return null;
@@ -190,7 +321,7 @@ function normalizeDistribution(raw, platform, arch) {
   return null;
 }
 
-function parseRegistryAgents(data, platform, arch, isAvailable) {
+function parseRegistryAgents(data, platform, arch) {
   const out = [];
   const seen = new Set();
   for (const item of Array.isArray(data && data.agents) ? data.agents : []) {
@@ -207,8 +338,10 @@ function parseRegistryAgents(data, platform, arch, isAvailable) {
       command: parsed.command,
       args: parsed.args,
       description: text(item.description) || '',
-      installed: parsed.binary ? false : isAvailable(parsed.command),
+      installed: false,
       distribution: parsed.descriptor,
+      ...(REGISTRY_ICONS[id] ? { icon: REGISTRY_ICONS[id] } : {}),
+      ...(text(item.version) ? { version: text(item.version) } : {}),
     });
   }
   return out;
@@ -293,18 +426,21 @@ function createAgentCatalog({
   platform = process.platform,
   arch = process.arch,
   env = process.env,
-  detectExternal = detectInstalled,
   detectDesktop = detectCodexDesktop,
 } = {}) {
   if (!text(configPath)) throw new Error('configPath 不能为空');
-  const isAvailable = createCommandFinder({ fs: fsys, pathEnv, platform });
   const detector = createAgentDetector({ fs: fsys, pathEnv, platform, homeDir, env });
+  // 可用性判断和启动解析走同一张探测表（PATH + 常见安装目录），免得「列表里装了、启动时找不到」。
+  const isAvailable = (command) => Boolean(detector.resolveCommand(command));
+  isAvailable.clear = () => detector.clear();
   const versions = new Map();
+  const VERSION_CACHE_TTL_MS = 5 * 60 * 1000;
   /** 跑一次命令取版本号；拿不到就返回空串，前端会显示「未知」。 */
   function versionOf(command) {
     const key = String(command || '');
     if (!key) return '';
-    if (versions.has(key)) return versions.get(key);
+    const cached = versions.get(key);
+    if (cached && Date.now() - cached.at < VERSION_CACHE_TTL_MS) return cached.version;
     let version = '';
     for (const flag of ['--version', '-v']) {
       try {
@@ -315,7 +451,7 @@ function createAgentCatalog({
         // 命令没有这个参数或跑不起来，换下一个。
       }
     }
-    versions.set(key, version);
+    versions.set(key, { version, at: Date.now() });
     return version;
   }
   const cacheFile = path.join(path.dirname(configPath), 'agent-registry-cache.json');
@@ -331,18 +467,30 @@ function createAgentCatalog({
 
   let custom = loadCustom(fsys, configPath);
   const cached = readCache();
-  let registry = parseRegistryAgents(cached, platform, arch, isAvailable);
+  let registry = parseRegistryAgents(cached, platform, arch);
 
   function listAgents() {
     const agents = [];
     const seen = new Set();
+    const seenCommands = new Set();
     // 内置 mock 只留给协议层测试，不进列表：它不是本机装的 Agent。
     const desktop = desktopInfo();
     for (const item of Array.isArray(SYNCED_AGENTS) ? SYNCED_AGENTS : []) {
       const row = syncedRow(item);
       if (!row || seen.has(row.id)) continue;
+      const decorated = decorateSyncedRow(row);
+      if (!isSyncedAcp(decorated)) continue;
+      // 同一可执行文件（如 agy 与 antigravity）只保留先出现的那条；被并掉的行仍然记入 seen，
+      // 这样注册表里的同产品条目也会跟着跳过。
+      const commandKey = text(decorated.command).toLowerCase();
+      if (commandKey && seenCommands.has(commandKey)) {
+        seen.add(row.id);
+        continue;
+      }
+      if (commandKey) seenCommands.add(commandKey);
+      if (!decorated.version) decorated.version = versionOf(decorated.command);
       seen.add(row.id);
-      agents.push(decorateSyncedRow(row, desktop));
+      agents.push(decorated);
     }
     // 桌面端与 CLI 并列：它靠桌面应用自己的 app-server 共享会话，不是同一个东西。
     if (desktop.found && !seen.has(CODEX_DESKTOP_ID)) {
@@ -354,107 +502,55 @@ function createAgentCatalog({
       seen.add(CURSOR_DESKTOP_ID);
       agents.push(cursorDesktopRow(cursorDesktop));
     }
-    if (!seen.has(CLAUDE_DESKTOP_ID)) {
-      const claudeSessions = discoverClaudeSessions({ fs: fsys, pathModule: path, homeDir });
-      if (claudeSessions.length) {
-        seen.add(CLAUDE_DESKTOP_ID);
-        agents.push({
-          id: CLAUDE_DESKTOP_ID,
-          name: 'Claude 桌面端',
-          source: 'builtin',
-          command: '',
-          args: [],
-          description: `Claude 桌面端 / Claude Code 本机共享会话（${claudeSessions.length} 个在线会话，跨会话消息投递）`,
-          vendor: 'claude-desktop',
-          installed: true,
-          version: '',
-          distribution: null,
-          icon: 'claudecode-color',
-        });
-      }
+    const claudeSessions = discoverClaudeSessions({ fs: fsys, pathModule: path, homeDir });
+    if (claudeSessions.length && !seen.has(CLAUDE_DESKTOP_ID)) {
+      seen.add(CLAUDE_DESKTOP_ID);
+      agents.push(claudeDesktopRow(claudeSessions));
     }
     for (const item of custom) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
       agents.push(toAgent(item, 'custom', null, isAvailable(item.command)));
     }
+    // 注册表条目不论本机装没装都列出来（installed 如实为 false），用户才能看到可接入的 Agent。
+    for (const item of registry) {
+      if (!item || seen.has(item.id) || BUILTIN_IDS.has(item.id)) continue;
+      const aliases = REGISTRY_ALIASES[item.id];
+      if (Array.isArray(aliases) && aliases.some((alias) => seen.has(alias))) continue;
+      if (aliases) for (const alias of aliases) seen.add(alias);
+      seen.add(item.id);
+      agents.push(cloneAgent(item));
+    }
     return agents;
   }
 
-  /** 应用目录里有没有同名的 .app（macOS）。缓存一次，列表多次调用不重复读盘。 */
-  let appNames = null;
-  function installedApps() {
-    if (appNames) return appNames;
-    const names = new Set();
-    if (platform === 'darwin') {
-      for (const dir of ['/Applications', path.join(homeDir, 'Applications')]) {
-        try {
-          for (const entry of fsys.readdirSync(dir)) {
-            if (entry.endsWith('.app')) names.add(entry.slice(0, -4).toLowerCase().replace(/[^a-z0-9]/g, ''));
-          }
-        } catch {
-          // 目录不存在或读不了就跳过。
-        }
-      }
-    }
-    appNames = names;
-    return names;
-  }
-
-  /** 名字与某个已安装 App 对得上（双向包含，容忍「Claude」与「Claude Desktop」这种写法）。 */
-  const APP_SUFFIXES = ['desktop', 'app', 'ide', 'chat', 'code', 'cli', 'dsh'];
-  function appInstalled(name) {
-    const target = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (target.length < 3) return false;
-    for (const app of installedApps()) {
-      if (app.length < 3) continue;
-      if (app === target) return true;
-      // 「Claude Desktop」对「Claude.app」：允许目标名后面只多一个形态后缀。
-      if (target.startsWith(app) && APP_SUFFIXES.includes(target.slice(app.length))) return true;
-      if (app.startsWith(target)) return true;
-    }
-    return false;
-  }
-
-  let magpie = null;
-  /** magpie 自己的检测结果（只探一次）；没装 magpie 时 available 为 false。 */
-  function magpieList() {
-    if (!magpie) magpie = detectExternal();
-    return magpie;
-  }
-
   /**
-   * 清单里的一条：先按探测表找命令（命令名与产品名不一致的靠表），找不到再退回旧判断
-   * （magpie 认过 + 命令或应用在）。返回 null 表示这台机器上没有。
+   * 清单里的一条：先按探测表找命令（命令名与产品名不一致的靠表）。没找到可执行命令
+   * 就不算装了——只有应用名对得上却起不来的条目，以前会让界面显示「已安装」然后配对失败。
    */
   function syncedRow(item) {
     if (!item || !ID_PATTERN.test(text(item.id))) return null;
+    // Claude 桌面端由内置条目负责（有真实适配器）；同步清单里的同名行没有可执行命令。
+    if (item.id === CLAUDE_DESKTOP_ID) return null;
     const hit = detector.probe(item.id, [item.bin, item.id].filter(Boolean));
-    const listed = magpieList();
-    const byMagpie = listed.available
-      && (listed.names.has(normName(item.name)) || listed.names.has(normName(item.id)));
-    const byApp = appInstalled(item.name) || appInstalled(item.id);
-    // 配置在但命令和桌面应用都没有的，不算装了：列出来也用不上。
-    const runnable = Boolean(hit.installed || byApp);
-    const installed = hit.installed || (listed.available ? Boolean(byMagpie && runnable) : runnable);
-    if (!installed) return null;
+    if (!hit.installed || !hit.command) return null;
     if (item.id === 'magpie') return null;
     return {
       id: item.id,
       name: text(item.name) || item.id,
       source: 'installed',
-      command: hit.installed ? hit.command : '',
+      command: hit.command,
       args: [],
       description: '',
       installed: true,
-      version: hit.installed ? versionOf(hit.command) : '',
+      version: '',
       distribution: null,
       ...(text(item.icon) ? { icon: text(item.icon) } : {}),
     };
   }
 
-  /** Claude / Codex 按适配器标记；Antigravity 补 ACP 启动参数；别的条目原样返回。 */
-  function decorateSyncedRow(row, desktop) {
+  /** Claude / Codex 按适配器标记；能按 ACP 启动的补参数；其余没有适配器的会被 list 挡掉。 */
+  function decorateSyncedRow(row) {
     if (row.id === 'agy' || row.id === 'antigravity') {
       row.name = row.id === 'agy' ? 'Antigravity CLI' : 'Antigravity';
       row.args = ['acp'];
@@ -470,13 +566,42 @@ function createAgentCatalog({
     }
     if (row.id === 'codex') {
       row.name = 'Codex CLI';
-      if (!row.version && desktop && desktop.found) row.version = versionOf(desktop.cliPath);
       if (isCodexCli(row.command) && !row.vendor) {
         row.vendor = 'codex-cli';
         row.description = 'Codex CLI（独立会话，不接管桌面窗口）';
       }
+      return row;
+    }
+    if (Object.prototype.hasOwnProperty.call(SYNCED_ACP_ARGS, row.id)) {
+      row.args = [...SYNCED_ACP_ARGS[row.id]];
+      if (!row.description) row.description = 'ACP Agent（本机 CLI，独立会话）';
     }
     return row;
+  }
+
+  /** 同步清单里的程序，只有带厂商适配器或明确 ACP 启动参数的那几条才是可启动的 Agent。 */
+  function isSyncedAcp(row) {
+    return Boolean(row && row.vendor) || Boolean(row && Object.prototype.hasOwnProperty.call(SYNCED_ACP_ARGS, row.id));
+  }
+
+  function claudeDesktopRow(sessions) {
+    const count = Array.isArray(sessions) ? sessions.length : 0;
+    return {
+      id: CLAUDE_DESKTOP_ID,
+      name: 'Claude 桌面端',
+      source: 'builtin',
+      // 适配器不 spawn 这个命令；给启动校验一个本机必有的可执行文件，免得空 command 被挡。
+      command: process.execPath,
+      args: [],
+      description: count > 0
+        ? `Claude 桌面端 / Claude Code 本机共享会话（${count} 个在线会话，跨会话消息投递）`
+        : 'Claude 桌面端 / Claude Code 本机共享会话（等 Claude 会话启动后可见）',
+      vendor: 'claude-desktop',
+      installed: true,
+      version: '',
+      distribution: null,
+      icon: 'claudecode-color',
+    };
   }
 
   function codexDesktopRow(desktop) {
@@ -506,18 +631,23 @@ function createAgentCatalog({
   }
 
   function cursorDesktopRow(detected) {
+    const grok = detected.product === 'grok';
     return {
       id: CURSOR_DESKTOP_ID,
-      name: 'Cursor 桌面端',
+      name: grok ? 'Grok Build 桌面端' : 'Cursor 桌面端',
       source: 'builtin',
       command: detected.cliPath,
       args: [],
-      description: 'Cursor / Grok Build 桌面端（共享本机 agent-host 守护进程；会话与桌面窗口共用）。',
+      description: grok
+        ? 'Grok Build 桌面端（共享本机 agent-host 守护进程；会话与桌面窗口共用）。'
+        : 'Cursor 桌面端（共享本机 agent-host 守护进程；会话与桌面窗口共用）。',
       vendor: 'cursor-desktop',
       installed: true,
+      // 列在列表里只说明装了；共享服务没起来时配对会在适配器里失败，前端据此禁用按钮。
+      running: Boolean(detected.socketPath),
       version: detected.cliPath ? versionOf(detected.cliPath) : '',
       distribution: null,
-      icon: 'cursor',
+      icon: grok ? 'grok' : 'cursor',
     };
   }
 
@@ -544,13 +674,19 @@ function createAgentCatalog({
     }
     if (key === CLAUDE_DESKTOP_ID) {
       const sessions = discoverClaudeSessions({ fs: fsys, pathModule: path, homeDir });
-      return sessions.length ? { ok: true, agent: { id: CLAUDE_DESKTOP_ID, name: 'Claude 桌面端', vendor: 'claude-desktop', installed: true } } : null;
+      return sessions.length ? claudeDesktopRow(sessions) : null;
     }
     const synced = (Array.isArray(SYNCED_AGENTS) ? SYNCED_AGENTS : [])
       .find((item) => item && item.id === key);
     if (synced) {
       const row = syncedRow(synced);
-      if (row) return decorateSyncedRow(row, key === 'codex' ? desktopInfo() : null);
+      if (row) {
+        const decorated = decorateSyncedRow(row);
+        if (isSyncedAcp(decorated)) {
+          if (!decorated.version) decorated.version = versionOf(decorated.command);
+          return decorated;
+        }
+      }
     }
     const customItem = custom.find((item) => item.id === key);
     if (customItem) return toAgent(customItem, 'custom', null, isAvailable(customItem.command));
@@ -577,16 +713,16 @@ function createAgentCatalog({
     },
 
     async refresh() {
-      // 扫描的语义是「重新看一眼本机」：命令查找与 magpie 探测都重新来。
+      // 扫描的语义是「重新看一眼本机」：先清命令与版本缓存，注册表抓不到也不能挡住本机重扫。
+      isAvailable.clear();
+      detector.clear();
+      versions.clear();
       try {
         let raw = await fetchJson(registryUrl);
         if (typeof raw === 'string') raw = JSON.parse(raw);
         if (raw && typeof raw.json === 'function') raw = await raw.json();
         if (!raw || !Array.isArray(raw.agents)) throw new Error('注册表格式无效：缺少 agents 数组');
-        isAvailable.clear();
-        detector.clear();
-        magpie = null;
-        registry = parseRegistryAgents(raw, platform, arch, isAvailable);
+        registry = parseRegistryAgents(raw, platform, arch);
         const fetchedAt = new Date().toISOString();
         atomicWrite(fsys, cacheFile, { version: raw.version, fetchedAt, agents: raw.agents });
         return { ok: true, agents: listAgents(), fetchedAt };
@@ -602,18 +738,23 @@ function createAgentCatalog({
 
     detectLocal() {
       const detected = {};
-      const all = [
-        ...listAgents(),
-        ...registry,
-        ...BUILTIN_AGENTS.map((agent) => toAgent(agent, 'builtin', null, true)),
-      ];
-      const agents = new Map(all.map((agent) => [agent.id, agent]));
+      // 本机已装的行优先；同 id 的注册表条目不能覆盖真实探测到的命令。
+      const agents = new Map();
+      for (const agent of listAgents()) agents.set(agent.id, agent);
+      for (const agent of [...registry, ...BUILTIN_AGENTS.map((item) => toAgent(item, 'builtin', null, true))]) {
+        if (!agents.has(agent.id)) agents.set(agent.id, agent);
+      }
       for (const id of new Set([...agents.keys(), ...Object.keys(CONFIG_DIRS)])) {
         const agent = agents.get(id);
         const command = agent ? agent.command : (Object.prototype.hasOwnProperty.call(CONFIG_DIRS, id) ? id : '');
         const segments = CONFIG_DIRS[id] || [];
         const configFound = segments.length > 0 && dirExists(path.join(homeDir, ...segments));
-        const hit = command ? detector.resolveCommand(command) : null;
+        let hit = command ? detector.resolveCommand(command) : null;
+        // 产品 id 与命令名对不上的（antigravity → agy）即使没有列表行，也按探测表认一次。
+        if (!hit && Object.prototype.hasOwnProperty.call(DETECTION_COMMANDS, id)) {
+          const probed = detector.probe(id, []);
+          if (probed.installed) hit = { command: probed.command, via: probed.via };
+        }
         detected[id] = {
           commandFound: Boolean(hit),
           configFound,
@@ -638,6 +779,7 @@ function createAgentCatalog({
       if (BUILTIN_IDS.has(spec.id)) return { ok: false, error: `Agent id 已存在（内置）: ${spec.id}` };
       if (custom.some((item) => item.id === spec.id)) return { ok: false, error: `Agent id 已存在: ${spec.id}` };
       if (registry.some((item) => item.id === spec.id)) return { ok: false, error: `Agent id 已存在（注册表）: ${spec.id}` };
+      if (SYNCED_IDS.has(spec.id)) return { ok: false, error: `Agent id 已存在（本机清单）: ${spec.id}` };
       const stored = {
         id: spec.id,
         name: spec.name,
@@ -697,25 +839,38 @@ function createAgentCatalog({
         if (!discoverClaudeSessions({ fs: fsys, pathModule: path, homeDir }).length) {
           return { ok: false, error: '未找到带本机收件箱套接字的 Claude 会话' };
         }
-        return { ok: true, command: '', args: [], vendor: 'claude-desktop' };
+        return { ok: true, command: process.execPath, args: [], vendor: 'claude-desktop' };
       }
       const agent = find(id);
-      if (!agent) return { ok: false, error: `Agent 不存在: ${String(id)}` };
+      if (!agent) {
+        const rawSynced = (Array.isArray(SYNCED_AGENTS) ? SYNCED_AGENTS : [])
+          .find((item) => item && item.id === id);
+        const hit = rawSynced
+          ? detector.probe(rawSynced.id, [rawSynced.bin, rawSynced.id].filter(Boolean))
+          : null;
+        if (hit && hit.installed) {
+          return { ok: false, error: `${rawSynced.name || id} 已安装，但还没有接入 ACP 适配器` };
+        }
+        return { ok: false, error: `Agent 不存在: ${String(id)}` };
+      }
+      const resolved = detector.resolveCommand(agent.command);
+      // 探测器的常见安装目录（Homebrew / ~/.local/bin 等）不在 GUI 的 PATH 里时，启动要用绝对路径。
+      const command = resolved && resolved.via === 'install-dir' ? resolved.command : agent.command;
       // Codex CLI 走 app-server（ACP 适配器）；桌面应用在时才有把握这条 CLI 支持 app-server。
-      if (id === 'claude' && isClaudeCli(agent.command)) {
+      if (id === 'claude' && isClaudeCli(command)) {
         return {
           ok: true,
-          command: agent.command,
+          command,
           args: [...agent.args],
           vendor: 'claude-code',
         };
       }
       if (id === 'codex') {
         const desktop = desktopInfo();
-        if (isCodexCli(agent.command) || (!agent.command && desktop.found)) {
+        if (isCodexCli(command) || (!command && desktop.found)) {
           return {
             ok: true,
-            command: agent.command || desktop.cliPath,
+            command: command || desktop.cliPath,
             args: [...agent.args],
             vendor: 'codex-cli',
           };
@@ -723,7 +878,7 @@ function createAgentCatalog({
       }
       return {
         ok: true,
-        command: agent.command,
+        command,
         args: [...agent.args],
         ...(agent.cwd !== undefined ? { cwd: agent.cwd } : {}),
         ...(validVendor(agent.vendor) ? { vendor: agent.vendor } : {}),
@@ -732,4 +887,4 @@ function createAgentCatalog({
   };
 }
 
-module.exports = { createAgentCatalog, BUILTIN_AGENTS, DEFAULT_REGISTRY_URL };
+module.exports = { createAgentCatalog, BUILTIN_AGENTS, DEFAULT_REGISTRY_URL, defaultFetchJson };

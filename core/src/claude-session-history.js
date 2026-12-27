@@ -5,6 +5,7 @@
 // （跳过 subagents 子目录），只取元数据：sessionId、标题、cwd、mtime、source='claude-code'。
 // 正文、token、密钥一律不返回；不写、不删、不搬动厂商文件，也不执行恢复命令。
 // 配置只在桌面数据目录，本模块只读取它。
+// 2026-12-26：每次扫描顺手清掉已消失/改名会话的缓存，内存不随历史增长。
 
 const nodeFs = require('node:fs');
 const path = require('node:path');
@@ -152,7 +153,10 @@ function createClaudeSessionHistory({ homeDir, configPath, fs = nodeFs } = {}) {
   }
 
   function list() {
-    if (!enabled()) return [];
+    if (!enabled()) {
+      cache.clear();
+      return [];
+    }
     const projectsDir = path.join(homeDir, PROJECTS_DIR);
     let projectNames;
     try {
@@ -162,6 +166,7 @@ function createClaudeSessionHistory({ homeDir, configPath, fs = nodeFs } = {}) {
     }
     if (!Array.isArray(projectNames)) return [];
     const items = [];
+    const seen = new Set();
     for (const projectName of projectNames) {
       if (projectName === 'subagents' || typeof projectName !== 'string') continue;
       const dir = path.join(projectsDir, projectName);
@@ -174,9 +179,15 @@ function createClaudeSessionHistory({ homeDir, configPath, fs = nodeFs } = {}) {
       if (!Array.isArray(names)) continue;
       for (const name of names) {
         if (name === 'subagents' || typeof name !== 'string' || path.extname(name) !== '.jsonl') continue;
-        const item = inspectFile(path.join(dir, name));
+        const file = path.join(dir, name);
+        seen.add(file);
+        const item = inspectFile(file);
         if (item) items.push(item);
       }
+    }
+    // 会话被删/改名后不能把旧缓存永远留在内存里；每次扫描只保留这次见到的文件。
+    for (const file of [...cache.keys()]) {
+      if (!seen.has(file)) cache.delete(file);
     }
     items.sort((a, b) => (b.mtime - a.mtime) || String(a.sessionId).localeCompare(String(b.sessionId)));
     return items.slice(0, MAX_SESSIONS);

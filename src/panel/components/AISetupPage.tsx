@@ -1,3 +1,4 @@
+// 2026-12-25：按量档整体改为抢占式实例（SpotAsPriceGo），页面文案写清按秒计费与回收风险。
 // 2026-12-15：一键搭建网络引导页：逐步引导布局，状态读写本机接口，截图点击放大。
 // 2026-12-15：失败通知正文固定取 state.notice，重试时状态字样变化不再换错误正文、不再重投。
 // 2026-12-15：网络审计修订：序号只回退、截图与走过的步留本机、凭证必填与只读验证、地域失败拦截、正向通知清理、重来二次确认。
@@ -145,7 +146,7 @@ const LAUNCH_PROMPT = [
   '本机脚本会一直跑完部署；付款由页面自动检测，用户不用回来点按钮。流程出错时网页会向 /api/relay/agent/setup-deploy 发 action=notify，你也从 state.notice 读异常。',
   '你只处理脚本报错：修好后用 /api/relay/agent/setup-deploy 继续；确实由你手工补完时，用同一个接口 action=complete 把那一步标记完成，让页面继续往下走。',
   '全部完成后用 dsh_feedback 工具 submit 一条反馈，只写遇到的问题、怎么修的、还有什么不确定；不写 IP、订单号、AccessKey、token、私钥、验证码。正常跑完没有问题就如实说没问题，不编内容。',
-  '本机端口从 GET /api/relay/status 的 localPort 取；状态可直接读 ~/.dsh/mobile-deploy-state.json 和 ~/.dsh/mobile-setup-state.json，写状态和继续步骤必须走 HTTP 口。',
+  '本机端口从 GET /api/relay/status 的 localPort 取；状态可直接读 $DSH_HOME/mobile-deploy-state.json 和 $DSH_HOME/mobile-setup-state.json（DSH_HOME 未设置时默认 ~/.dsh），写状态和继续步骤必须走 HTTP 口。',
   '手工补完的步骤 id 只能是 precheck / image / instance / network / frps / writeback，按状态里的 id 填。',
   '凭证由网页写入本机 CLI 配置，不要索要、回显或记录 Secret；地域与带宽以页面确认为准。',
 ].join('\n')
@@ -916,7 +917,7 @@ export function AISetupPage() {
                     关于费用<span className="font-semibold text-error">（钱都交给阿里云，我们一分不收）</span>
                   </p>
                   <div className="mt-3 overflow-hidden rounded-lg border border-border">
-                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量付费需预充值 100 元，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
+                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量档采用抢占式实例，按秒计费、需预充值 100 元，可能被阿里云回收，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
                   </div>
                 </div>
                 <div className="rounded-xl border border-border p-4 text-left">
@@ -1107,7 +1108,7 @@ export function AISetupPage() {
                           onClick={() => patch({ billing: 'payg' })}
                           className={`w-full rounded-lg border px-3 py-3 text-left text-sm transition-colors ${state.billing === 'payg' ? 'border-primary bg-primary text-primary-foreground' : 'border-border hover:border-primary'}`}
                         >
-                          <span className="block font-medium">按量付费</span>
+                          <span className="block font-medium">抢占式</span>
                         </button>
                       </div>
                     </div>
@@ -1182,7 +1183,7 @@ export function AISetupPage() {
                           </p>
                           <p className="mt-1 text-xs text-foreground-muted">
                             {state.billing === 'payg'
-                              ? '按实际用量计费，先充 100 元'
+                              ? '抢占式市场价按秒计费，先充 100 元'
                               : `${TERMS.find((t) => t.id === state.term)?.label || '1 个月'} · 一次性付清`}
                           </p>
                         </div>
@@ -1201,7 +1202,7 @@ export function AISetupPage() {
 
             {state.step === 6 && (
               <>
-                <p className="text-foreground-muted">{state.billing === 'five-years' ? '包年包月会先生成一笔未支付订单，你付完款 AI 才会开始开机器。' : '按量付费先从账户余额扣钱，先确认余额够不够。'}</p>
+                <p className="text-foreground-muted">{state.billing === 'five-years' ? '包年包月会先生成一笔未支付订单，你付完款 AI 才会开始开机器。' : '抢占式按市场价从账户余额按秒扣钱，可能被阿里云回收；先确认余额够不够。'}</p>
                 <div className="space-y-3">
                   {(state.billing === 'five-years'
                     ? ['确认地域与套餐', '生成未支付订单', '去账单页付款', 'AI 开始配置']
@@ -1242,7 +1243,7 @@ export function AISetupPage() {
                       </>
                     ) : balance < 100 ? (
                       <>
-                        <p className="font-semibold text-error">当前余额 {balance} 元，不够开按量付费的机器。请先去阿里云充值，充完回来重新检查，再从这一步继续。</p>
+                        <p className="font-semibold text-error">当前余额 {balance} 元，不够开抢占式的机器。请先去阿里云充值，充完回来重新检查，再从这一步继续。</p>
                         <div className="mt-3 flex flex-wrap gap-3">
                           <a className="inline-flex items-center justify-center rounded-lg bg-primary px-5 py-2.5 font-medium text-primary-foreground" href={RECHARGE_LINK} target="_blank" rel="noreferrer">去阿里云充值</a>
                           <button type="button" className="rounded-lg border border-border px-5 py-2.5" onClick={runBillingFlow}>充好了，重新检查</button>
@@ -1251,7 +1252,7 @@ export function AISetupPage() {
                     ) : (
                       <>
                         <p className="font-medium text-foreground-strong">余额充足（{balance} 元），可以继续了。</p>
-                        <p className="mt-1 text-foreground-muted">按量付费不用先付款，接下来 AI 会直接开机器，按实际用量扣费。</p>
+                        <p className="mt-1 text-foreground-muted">抢占式不用先付款，接下来会按市场价开机器、按秒扣费；阿里云可能提前 5 分钟通知后回收实例，回收后隧道会断，想长期稳定可选包年包月。</p>
                       </>
                     )}
                   </div>
@@ -1425,10 +1426,10 @@ export function AISetupPage() {
             <div className="mt-4 rounded-lg bg-background-muted p-4 text-sm leading-7">
               <p>地区：{selectedRegion?.name || '-'}</p>
               <p>线路：{state.scope === 'cn' ? '国内' : '海外'}</p>
-              <p>模式：{state.billing === 'payg' ? '按量付费' : '包年包月'}</p>
+              <p>模式：{state.billing === 'payg' ? '抢占式' : '包年包月'}</p>
               {state.billing !== 'payg' ? <p>时长：{TERMS.find((t) => t.id === state.term)?.label || '-'}</p> : null}
               <p>带宽：{state.bandwidth} Mbps</p>
-              <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时` : '按量计费') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
+              <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时（抢占式市场价，按秒计费）` : '抢占式价格查询中') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
             </div>
             {!selectedRegion ? (
               <p className="mt-4 text-sm text-error">地区还没选好，先回去选一个再继续。</p>

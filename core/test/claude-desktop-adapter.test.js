@@ -1,9 +1,15 @@
 'use strict';
 
+// 2026-12-26：Claude 桌面端适配器的真实链路测试。经过 AcpClient 的版本协商与能力门控、
+// 经过 createSessionMirror 的历史/实时归约，不再只对着适配器发原始 JSON-RPC。
+// 2026-12-26：上一轮的 turn_duration 标记不污染下一轮。
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { AcpClient } = require('../src/acp-client.js');
+const { createSessionMirror } = require('../src/dsh-generation.js');
 const {
   createClaudeDesktopAdapter,
   discoverClaudeSessions,
@@ -12,161 +18,338 @@ const {
   peerMessage,
   parseClaudeTranscriptLine,
   transcriptPath,
+  isCrossSessionMessage,
 } = require('../src/vendor-adapters/claude-desktop.js');
 
-function createPeer(child) {
-  let buffer = '';
-  const queue = [];
-  const waiters = [];
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk;
-    let index = buffer.indexOf('\n');
-    while (index >= 0) {
-      const line = buffer.slice(0, index).trim();
-      buffer = buffer.slice(index + 1);
-      if (line) {
-        try { queue.push(JSON.parse(line)); } catch { /* 坏行忽略 */ }
-      }
-      index = buffer.indexOf('\n');
+const HOME = '/home/u';
+const SOCK = '/tmp/cc-socks/4321.sock';
+const SESSION = {
+  pid: 4321, sessionId: 'sess-1', cwd: '/repo', name: 'claude-peer',
+  messagingSocketPath: SOCK, status: 'idle',
+};
+const SESSION_FILE = `${HOME}/.claude/sessions/4321.json`;
+const SESSIONS_DIR = `${HOME}/.claude/sessions`;
+const TRANSCRIPT = `${HOME}/.claude/projects/-repo/sess-1.jsonl`;
+const KEY_HASH = crypto.createHash('sha256').update(SOCK).digest('hex');
+const KEY_FILE = `${SESSIONS_DIR}/4321.${KEY_HASH}.key`;
+
+function line(value) {
+  return `${JSON.stringify(value)}\n`;
+}
+
+function userRow(uuid, text) {
+  return { type: 'user', uuid, message: { role: 'user', content: text } };
+}
+
+function assistantRow(uuid, messageId, text) {
+  return {
+    type: 'assistant',
+    uuid,
+    message: {
+      id: messageId, role: 'assistant', content: [{ type: 'text', text }], stop_reason: 'end_turn',
+    },
+  };
+}
+
+function turnEnd() {
+  return { type: 'system', subtype: 'turn_duration', uuid: 'turn-end', sessionId: 'sess-1' };
+}
+
+function makeFs(files) {
+  const store = new Map(Object.entries(files).map(([file, content]) => [file, Buffer.from(content)]));
+  const mtimes = new Map([...store.keys()].map((file) => [file, 1000]));
+  const missing = (file) => Object.assign(new Error(`ENOENT ${file}`), { code: 'ENOENT' });
+  const namesIn = (dir) => {
+    const prefix = dir.endsWith('/') ? dir : `${dir}/`;
+    const names = new Set();
+    for (const file of store.keys()) {
+      if (!file.startsWith(prefix)) continue;
+      const rest = file.slice(prefix.length);
+      if (rest && !rest.includes('/')) names.add(rest);
     }
-    flush();
+    return [...names];
+  };
+  return {
+    store,
+    readdirSync(dir) {
+      if (dir === SESSIONS_DIR) return ['4321.json'];
+      return namesIn(dir);
+    },
+    readFileSync(file) {
+      if (!store.has(file)) throw missing(file);
+      return store.get(file).toString('utf8');
+    },
+    statSync(file) {
+      if (!store.has(file)) throw missing(file);
+      return { size: store.get(file).length, mtimeMs: mtimes.get(file) || 1000, isDirectory: () => false };
+    },
+    openSync(file) {
+      if (!store.has(file)) throw missing(file);
+      return { file };
+    },
+    readSync(fd, buffer, offset, length, position) {
+      const data = store.get(fd.file);
+      const count = Math.max(0, Math.min(length, data.length - position));
+      data.copy(buffer, offset, position, position + count);
+      return count;
+    },
+    closeSync() {},
+    realpathSync(value) { return value; },
+    append(file, text) {
+      const old = store.get(file) || Buffer.alloc(0);
+      store.set(file, Buffer.concat([old, Buffer.from(text)]));
+      mtimes.set(file, (mtimes.get(file) || 1000) + 1);
+    },
+    set(file, text) {
+      store.set(file, Buffer.from(text));
+      mtimes.set(file, (mtimes.get(file) || 1000) + 1);
+    },
+  };
+}
+
+function makeEnv({ transcript = '', receipt = 'delivered', onUser = null } = {}) {
+  const fsys = makeFs({
+    [SESSION_FILE]: JSON.stringify(SESSION),
+    [KEY_FILE]: JSON.stringify({ peerToken: 'peer-secret', procStart: 123, pidDomain: 'x' }),
+    [TRANSCRIPT]: transcript,
   });
-  function flush() {
-    for (let i = 0; i < waiters.length;) {
-      const waiter = waiters[i];
-      const found = queue.findIndex(waiter.predicate);
-      if (found < 0) { i += 1; continue; }
-      const [message] = queue.splice(found, 1);
-      waiters.splice(i, 1);
-      clearTimeout(waiter.timer);
-      waiter.resolve(message);
-    }
-  }
-  function wait(predicate, timeoutMs = 2000) {
-    const existing = queue.findIndex(predicate);
-    if (existing >= 0) return Promise.resolve(queue.splice(existing, 1)[0]);
-    return new Promise((resolve, reject) => {
-      const waiter = { predicate, resolve, timer: null };
-      waiter.timer = setTimeout(() => {
-        const at = waiters.indexOf(waiter);
-        if (at >= 0) waiters.splice(at, 1);
-        reject(new Error('等待适配器输出超时'));
-      }, timeoutMs);
-      waiters.push(waiter);
-    });
-  }
-  return { wait, send: (message) => child.stdin.write(`${JSON.stringify(message)}\n`) };
+  const frames = [];
+  let socket = null;
+  const netConnect = () => {
+    socket = new EventEmitter();
+    socket.write = (raw) => {
+      const message = JSON.parse(raw);
+      frames.push(message);
+      if (message.type !== 'user') return;
+      if (typeof onUser === 'function') onUser(message, fsys, socket);
+      if (receipt === 'delivered') {
+        setImmediate(() => socket.emit('data', line({
+          type: 'control', action: 'peer_message_status', status: 'delivered', orig_msg_id: message.msg_id,
+        })));
+      } else if (receipt === 'denied') {
+        setImmediate(() => socket.emit('data', line({
+          type: 'control', action: 'peer_message_status', status: 'denied', orig_msg_id: message.msg_id,
+        })));
+      } else if (receipt === 'close') {
+        setImmediate(() => socket.emit('close'));
+      }
+    };
+    socket.end = () => socket.emit('close');
+    socket.destroy = () => socket.emit('close');
+    setImmediate(() => socket.emit('connect'));
+    return socket;
+  };
+  return { fsys, frames, netConnect, get socket() { return socket; } };
 }
 
-function fixture() {
-  const sock = '/tmp/cc-socks/4321.sock';
-  const hash = crypto.createHash('sha256').update(sock).digest('hex');
-  const session = {
-    pid: 4321, sessionId: 'sess-1', cwd: '/repo', name: 'claude-peer',
-    messagingSocketPath: sock, status: 'idle',
-  };
-  const files = {
-    [`${sock}`]: 'socket',
-    [`/home/u/.claude/sessions/4321.json`]: JSON.stringify(session),
-    [`/home/u/.claude/sessions/4321.${hash}.key`]: 'peer-secret',
-    [`/home/u/.claude/projects/-repo/sess-1.jsonl`]: [
-      JSON.stringify({ type: 'user', message: { role: 'user', content: '你好' } }),
-      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }] } }),
-    ].join('\n') + '\n',
-  };
-  const fsys = {
-    readdirSync: (dir) => (dir === '/home/u/.claude/sessions' ? ['4321.json'] : []),
-    readFileSync: (file) => {
-      if (!(file in files)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      return files[file];
-    },
-    statSync: (file) => (file in files ? { size: Buffer.byteLength(String(files[file])) } : (() => { throw new Error('ENOENT'); })()),
-    openSync: (file) => ({ file, offset: 0 }),
-    readSync: (fd, buffer, _off, length, position) => {
-      const data = Buffer.from(String(files[fd.file]));
-      data.copy(buffer, 0, position, position + length);
-      return Math.min(length, data.length - position);
-    },
-    closeSync: () => {},
-    realpathSync: (p) => p,
-  };
-  return { session, files, fsys, sock };
+async function connectAdapter(env, options = {}) {
+  const adapter = createClaudeDesktopAdapter({
+    homeDir: HOME,
+    fs: env.fsys,
+    discover: () => discoverClaudeSessions({ fs: env.fsys, homeDir: HOME, pidAlive: () => true }),
+    netConnect: env.netConnect,
+    pollMs: 10,
+    quietMs: 5000,
+    turnTimeoutMs: 5000,
+    ...options,
+  });
+  const client = new AcpClient();
+  await client.connect({ command: 'claude-desktop', createProcess: () => adapter });
+  return { adapter, client };
 }
 
-test('跨会话消息帧与记录行解析', () => {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function textsOf(events, type) {
+  return events.filter((entry) => entry.type === type)
+    .flatMap((entry) => {
+      const data = entry.data || {};
+      const content = type === 'user/message'
+        ? data.content
+        : (data.message?.content || data.content || []);
+      return Array.isArray(content) ? content : [];
+    })
+    .filter((block) => block && block.type === 'text')
+    .map((block) => block.text);
+}
+
+test('跨会话消息帧、记录行解析与 peerToken（JSON 与旧纯文本）', () => {
   const frame = peerMessage('sess-1', '你好', { fromName: 'dsh' });
   assert.equal(frame.type, 'user');
   assert.match(frame.message.content, /from-name="dsh"/);
   assert.match(frame.message.content, /from-mode="prompting"/);
   assert.match(frame.message.content, /你好/);
-  assert.deepEqual(parseClaudeTranscriptLine(JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '收到' }] } })), {
-    role: 'assistant', text: '收到',
+  assert.equal(isCrossSessionMessage(frame.message.content), true);
+  assert.equal(isCrossSessionMessage('普通用户输入'), false);
+  assert.deepEqual(parseClaudeTranscriptLine(line(assistantRow('a1', 'msg_1', '收到'))), {
+    role: 'assistant', text: '收到', messageId: 'msg_1', uuid: 'a1', stopReason: 'end_turn',
   });
+  assert.deepEqual(parseClaudeTranscriptLine(line(turnEnd())), { turnEnd: true });
   assert.equal(parseClaudeTranscriptLine('{"foo":1}'), null);
-});
 
-test('发现在线会话并按套接字路径哈希读取 peer token', () => {
-  const { fsys, session, sock } = fixture();
-  const rows = discoverClaudeSessions({ fs: fsys, homeDir: '/home/u', pidAlive: () => true });
-  const { name: _name, ...expected } = session;
+  const env = makeEnv();
+  const rows = discoverClaudeSessions({ fs: env.fsys, homeDir: HOME, pidAlive: () => true });
+  const { name: _name, ...expected } = SESSION;
   assert.deepEqual(rows, [{ ...expected, title: 'claude-peer' }]);
-  assert.deepEqual(discoverClaudeSessions({ fs: fsys, homeDir: '/home/u', pidAlive: () => false }), []);
-  assert.equal(readPeerToken(session, { fs: fsys, sessionsDir: '/home/u/.claude/sessions' }), 'peer-secret');
-  assert.equal(readPeerToken({ ...session, messagingSocketPath: '' }), '');
-  assert.equal(transcriptPath(session, { homeDir: '/home/u' }), '/home/u/.claude/projects/-repo/sess-1.jsonl');
-  assert.ok(sock);
+  assert.deepEqual(discoverClaudeSessions({ fs: env.fsys, homeDir: HOME, pidAlive: () => false }), []);
+  assert.equal(readPeerToken(SESSION, { fs: env.fsys, sessionsDir: SESSIONS_DIR }), 'peer-secret');
+  env.fsys.set(KEY_FILE, 'legacy-plain-token\n');
+  assert.equal(readPeerToken(SESSION, { fs: env.fsys, sessionsDir: SESSIONS_DIR }), 'legacy-plain-token');
+  env.fsys.set(KEY_FILE, '{"procStart":1}');
+  assert.equal(readPeerToken(SESSION, { fs: env.fsys, sessionsDir: SESSIONS_DIR }), '');
+  assert.equal(readPeerToken({ ...SESSION, messagingSocketPath: '' }), '');
+  assert.equal(transcriptPath(SESSION, { homeDir: HOME }), TRANSCRIPT);
 });
 
-test('往收件箱套接字发送握手与消息帧', async () => {
-  const { fsys, session } = fixture();
-  const written = [];
-  const fakeClient = new EventEmitter();
-  fakeClient.write = (line) => written.push(line);
-  fakeClient.end = () => fakeClient.emit('close');
-  fakeClient.destroy = () => fakeClient.emit('close');
-  const result = await sendPeerMessage(session, '通道打通', {
-    fs: fsys,
-    sessionsDir: '/home/u/.claude/sessions',
-    netConnect: () => { setImmediate(() => fakeClient.emit('connect')); return fakeClient; },
+test('收件箱投递：回执成功、拒绝报错、连接关闭不能当成功', async () => {
+  const env = makeEnv();
+  const result = await sendPeerMessage(SESSION, '通道打通', {
+    fs: env.fsys,
+    sessionsDir: SESSIONS_DIR,
+    netConnect: env.netConnect,
+    receiptTimeoutMs: 50,
   });
   assert.match(result.msgId, /^dsh-/);
-  assert.equal(JSON.parse(written[0]).token, 'peer-secret');
-  assert.match(JSON.parse(written[1]).message.content, /通道打通/);
+  assert.equal(result.acknowledged, true);
+  assert.equal(env.frames[0].token, 'peer-secret');
+  assert.match(env.frames[1].message.content, /通道打通/);
+
+  const denied = makeEnv({ receipt: 'denied' });
+  await assert.rejects(sendPeerMessage(SESSION, '不行', {
+    fs: denied.fsys, sessionsDir: SESSIONS_DIR, netConnect: denied.netConnect, receiptTimeoutMs: 50,
+  }), /拒收/);
+
+  const closed = makeEnv({ receipt: 'close' });
+  await assert.rejects(sendPeerMessage(SESSION, '断线', {
+    fs: closed.fsys, sessionsDir: SESSIONS_DIR, netConnect: closed.netConnect, receiptTimeoutMs: 50,
+  }), /连接已关闭/);
+
+  const silent = makeEnv({ receipt: 'silent' });
+  const unacknowledged = await sendPeerMessage(SESSION, '旧版本', {
+    fs: silent.fsys, sessionsDir: SESSIONS_DIR, netConnect: silent.netConnect, receiptTimeoutMs: 30,
+  });
+  assert.equal(unacknowledged.acknowledged, false);
 });
 
-test('ACP 会话列表、历史回放与投递闭环', async () => {
-  const { fsys, session } = fixture();
-  const sent = [];
-  const fakeClient = new EventEmitter();
-  fakeClient.write = (line) => sent.push(line);
-  fakeClient.end = () => fakeClient.emit('close');
-  fakeClient.destroy = () => fakeClient.emit('close');
-  const adapter = createClaudeDesktopAdapter({
-    homeDir: '/home/u',
-    fs: fsys,
-    discover: () => discoverClaudeSessions({ fs: fsys, homeDir: '/home/u', pidAlive: () => true }),
-    netConnect: () => { setImmediate(() => fakeClient.emit('connect')); return fakeClient; },
+test('ACP v2：AcpClient 能列会话、恢复历史，App 发的消息能收到回复', async () => {
+  const initial = [
+    line(userRow('u1', '你好')),
+    line(assistantRow('a1', 'msg_1', '收到')),
+  ].join('');
+  const env = makeEnv({
+    transcript: initial,
+    onUser: (frame, fsys) => {
+      fsys.append(TRANSCRIPT, [
+        line(userRow('u2', frame.message.content)),
+        line(assistantRow('a2', 'msg_2', '继续的回答')),
+        line(turnEnd()),
+      ].join(''));
+    },
   });
-  const peer = createPeer(adapter);
+  const { client } = await connectAdapter(env);
+  assert.equal(client.protocolVersion, 2);
+  assert.equal(client.can('session/list'), true);
+  assert.equal(client.can('session/load'), true);
+  assert.equal(client.can('session/fork'), false);
 
-  peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
-  const init = await peer.wait((m) => m.id === 1);
-  assert.equal(init.result.agentCapabilities.loadSession, true);
+  const listed = await client.listSessions();
+  assert.deepEqual(listed.sessions, [{ sessionId: 'sess-1', title: 'claude-peer', cwd: '/repo' }]);
 
-  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/list', params: {} });
-  const list = await peer.wait((m) => m.id === 2);
-  assert.deepEqual(list.result.sessions, [{ sessionId: 'sess-1', title: 'claude-peer', cwd: '/repo' }]);
+  const mirror = createSessionMirror(client);
+  await mirror.load({ sessionId: 'sess-1' });
+  await sleep(50);
+  const history = await mirror.history({ sessionId: 'sess-1' });
+  assert.deepEqual(textsOf(history.result.value.events, 'user/message'), ['你好']);
+  assert.deepEqual(textsOf(history.result.value.events, 'assistant/message'), ['收到']);
 
-  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/load', params: { sessionId: 'sess-1' } });
-  await peer.wait((m) => m.id === 3);
-  const history = await peer.wait((m) => m.method === 'session/update' && m.params.update.sessionUpdate === 'agent_message');
-  assert.equal(history.params.update.content[0].text, '收到');
+  await mirror.prompt({ sessionId: 'sess-1', content: [{ type: 'text', text: '继续' }] });
+  await sleep(20);
+  const after = await mirror.history({ sessionId: 'sess-1' });
+  assert.deepEqual(textsOf(after.result.value.events, 'user/message'), ['你好', '继续']);
+  assert.deepEqual(textsOf(after.result.value.events, 'assistant/message'), ['收到', '继续的回答']);
+  mirror.dispose();
+  client.close();
+});
 
-  peer.send({ jsonrpc: '2.0', id: 4, method: 'session/prompt', params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: '继续' }] } });
-  const answered = await peer.wait((m) => m.id === 4);
-  assert.match(answered.result.messageId, /^dsh-/);
-  assert.equal(JSON.parse(sent[0]).token, 'peer-secret');
-  assert.match(JSON.parse(sent[1]).message.content, /继续/);
-  adapter.kill();
+test('半行和跨块 UTF-8 不丢；turn_duration 之前不提前收尾', async () => {
+  let env;
+  let assistantLine = line(assistantRow('a2', 'msg_2', '半行之后的回答'));
+  env = makeEnv({
+    transcript: [line(userRow('u1', '你好')), line(assistantRow('a1', 'msg_1', '收到')), line(turnEnd())].join(''),
+    onUser: (frame, fsys) => {
+      fsys.append(TRANSCRIPT, line(userRow('u2', frame.message.content)));
+      // 先写半行（不含换行），等轮询读到并挂在 pending 里；再补完。
+      fsys.append(TRANSCRIPT, assistantLine.slice(0, 12));
+      setTimeout(() => {
+        fsys.append(TRANSCRIPT, assistantLine.slice(12));
+        setTimeout(() => fsys.append(TRANSCRIPT, line(turnEnd())), 120);
+      }, 60);
+    },
+  });
+  const { client } = await connectAdapter(env);
+  const mirror = createSessionMirror(client);
+  await mirror.load({ sessionId: 'sess-1' });
+  await sleep(50);
+  let settled = false;
+  const prompt = mirror.prompt({ sessionId: 'sess-1', content: [{ type: 'text', text: '继续' }] })
+    .then((value) => { settled = true; return value; });
+  await sleep(40);
+  assert.equal(settled, false, '只来半行/只有增长时不能收尾');
+  await prompt;
+  await sleep(20);
+  const history = await mirror.history({ sessionId: 'sess-1' });
+  assert.deepEqual(textsOf(history.result.value.events, 'assistant/message'), ['收到', '半行之后的回答']);
+  mirror.dispose();
+  client.close();
+});
+
+test('上一轮的 turn_duration 不污染下一轮：没有 turnEnd 时仍能按静默收尾', async () => {
+  const env = makeEnv({
+    transcript: [line(userRow('u1', '你好')), line(assistantRow('a1', 'msg_1', '收到')), line(turnEnd())].join(''),
+    onUser: (frame, fsys) => {
+      fsys.append(TRANSCRIPT, [
+        line(userRow('u2', frame.message.content)),
+        line(assistantRow('a2', 'msg_2', '第二轮回答')),
+      ].join(''));
+    },
+  });
+  const { client } = await connectAdapter(env, { quietMs: 40, turnTimeoutMs: 1000 });
+  const mirror = createSessionMirror(client);
+  await mirror.load({ sessionId: 'sess-1' });
+  await sleep(30);
+  const started = Date.now();
+  const result = await mirror.prompt({ sessionId: 'sess-1', content: [{ type: 'text', text: '继续' }] });
+  const elapsed = Date.now() - started;
+  assert.equal(result.result.ok, true);
+  assert.ok(elapsed < 700, `应按静默收尾，不能等到超时 (${elapsed}ms)`);
+  const after = await mirror.history({ sessionId: 'sess-1' });
+  const ended = after.result.value.events.filter((entry) => entry.type === 'turn/end').at(-1);
+  assert.equal(ended.data.reason.kind, 'end_turn');
+  assert.ok(textsOf(after.result.value.events, 'assistant/message').includes('第二轮回答'));
+  mirror.dispose();
+  client.close();
+});
+
+test('非文本块明确报错；cancel 结束等待；session/new 不假装支持', async () => {
+  const env = makeEnv({
+    transcript: [line(userRow('u1', '你好')), line(assistantRow('a1', 'msg_1', '收到')), line(turnEnd())].join(''),
+  });
+  const { client } = await connectAdapter(env);
+  await assert.rejects(client.prompt('sess-1', [{ type: 'image', data: 'AAAA' }]));
+  await assert.rejects(client.newSession({ cwd: '/repo' }));
+
+  const mirror = createSessionMirror(client);
+  await mirror.load({ sessionId: 'sess-1' });
+  await sleep(50);
+  const pending = mirror.prompt({ sessionId: 'sess-1', content: [{ type: 'text', text: '长任务' }] });
+  await sleep(30);
+  await client.cancel('sess-1');
+  const result = await pending;
+  assert.equal(result.result.ok, true);
+  await tick();
+  const history = await mirror.history({ sessionId: 'sess-1' });
+  assert.ok(history.result.value.events.some((entry) => entry.type === 'turn/end' && entry.data?.reason?.kind === 'cancelled'));
+  mirror.dispose();
+  client.close();
 });

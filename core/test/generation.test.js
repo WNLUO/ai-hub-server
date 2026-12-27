@@ -1,5 +1,7 @@
 'use strict';
 
+// 2026-12-26：新代自检失败要清掉坏代，并把上一代重新装回来继续服务。
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -110,4 +112,79 @@ module.exports.create = (context) => {
 
   await manager.swap({ packageDir: pkgDir, entry: adapter, id: 'probe@2' });
   assert.equal(routes.get('/api/probe').id, 'probe@2');
+});
+
+test('换代先停旧代再装新代，避免新镜像恢复 seq 时旧镜像还在写', async (t) => {
+  const log = path.join(os.tmpdir(), `dsh-gen-order-${process.pid}-${Date.now()}.log`);
+  t.after(() => fs.rmSync(log, { force: true }));
+  const logCall = (label) => `require('node:fs').appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(`${label}\n`)});`;
+  const make = (label, version) => makePackage(t, `order-${label}`, {
+    version,
+    body: `module.exports.create = () => { ${logCall(`create-${label}`)} return {
+      version: ${JSON.stringify(version)},
+      health: async () => ({ ok: true }),
+      dispose: async () => { ${logCall(`dispose-${label}`)} },
+    }; };`,
+  });
+  const dirA = make('a', '1.0.0');
+  const dirB = make('b', '2.0.0');
+  const manager = new GenerationManager();
+  await manager.swap({ packageDir: dirA });
+  await manager.swap({ packageDir: dirB });
+  const lines = fs.readFileSync(log, 'utf8').trim().split('\n');
+  assert.ok(lines.indexOf('dispose-a') >= 0);
+  assert.ok(lines.indexOf('create-b') >= 0);
+  assert.ok(lines.indexOf('dispose-a') < lines.indexOf('create-b'), lines.join(', '));
+});
+
+test('并发 swap 串行执行，不会交叉装载', async () => {
+  const events = [];
+  const manager = new GenerationManager();
+  manager.prepare = async (spec, id) => {
+    events.push(`start:${spec.label}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    events.push(`end:${spec.label}`);
+    return {
+      id,
+      version: spec.version,
+      health: async () => ({ ok: true }),
+      dispose: async () => { events.push(`dispose:${spec.label}`); },
+    };
+  };
+  await Promise.all([
+    manager.swap({ label: 'a', id: 'a', version: '1' }),
+    manager.swap({ label: 'b', id: 'b', version: '2' }),
+  ]);
+  assert.deepEqual(events, ['start:a', 'end:a', 'dispose:a', 'start:b', 'end:b']);
+  assert.equal(manager.status().version, '2');
+  assert.equal(manager.status().swaps, 2);
+});
+
+test('新代自检失败：坏代被清掉，上一代重新装回来继续服务', async (t) => {
+  const markerA = path.join(os.tmpdir(), `dsh-gen-restore-a-${process.pid}-${Date.now()}`);
+  const dirA = makePackage(t, 'restore-a', {
+    version: '1.0.0',
+    body: cjsGeneration('1.0.0', 'v1', markerA),
+  });
+  t.after(() => fs.rmSync(markerA, { force: true }));
+  const markerB = path.join(os.tmpdir(), `dsh-gen-restore-b-${process.pid}-${Date.now()}`);
+  t.after(() => fs.rmSync(markerB, { force: true }));
+  const dirB = makePackage(t, 'restore-broken', {
+    version: '9.0.9',
+    body: `module.exports.create = () => ({
+      version: '9.0.9',
+      health: async () => ({ ok: false, error: '自检失败' }),
+      dispose: async () => { require('node:fs').writeFileSync(${JSON.stringify(markerB)}, 'done'); },
+    });`,
+  });
+
+  const manager = new GenerationManager();
+  await manager.swap({ packageDir: dirA });
+  assert.equal(manager.status().version, '1.0.0');
+  await assert.rejects(manager.swap({ packageDir: dirB }), /自检失败/);
+  assert.equal(manager.status().loaded, true);
+  assert.equal(manager.status().version, '1.0.0');
+  assert.equal(manager.status().failures, 1);
+  assert.equal(await manager.dispatch('ping'), 'v1:ping');
+  assert.equal(fs.readFileSync(markerB, 'utf8'), 'done', '自检失败的新代也要被 dispose');
 });

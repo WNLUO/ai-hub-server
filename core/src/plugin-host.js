@@ -3,7 +3,8 @@
 // 2026-12-18：桌面端插件宿主。把移动端插件整包装进桌面 core（最小 Cordis 上下文 +
 // webServer 适配），网络层（sidecar/隧道/总控）、控制面（/api/relay/*）与面板路由由插件
 // 自己装配，桌面端不再只挑移动 API 和配对两个函数。默认关闭，DSH_DESKTOP_PLUGIN_HOST=1
-// 才起；先只接管 /api/relay/*，移动 API 仍走现有分代适配层，避免改造期打断会话链路。
+// 才起；插件注册的非移动路由都交给它（含 /api/relay/* 与面板用的 /api/cloudflare/*），
+// 移动 API 仍走现有分代适配层，避免改造期打断会话链路。
 //
 // 依赖只从装好的插件包里解析：cordis 与插件同包安装，桌面端不多带一份。
 // 2026-12-23：宿主上下文补上目录浏览门面与工作区登记，让插件识别 browse 能力、不再落本地兜底。
@@ -12,7 +13,6 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 
-const RELAY_PREFIX = '/api/relay/';
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 function remoteIsLoopback(req) {
@@ -124,7 +124,10 @@ function createPluginHost({ packageDir, server, logger = console, services = {} 
   /** 命中就自己处理并返回 true；没命中交回调用方。 */
   function handle(req, res) {
     const pathname = String((req.url || '').split('?')[0]);
-    if (!pathname.startsWith(RELAY_PREFIX)) return false;
+    // 移动 API 仍归当前一代的适配层（它绑定着本代的配对状态与鉴权）；这里只接插件注册的
+    // 其它路由——relay 控制面、面板用的 /api/cloudflare/*、以及 SDK 等。原先只放行
+    // /api/relay/*，高级设置里的面板一调用别的 /api/* 就 404。
+    if (pathname === '/api/mobile/v1' || pathname.startsWith('/api/mobile/v1/')) return false;
     const route = routes.get(pathname);
     if (!route) return false;
     if (!allowed(route, req)) {

@@ -6,6 +6,7 @@
 // 同日补：state_update 的 background 列表另出一条 background_update，让 App 在 idle 轮次被
 // 内部收尾后仍能看到仍在跑的终端、工具调用与子 Agent；子 Agent 的 subagent_update 与子会话
 // 事件继续按各自 sessionId 原样归一，不编造子 Agent 不存在的能力。
+// 2026-12-26：idle 收尾清 lastMessageId，下一轮不带 id 的增量不再挂到上一轮的消息 id。
 
 const WHOLE_MESSAGE_TYPES = new Set(['user_message', 'agent_message', 'agent_thought']);
 const CHUNK_TO_WHOLE = {
@@ -170,7 +171,7 @@ function normalizeToolContentChunk(update, state) {
   return [toolCallOutput(stored)];
 }
 
-function normalizeStateUpdate(update) {
+function normalizeStateUpdate(update, state) {
   const out = { sessionUpdate: 'turn_state', state: update.state ?? 'unknown' };
   const raw = update.stopReason;
   if (raw && typeof raw === 'object') {
@@ -184,6 +185,9 @@ function normalizeStateUpdate(update) {
   }
   if (update.error != null) out.error = update.error;
   if (update.background != null) out.background = update.background;
+  // 一轮结束就丢掉“上一轮最后一条消息”的指针：下一轮不带 messageId 的增量必须新起一条，
+  // 不能再续到上一轮的 id 上（整条消息的 replace 会因此覆盖旧回复）。
+  if (update.state === 'idle' && state) state.lastMessageId.clear();
   // idle 的 turn_state 会被上层消费掉不转发；后台工作另出一条同形状的更新给 App。
   // 空数组也要发，让 App 能清掉上一轮的后台列表；非数组按协议不认，不产出事件。
   if (Array.isArray(update.background)) {
@@ -206,7 +210,7 @@ function normalizeV2Update(update, sessionId) {
   if (CHUNK_TO_WHOLE[type]) return normalizeMessageChunk(update, state);
   if (type === 'tool_call_update') return normalizeToolCallUpdate(update, state);
   if (type === 'tool_call_content_chunk') return normalizeToolContentChunk(update, state);
-  if (type === 'state_update') return normalizeStateUpdate(update);
+  if (type === 'state_update') return normalizeStateUpdate(update, state);
   if (type === 'usage_update') return normalizeUsageUpdate(update, state);
   if (TERMINAL_TYPES.has(type)) return [{ ...update, sessionUpdate: type }];
   if (PASS_THROUGH_TYPES.has(type)) return [{ ...update }];

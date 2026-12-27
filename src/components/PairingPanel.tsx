@@ -1,6 +1,9 @@
 // 已授权设备面板：设备列表与吊销，数据由调用方传 usePairing 进来。
 // 2026-12-17：去掉手机连接与二维码区块，只留设备；吊销后以回读结果为准。
-import { Fragment, useEffect, useState } from 'react';
+// 2026-12-25：加手动刷新；空态提示去配对卡出码，不再说「左侧」。
+// 2026-12-26：设备行补「有效期至」，和授权时间放在同一行元信息里，紧凑展示。
+// 2026-12-26：凭据库按设备吊销，去掉「只吊销某个 Agent」的假入口，文案与动作都只承诺整台设备。
+import { useEffect, useState } from 'react';
 import { CircleCheckFilled, CircleXFilled } from '@appica/icons-react';
 import {
   AlertDialog,
@@ -14,7 +17,7 @@ import {
 import { Button } from '@appica/ui-react/button';
 import { useToastManager } from '@appica/ui-react/toast';
 import type { usePairing } from '../hooks/usePairing';
-import { AgentAvatar } from './AgentAvatar';
+import type { PairDevice } from '../api/types';
 import { EmptyState } from './EmptyState';
 import { Section } from './Section';
 
@@ -45,11 +48,15 @@ function useNotifier() {
   };
 }
 
-export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
+export function AuthorizedDevicesSection({ pairing, devices: fallbackDevices }: {
+  pairing: PairingApi;
+  /** 轮询偶发失败时保留的上一次读数，别让设备列表整块消失。 */
+  devices?: PairDevice[];
+}) {
   const { status, revoke, revokingId } = pairing;
   const notify = useNotifier();
   const [pendingId, setPendingId] = useState<string | null>(null);
-  const devices = status.data?.devices ?? [];
+  const devices = status.data?.devices ?? fallbackDevices ?? [];
   const pending = pendingId ? devices.find((device) => device.deviceId === pendingId) ?? null : null;
 
   // 吊销完最后一台设备（或它已消失）时，弹窗自己关掉。
@@ -57,38 +64,50 @@ export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
     if (pendingId && !pending) setPendingId(null);
   }, [pendingId, pending]);
 
-  async function handleRevoke(agentId?: string) {
+  async function handleRevoke() {
     if (!pending) return;
     const label = [pending.model, pending.platform].filter(Boolean).join(' · ') || pending.name || pending.deviceId;
-    const agentName = agentId
-      ? (pending.agents ?? []).find((agent) => agent.id === agentId)?.name || agentId
-      : '';
     try {
-      const result = await revoke(pending.deviceId, agentId);
+      const result = await revoke(pending.deviceId);
       if (!result.ok) {
         notify('error', '吊销失败', result.error || '回读配对状态失败，请重试。');
         return;
       }
-      notify('ok', agentName ? `已吊销 ${label} 上的 ${agentName}` : `已吊销 ${label}`);
+      notify('ok', `已吊销 ${label}`);
     } catch (cause) {
       notify('error', '吊销失败', cause instanceof Error ? cause.message : '请稍后重试');
     }
   }
 
   return (
-    <Section title="已授权设备" actions={<span className="text-xs text-muted-foreground">{devices.length} 台</span>}>
-      {status.loading && !status.data ? (
+    <Section
+      title="已授权设备"
+      actions={
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">{devices.length} 台</span>
+          <Button variant="ghost" size="sm" onClick={() => void status.refresh()}>刷新</Button>
+        </div>
+      }
+    >
+      {status.loading && devices.length === 0 ? (
         <EmptyState title="正在读取设备列表…" />
-      ) : status.error ? (
+      ) : status.error && devices.length === 0 ? (
         <EmptyState
           title="读取设备列表失败"
           error={status.error}
           action={<Button variant="outline" size="sm" onClick={() => void status.refresh()}>重试</Button>}
         />
       ) : devices.length === 0 ? (
-        <EmptyState title="暂无已授权设备" />
+        <EmptyState
+          title="暂无已授权设备"
+          error="在配对卡里生成二维码，用手机 App 扫码后就会出现在这里。"
+        />
       ) : (
-        <ul className="divide-y divide-border">
+        <>
+          {status.error ? (
+            <p className="mb-2 text-xs text-error">刷新失败，显示的是上一次成功读数：{status.error}</p>
+          ) : null}
+          <ul className="divide-y divide-border">
           {devices.map((device) => (
             <li key={device.deviceId} className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
               <div className="min-w-0">
@@ -96,24 +115,11 @@ export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
                   <span className="truncate">{device.model || device.name || device.deviceId || '—'}</span>
                   <span className="shrink-0 text-muted-foreground/60" aria-hidden="true">·</span>
                   <span className="shrink-0">{device.platform || '—'}</span>
-                  <span className="shrink-0 text-muted-foreground/60" aria-hidden="true">·</span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {(device.agents ?? []).map((agent, index) => (
-                      <Fragment key={agent.id}>
-                        {index > 0 ? <span className="text-muted-foreground/60" aria-hidden="true">·</span> : null}
-                        <AgentAvatar
-                          seed={agent.id}
-                          name={agent.name || agent.id}
-                          icon={agent.icon}
-                          plain
-                          className="size-3 shrink-0"
-                        />
-                      </Fragment>
-                    ))}
-                  </span>
                 </p>
-                <p className="truncate text-xs text-muted-foreground">
-                  授权 {formatTime(device.authorizedAt)}
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                  <span>授权 {formatTime(device.authorizedAt)}</span>
+                  <span className="text-muted-foreground/60" aria-hidden="true">·</span>
+                  <span>有效期至 {formatTime(device.expiresAt)}</span>
                 </p>
               </div>
               <Button
@@ -126,7 +132,8 @@ export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
               </Button>
             </li>
           ))}
-        </ul>
+          </ul>
+        </>
       )}
 
       <AlertDialog open={Boolean(pending)} onOpenChange={(open) => { if (!open) setPendingId(null); }}>
@@ -137,36 +144,9 @@ export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
               <span className="block font-medium text-foreground">
                 {pending ? [pending.model, pending.platform].filter(Boolean).join(' · ') || pending.deviceId : ''}
               </span>
-              <span className="mt-1 block">可以只吊销某个 Agent，也可以吊销整台设备。</span>
+              <span className="mt-1 block">吊销后这台设备的配对凭据立即失效，需要重新扫码才能再连接。</span>
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <div className="mt-1 border-t border-border">
-            {(pending?.agents ?? []).map((agent) => (
-              <div key={agent.id} className="flex items-center justify-between gap-3 border-b border-border px-6 py-2.5 last:border-b-0">
-                <span className="flex min-w-0 items-center gap-2 text-sm">
-                  <AgentAvatar
-                    seed={agent.id}
-                    name={agent.name || agent.id}
-                    icon={agent.icon}
-                    plain
-                    className="size-4 shrink-0"
-                  />
-                  <span className="truncate">{agent.name || agent.id}</span>
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={Boolean(revokingId)}
-                  onClick={() => void handleRevoke(agent.id)}
-                >
-                  吊销
-                </Button>
-              </div>
-            ))}
-            {(pending?.agents ?? []).length === 0 ? (
-              <p className="px-6 py-2.5 text-sm text-muted-foreground">这台设备没有单独的 Agent 记录，只能整台吊销。</p>
-            ) : null}
-          </div>
           <AlertDialogFooter>
             <div className="flex w-full justify-center gap-2">
               <AlertDialogClose render={<Button variant="soft">取消</Button>} />
@@ -176,7 +156,7 @@ export function AuthorizedDevicesSection({ pairing }: { pairing: PairingApi }) {
                 focusableWhenDisabled
                 onClick={() => void handleRevoke()}
               >
-                吊销整台设备
+                吊销设备
               </Button>
             </div>
           </AlertDialogFooter>
