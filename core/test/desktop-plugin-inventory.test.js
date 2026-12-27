@@ -13,12 +13,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { createPluginInventory, createGatewayShim } = require('../src/desktop-plugin-inventory.js');
 const { createWorkspaceBridge } = require('../src/workspace-bridge.js');
-const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
 const { createApiProxy: createPluginApiProxy } = require(
-  path.join(pluginDir, 'lib/mobile/host-bridge.js'),
+  path.resolve(__dirname, '../../../dsh-mobile-plugin/lib/mobile/host-bridge.js'),
 );
 const { hostServesBrowse } = require(
-  path.join(pluginDir, 'lib/mobile/directory-browse.js'),
+  path.resolve(__dirname, '../../../dsh-mobile-plugin/lib/mobile/directory-browse.js'),
 );
 
 function tempRoot(t, label) {

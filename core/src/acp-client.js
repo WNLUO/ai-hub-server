@@ -17,6 +17,8 @@
 // 2026-12-26：connect 接受 windowsVerbatimArguments，供 Windows .cmd 包装后的命令透传。
 // 2026-12-27：补 session/archive 与 session/unarchive（Codex 桌面端原生归档），按适配器声明的
 // capabilities.session.archive 走同一套能力闸；未声明时抛错，由上层退回只写本地登记。
+// 2026-12-27：未连接时的错误补上 code=agent-not-connected，界面与手机据此区分「Agent 没启动」和别的故障。
+// 2026-12-27：补 project/list|create|update|delete|move，Codex 桌面端的工作区就是它自己的项目清单。
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -813,7 +815,7 @@ class AcpClient extends EventEmitter {
   }
 
   async #request(method, params = {}, options) {
-    if (!this.peer) throw new Error('ACP 客户端未连接或已关闭，无法发送请求');
+    if (!this.peer) throw this.#notConnected('请求');
     this.#assertCan(method);
     try {
       return await this.peer.send(method, params, options);
@@ -824,7 +826,7 @@ class AcpClient extends EventEmitter {
   }
 
   async #notify(method, params = {}) {
-    if (!this.peer) throw new Error('ACP 客户端未连接或已关闭，无法发送通知');
+    if (!this.peer) throw this.#notConnected('通知');
     this.#assertCan(method);
     try {
       return await this.peer.notify(method, params);
@@ -832,6 +834,13 @@ class AcpClient extends EventEmitter {
       const code = typeof error?.code === 'number' ? `（错误码 ${error.code}）` : '';
       throw new Error(`ACP 通知 ${method} 失败${code}`);
     }
+  }
+
+  /** 未连接是「这台电脑上的 Agent 还没启动」，不是协议故障；给调用方一个能认的 code。 */
+  #notConnected(kind) {
+    const error = new Error(`ACP 客户端未连接或已关闭，无法发送${kind}`);
+    error.code = 'agent-not-connected';
+    return error;
   }
 
   #rememberSession(sessionId, result) {
@@ -876,6 +885,44 @@ class AcpClient extends EventEmitter {
       ...project,
       paths: [...(project.paths || [])],
     }));
+  }
+
+  /**
+   * 向适配器要一份最新的项目清单。不支持项目清单的 Agent 返回 null ——
+   * 「不支持」与「一个项目都没有」必须能分开，后者意味着要把本地登记清空。
+   */
+  async listProjects() {
+    if (!this.can('project/list')) return null;
+    const result = await this.#request('project/list', {});
+    const rows = Array.isArray(result)
+      ? result
+      : (isObject(result) && Array.isArray(result.projects) ? result.projects : []);
+    this.#catalogProjects = rows
+      .filter((project) => isObject(project))
+      .map((project) => ({
+        ...project,
+        paths: Array.isArray(project.paths) ? [...project.paths] : [],
+      }));
+    return this.projects();
+  }
+
+  /** 新建 Codex 项目（即工作区）。能力闸由 #request 统一把守。 */
+  createProject(payload = {}) {
+    return this.#request('project/create', isObject(payload) ? payload : {});
+  }
+
+  updateProject(payload = {}) {
+    return this.#request('project/update', isObject(payload) ? payload : {});
+  }
+
+  deleteProject(projectId) {
+    const id = text(projectId);
+    if (!id) return Promise.reject(new Error('删除项目需要 projectId'));
+    return this.#request('project/delete', { projectId: id });
+  }
+
+  moveProject(payload = {}) {
+    return this.#request('project/move', isObject(payload) ? payload : {});
   }
 
   sessions(params = {}) {
@@ -1160,6 +1207,11 @@ class AcpClient extends EventEmitter {
       groups: groupsFrom(stored.configOptions),
       current: currentFrom(stored.configOptions),
     };
+  }
+
+  /** 会话列表回带的默认配置项（`session/list` 的 configOptions），新对话页读快速档开关用。 */
+  catalogConfigOptions() {
+    return Array.isArray(this.#catalogConfig?.configOptions) ? this.#catalogConfig.configOptions : [];
   }
 
   close() {

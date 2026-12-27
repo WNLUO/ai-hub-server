@@ -2,6 +2,7 @@
 
 // 2026-12-23：用途——workspace-bridge 守卫，覆盖原子改名/迁移与顺序、会话归属重启留存。
 // 2026-12-13：workspace-bridge 单测，只用临时目录 + 真 registry，t.after 只删自己建的目录。
+// 2026-12-27：补接上 Codex 项目同步后的写顺序与失败不落地守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createWorkspaceRegistry } = require('../src/desktop-workspace-registry.js');
 const { createWorkspaceBridge } = require('../src/workspace-bridge.js');
+const { createProjectSync } = require('../src/desktop-project-sync.js');
 
 function fixture(t, label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-workspace-bridge-${label}-`));
@@ -237,6 +239,108 @@ test('坏 registry 不崩：每个方法都给结构化信封', (t) => {
       else assert.equal(typeof envelope.result.error.code, 'string');
     }
   }
+});
+
+test('接上项目同步：新增/改名/删除/排序先落到宿主项目，再改本地登记；失败不落地', async (t) => {
+  const { dir, root, child, other, outside, registry } = fixture(t, 'projects');
+  const calls = [];
+  const projects = {
+    ensureProject: async (args) => {
+      calls.push(['ensure', args]);
+      return { id: 'p-new', name: 'Codex 侧名字', paths: [args.path] };
+    },
+    renameProject: async (args) => { calls.push(['rename', args]); },
+    deleteProject: async (args) => { calls.push(['delete', args]); },
+    moveProject: async (args) => { calls.push(['move', args]); },
+    changePath: async (args) => { calls.push(['changePath', args]); },
+  };
+  const bridge = createWorkspaceBridge({ registry, projects });
+
+  const created = value(await bridge.create({ path: child }));
+  assert.equal(created.created, true);
+  assert.equal(created.workspace.title, 'Codex 侧名字', '没有标题时沿用 Codex 项目的名字');
+  assert.deepEqual(calls[0][1].path, child);
+  const firstId = created.workspace.workspaceId;
+
+  const second = value(await bridge.create({ path: other, title: '另一个' }));
+  const secondId = second.workspace.workspaceId;
+  assert.equal(second.workspace.title, '另一个');
+
+  const renamed = value(await bridge.rename({ workspaceId: firstId, title: '改过名' }));
+  assert.equal(renamed.workspace.title, '改过名');
+  assert.deepEqual(calls.at(-1), ['rename', { path: child, title: '改过名' }]);
+
+  const ordered = value(await bridge.insertBefore({ workspaceId: secondId, beforeWorkspaceId: firstId }));
+  assert.ok(ordered.workspaceIds.indexOf(secondId) < ordered.workspaceIds.indexOf(firstId));
+  assert.deepEqual(calls.at(-1), ['move', { path: other, beforePath: child }]);
+
+  const moved = value(await bridge.move({ workspaceId: secondId, path: outside }));
+  assert.equal(moved.workspace.path, outside);
+  assert.deepEqual(calls.at(-1), ['changePath', { from: other, to: outside, title: '另一个' }]);
+
+  value(await bridge.delete({ workspaceId: firstId }));
+  assert.deepEqual(calls.at(-1), ['delete', { path: child }]);
+  assert.equal(registry.byId(firstId), null);
+  assert.ok(fs.existsSync(child), '删除只删项目与登记，不删目录');
+
+  const third = path.join(root, 'third');
+  fs.mkdirSync(third);
+  projects.ensureProject = async () => { throw new Error('Codex 没响应'); };
+  const failed = errorOf(await bridge.create({ path: third }));
+  assert.equal(failed.code, 'workspace-project-sync-failed');
+  assert.match(failed.message, /Codex 没响应/);
+  assert.equal(registry.list().items.some((item) => item.path === third), false);
+});
+
+test('Codex 项目删完后的列表同步先收走本地行，删除仍按成功返回', async (t) => {
+  const { child, registry } = fixture(t, 'projects-delete-race');
+  const row = registry.register({ path: child, title: '要删的' }).item;
+  const bridge = createWorkspaceBridge({
+    registry,
+    projects: {
+      deleteProject: async ({ path: target }) => {
+        assert.equal(target, child);
+        registry.unregister(row.workspaceId);
+      },
+    },
+  });
+  const removed = value(await bridge.delete({ workspaceId: row.workspaceId }));
+  assert.equal(removed.deleted, true);
+  assert.equal(registry.byId(row.workspaceId), null);
+});
+
+test('Codex 项目删失败时本地仍删掉并记待补删，下次清单对齐自动补删', async (t) => {
+  const { child, registry } = fixture(t, 'projects-delete-deferred');
+  const projects = {
+    ensureProject: async ({ path: target }) => ({ id: 'p1', name: '子项目', paths: [target] }),
+    deleteProject: async () => { throw new Error('Codex 还没连上'); },
+  };
+  const bridge = createWorkspaceBridge({ registry, projects });
+  const created = value(await bridge.create({ path: child }));
+  assert.equal(created.created, true);
+  const row = registry.list().items.find((item) => item.path === child);
+
+  const removed = value(await bridge.delete({ workspaceId: row.workspaceId }));
+  assert.equal(removed.deleted, true);
+  assert.equal(registry.byId(row.workspaceId), null, '手机侧先删掉，不能卡住');
+  assert.deepEqual(registry.pendingProjectDeletes(), [child]);
+
+  let projectList = [{ id: 'p1', name: '子项目', paths: [child] }];
+  const acp = {
+    can: (method) => method === 'project/list',
+    listProjects: async () => projectList.map((project) => ({ ...project, paths: [...project.paths] })),
+    deleteProject: async (id) => {
+      assert.equal(id, 'p1');
+      acp.deleted = true;
+      projectList = projectList.filter((project) => project.id !== id);
+      return {};
+    },
+  };
+  const sync = createProjectSync({ acp, registry });
+  await sync.sync();
+  assert.equal(acp.deleted, true, '下次同步要补删 Codex 项目');
+  assert.deepEqual(registry.pendingProjectDeletes(), []);
+  assert.equal(registry.list().items.some((item) => item.path === child), false);
 });
 
 test('rename / move 原子且不丢 sessionIds，迁移后旧 id 的会话归属跟着走', (t) => {

@@ -1,32 +1,30 @@
 // 2026-12-18：桌面端出包脚本。把前端、内置 Node/core/插件打成一个 .app，产出更新清单，
 // 2026-12-23：核心清单同时给出 npm 平台包备源，与 GitHub 核心包各自校验 sha256。
-// 再按渠道分发。签名与更新私钥都从环境变量取，不写仓库：
+// 签名与更新私钥都从环境变量取，不写仓库：
 //   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD  外壳更新签名
 //   APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD                    公证（可选）
-//   GITHUB_TOKEN 或已登录的 gh                                        GitHub release
-// 用法：DESKTOP_UPDATE_BASE_URL=https://… node scripts/release-desktop.mjs
-//       [--skip-build] [--github] [--latest-tag desktop-latest] [--out 目录]
+// 2026-12-27：本机脚本只负责单平台出包与验签，不再直接上传 release；正式发版走公开仓的
+// Desktop release 工作流（每核心版本一条 release，固定 tag 只放指针清单）。
+// 用法：DESKTOP_UPDATE_BASE_URL=https://… DESKTOP_CORE_BASE_URL=https://… \
+//       node scripts/release-desktop.mjs [--skip-build] [--out 目录]
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mergePlatforms } from './build-manifest.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(here, '..');
 const args = process.argv.slice(2);
 const skipBuild = args.includes('--skip-build');
-const github = args.includes('--github');
-const latestTagFlag = args.indexOf('--latest-tag');
-// 固定 tag：updater 要一个永远不变的地址，所以更新包与 latest.json 每次都覆盖到这里，
-// 版本目录留在各自的 desktop-v<版本> 里，旧版本更新包也不会被删。
-const latestTag = latestTagFlag >= 0 && args[latestTagFlag + 1] ? args[latestTagFlag + 1] : 'desktop-latest';
 // 发布仓和源码仓分开：源码仓是私有的，release 资产匿名下载不了，所以安装包与更新清单
 // 发到公开的发布仓（可用 DESKTOP_RELEASE_REPO 覆盖）。
 const releaseRepo = process.env.DESKTOP_RELEASE_REPO || 'WNLUO/ai-hub-server';
 const DEFAULT_UPDATE_BASE = `https://github.com/${releaseRepo}/releases/download/desktop-latest`;
+if (args.includes('--github') || args.includes('--latest-tag')) {
+  console.error('本机单平台脚本不再直接发布到 GitHub；正式发版走公开仓的 Desktop release 工作流。');
+  process.exit(2);
+}
 const outFlag = args.indexOf('--out');
 const outDir = outFlag >= 0 && args[outFlag + 1]
   ? path.resolve(args[outFlag + 1])
@@ -161,7 +159,10 @@ const coreName = `AI-HUB-Core-${coreVersion}-darwin-aarch64.tar.gz`;
 const corePath = path.join(outDir, coreName);
 run('tar', ['-czf', corePath, '-C', path.dirname(resourcesDir), '--exclude', 'resources/plugin/node_modules/.bin', 'resources']);
 const coreSha = sh('shasum', ['-a', '256', corePath]).split(/\s+/)[0];
-const coreUrl = `${baseUrl}/${coreName}`;
+const coreTag = `desktop-core-v${coreVersion}`;
+const coreBaseUrl = (process.env.DESKTOP_CORE_BASE_URL
+  || `https://github.com/${releaseRepo}/releases/download/${coreTag}`).replace(/\/+$/, '');
+const coreUrl = `${coreBaseUrl}/${coreName}`;
 const coreManifest = {
   version: coreVersion,
   desktopVersion: version,
@@ -177,49 +178,7 @@ const coreManifest = {
 const coreManifestPath = path.join(outDir, 'core.json');
 fs.writeFileSync(coreManifestPath, `${JSON.stringify(coreManifest, null, 2)}\n`);
 
-if (github) {
-  const tag = `desktop-v${version}`;
-  const repoArgs = releaseRepo ? ['-R', releaseRepo] : [];
-  run('gh', ['release', 'create', tag, zipPath, path.join(outDir, 'latest.json'),
-    path.join(outDir, tarName), path.join(outDir, sigName), corePath, coreManifestPath, ...repoArgs,
-    '--title', `AI-HUB Server ${version}`, '--notes', `桌面端 ${version}`]);
-  // 固定 tag 里只放更新要用的三件（tar.gz、sig、latest.json），git 版本的安装包留在版本 tag。
-  let hasLatestTag = false;
-  try {
-    sh('gh', ['release', 'view', latestTag, ...repoArgs]);
-    hasLatestTag = true;
-  } catch {
-    hasLatestTag = false;
-  }
-  if (!hasLatestTag) {
-    run('gh', ['release', 'create', latestTag, ...repoArgs,
-      '--title', 'desktop-latest', '--notes', `桌面端更新入口（固定 tag，内容随发版覆盖）`]);
-  }
-  // 固定 tag 里的外壳与核心清单都要合并其它平台，别让单平台发版把别的平台条目冲掉。
-  if (hasLatestTag) {
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-core-manifest-'));
-    try {
-      for (const [assetName, targetFile, incoming] of [
-        ['core.json', coreManifestPath, coreManifest],
-        ['latest.json', manifestPath, manifest],
-      ]) {
-        try {
-          sh('gh', ['release', 'download', latestTag, ...repoArgs, '-p', assetName, '-D', temp]);
-          const existing = JSON.parse(fs.readFileSync(path.join(temp, assetName), 'utf8'));
-          fs.writeFileSync(targetFile, `${JSON.stringify(mergePlatforms(existing, incoming), null, 2)}\n`);
-        } catch {
-          console.warn(`取不到旧的 ${assetName}，本次只写本平台的条目`);
-        }
-      }
-    } finally {
-      fs.rmSync(temp, { recursive: true, force: true });
-    }
-  }
-  run('gh', ['release', 'upload', latestTag, path.join(outDir, tarName), path.join(outDir, sigName),
-    path.join(outDir, 'latest.json'), corePath, coreManifestPath, '--clobber', ...repoArgs]);
-}
-
 console.log(`\n产物目录：${outDir}`);
 for (const file of fs.readdirSync(outDir)) console.log(`  ${file}`);
-console.log(`\nlatest.json 已指向 ${baseUrl}/latest.json（固定 tag ${latestTag}），tar.gz 与签名一并上传在那里。`);
-console.log('dmg / exe / AppImage 是安装包；镜像线路由发版工作流直接推送。');
+console.log(`\nlatest.json 按固定入口 ${baseUrl} 生成，core.json 按版本 release ${coreTag} 生成。`);
+console.log('本机脚本不再上传；正式发版请跑公开仓的 Desktop release 工作流。');

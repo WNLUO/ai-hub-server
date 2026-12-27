@@ -286,7 +286,7 @@ export function OnboardingPage({
             ) : null}
             {!statusError && status && status.enabled === false ? (
               <p className="text-center text-xs text-muted-foreground">
-                远程控制当前关闭，配对码无法生成；跳过引导后在高级设置里开启。
+                远程控制当前关闭，配对码无法生成；跳过引导后在「网络配置」里开启。
               </p>
             ) : null}
             {review ? (
@@ -313,7 +313,7 @@ export function OnboardingPage({
             ) : !routeReady ? (
               <div className="flex min-h-[180px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-6 text-center">
                 <p className="text-sm font-medium text-foreground">远程控制当前关闭</p>
-                <p className="text-xs leading-5 text-muted-foreground">跳过引导后在高级设置里开启远程控制，再回来生成二维码。</p>
+                <p className="text-xs leading-5 text-muted-foreground">跳过引导后在「网络配置」里开启远程控制，再回来生成二维码。</p>
                 <Button variant="soft" size="sm" onClick={() => setStep(2)}>回到上一步</Button>
               </div>
             ) : (

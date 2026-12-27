@@ -9,6 +9,7 @@
 // 元数据与 seq 水位；fork 不支持时改为明确失败（不再本地伪造）；已有本地历史的 v2 会话
 // 重启后 resume 一次并按 messageId 去重（v1 仍只在无本地历史时加载）。
 // 2026-12-26：v2 同文回声认领、同文重复发言不误合并、ACP 退出补轮次收尾与排队放行。
+// 2026-12-27：会话代理只把 agent-not-connected 翻成中文，其它异常照旧抛。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -722,6 +723,68 @@ test('selectModel 走 ACP setModel 并刷新视图；不支持时明确 host-una
   mirror2.dispose();
 });
 
+test('模型目录把 ACP 速度布尔行翻成开关，写入只认当前会话已有的配置项', async () => {
+  const acp = fakeAcp();
+  const originalConfigOptions = acp.configOptions;
+  acp.configOptions = (sessionId) => ({
+    ...originalConfigOptions(sessionId),
+    configOptions: [
+      { id: 'fastMode', name: '快速模式', category: 'speed', type: 'boolean', currentValue: false },
+    ],
+  });
+  const calls = [];
+  acp.can = (method) => method === 'session/set_config_option';
+  acp.setConfigOption = async (params) => { calls.push(params); return {}; };
+  const mirror = createSessionMirror(acp);
+
+  const models = (await mirror.models({ payload: { sessionId: 's1' } })).result.value;
+  assert.deepEqual(models.options, [{
+    id: 'fastMode',
+    title: '快速模式',
+    value: 'off',
+    choices: [],
+    kind: 'switch',
+  }]);
+  const wrote = await mirror.setModelOption({
+    payload: { sessionId: 's1', provider: 'p', optionId: 'fastMode', value: 'on' },
+  });
+  assert.equal(wrote.result.ok, true);
+  assert.deepEqual(calls, [{ sessionId: 's1', configId: 'fastMode', value: true }]);
+
+  const unknown = await mirror.setModelOption({
+    payload: { sessionId: 's1', optionId: 'nope', value: 'on' },
+  });
+  assert.equal(unknown.result.error.code, 'bad-request');
+  const badValue = await mirror.setModelOption({
+    payload: { sessionId: 's1', optionId: 'fastMode', value: 'yes' },
+  });
+  assert.equal(badValue.result.error.code, 'bad-request');
+  mirror.dispose();
+});
+
+test('新对话的空会话目录也带默认模型的开关行；新建会话可把快速模式带给 ACP', async () => {
+  const acp = fakeAcp();
+  acp.catalogConfigOptions = () => [
+    { id: 'fastMode', name: '快速模式', category: 'speed', type: 'boolean', currentValue: false },
+  ];
+  const creates = [];
+  acp.newSession = async (params) => { creates.push(params); return { sessionId: 's2' }; };
+  const mirror = createSessionMirror(acp);
+
+  const models = (await mirror.models({ payload: { sessionId: '' } })).result.value;
+  assert.deepEqual(models.options, [{
+    id: 'fastMode',
+    title: '快速模式',
+    value: 'off',
+    choices: [],
+    kind: 'switch',
+  }]);
+  const created = await mirror.create({ payload: { cwd: '/tmp/project', fastMode: true } });
+  assert.equal(created.result.ok, true);
+  assert.deepEqual(creates, [{ cwd: '/tmp/project', fastMode: true }]);
+  mirror.dispose();
+});
+
 test('projections 给出 title 之外的完整安全形状，四个动词都能经 apiProxy.sessions 调到', async () => {
   const acp = fakeAcp();
   acp.prompt = async (sessionId) => {
@@ -756,7 +819,7 @@ test('projections 给出 title 之外的完整安全形状，四个动词都能�
   assert.equal(empty.title, '');
 
   const proxy = createApiProxy(mirror, () => []);
-  for (const method of ['fork', 'search', 'selectModel', 'projections']) {
+  for (const method of ['fork', 'search', 'selectModel', 'setModelOption', 'projections']) {
     assert.equal(typeof proxy.sessions[method], 'function');
   }
   assert.equal((await proxy.sessions.projections({ request: { sessionId: 's1' } })).result.ok, true);
@@ -785,6 +848,24 @@ test('v2 整消息替换只落一条助手消息，idle 只收尾一次，替换
 
   const reopened = createHistoryStore({ dir });
   assert.equal(reopened.read('s2').events.find((item) => item.type === 'assistant/message').data.message.content[0].text, '完整回答');
+});
+
+test('Agent 没连上时手机拿到的是能照着做的中文，其它异常照旧抛', async () => {
+  const disconnected = new Error('ACP 客户端未连接或已关闭，无法发送请求');
+  disconnected.code = 'agent-not-connected';
+  const sessions = {
+    create: async () => { throw disconnected; },
+    list: async () => { throw new Error('boom'); },
+  };
+  const proxy = createApiProxy(sessions, () => []);
+
+  const envelope = await proxy.sessions.create({ request: {} });
+  assert.equal(envelope.result.ok, false);
+  assert.equal(envelope.result.error.code, 'agent-not-connected');
+  assert.match(envelope.result.error.message, /这台电脑上的 Agent 还没启动/);
+
+  // 别的故障不能被折成同一条「没启动」，否则真问题会被这句话盖掉。
+  await assert.rejects(() => proxy.sessions.list({}), /boom/);
 });
 
 test('apiProxy.respond 能把手机的提问答案交给交互中间层', async () => {

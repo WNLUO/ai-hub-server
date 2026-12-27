@@ -5,6 +5,8 @@
 // 2026-12-12：桌面端工作区登记。登记只由本机配置口调用，手机请求只能经
 // apiProxy.workspace.list 读清单；这里不建登记目录、不往登记目录写文件，
 // 只把状态原子落到 configPath。归档/置顶集合参与 revision，但不混进 items。
+// 2026-12-27：项目清单对齐（reconcileProjects）——Codex 桌面端的项目是权威清单，增/改/删/排序
+// 一次落盘，保留本地会话归属；多目录项目把全部根路径带进 directories。
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,6 +40,9 @@ function copyItem(item) {
     path: item.path,
     title: item.title,
     sessionIds: [...item.sessionIds],
+    ...(Array.isArray(item.directories) && item.directories.length > 1
+      ? { directories: [...item.directories] }
+      : {}),
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
   };
@@ -54,6 +59,7 @@ function emptyState() {
     workspaceOrder: [],
     archivedSessionIds: [],
     pinnedSessionIds: [],
+    pendingProjectDeletes: [],
   };
 }
 
@@ -95,11 +101,15 @@ function loadState(configPath) {
       usedSessions.add(sessionId);
       return true;
     });
+    const directories = uniqueStrings(row.directories)
+      .filter((dir) => path.isAbsolute(dir))
+      .map((dir) => path.resolve(dir));
     workspaces.push({
       workspaceId: id,
       path: target,
       title: typeof row.title === 'string' && row.title.trim() ? row.title.trim() : (path.basename(target) || target),
       sessionIds,
+      ...(directories.length > 1 ? { directories } : {}),
       createdAt: Number.isFinite(row.createdAt) ? row.createdAt : 0,
       updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
     });
@@ -117,6 +127,9 @@ function loadState(configPath) {
     workspaceOrder,
     archivedSessionIds: uniqueStrings(data.archivedSessionIds),
     pinnedSessionIds: uniqueStrings(data.pinnedSessionIds),
+    pendingProjectDeletes: uniqueStrings(data.pendingProjectDeletes)
+      .filter((dir) => path.isAbsolute(dir))
+      .map((dir) => path.resolve(dir)),
   };
 }
 
@@ -143,6 +156,22 @@ function normalizeForRegister(input) {
   }
   if (!stat.isDirectory()) return { error: `路径不是目录: ${target}` };
   return { value: target };
+}
+
+/** 项目清单里的根路径只做绝对路径归一，不要求此刻存在（外接盘没挂上也要留在清单里）。 */
+function projectRoot(input) {
+  if (typeof input !== 'string' || input === '') return '';
+  if (input.includes('\0') || !path.isAbsolute(input)) return '';
+  if (input.split(/[\\/]+/).includes('..')) return '';
+  return path.resolve(input);
+}
+
+function isDirectory(target) {
+  try {
+    return fs.statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
@@ -175,6 +204,10 @@ function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
     if (normalized.error) return { error: normalized.error };
     const target = normalized.value;
     if (state.workspaces.some((item) => item.path === target)) return { duplicate: true, path: target };
+    // 用户重新添加这个目录：撤销之前留下的待补删，别让下一次清单对齐又把它藏起来。
+    if (state.pendingProjectDeletes.includes(target)) {
+      state.pendingProjectDeletes = state.pendingProjectDeletes.filter((dir) => dir !== target);
+    }
     const now = Date.now();
     const item = {
       workspaceId: workspaceIdOf(target),
@@ -319,6 +352,119 @@ function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
     return { ok: true, workspaceIds: [...next] };
   }
 
+  /**
+   * 用宿主报上来的项目清单对齐本地登记。
+   *
+   * 只在宿主明确支持项目清单时调用：这里的「不在清单里」就是删除，不能拿空数组当
+   * 「没取到」——调用方负责在取不到时直接抛错、不要进来。登记里由手机手动加、但宿主
+   * 项目里还没有的条目会被移除；写路径会先把它建成宿主项目再登记（见 project-sync）。
+   */
+  function reconcileProjects(projects) {
+    const previous = new Map(state.workspaces.map((item) => [item.path, item]));
+    const pendingBefore = [...state.pendingProjectDeletes];
+    const hidden = new Set(pendingBefore);
+    const seenProjectPaths = new Set();
+    const now = Date.now();
+    const added = [];
+    const updated = [];
+    const next = [];
+    const seen = new Set();
+    for (const project of Array.isArray(projects) ? projects : []) {
+      if (!project || typeof project !== 'object') continue;
+      const rawPaths = Array.isArray(project.paths)
+        ? project.paths
+        : (Array.isArray(project.roots)
+          ? project.roots.map((root) => (root && typeof root === 'object' ? root.path : root))
+          : []);
+      const directories = [];
+      for (const raw of rawPaths) {
+        const resolved = projectRoot(raw);
+        if (resolved && !directories.includes(resolved)) directories.push(resolved);
+      }
+      if (!directories.length) continue;
+      for (const dir of directories) seenProjectPaths.add(dir);
+      // 用户已经删过、但 Codex 还没补删的项目先别放回列表；补删成功后由项目清单自然消失。
+      if (directories.some((dir) => hidden.has(dir))) continue;
+      // 项目换过主目录/根顺序时，只要还有一条根落在旧登记上就复用旧行，避免 workspaceId 漂移。
+      const existing = directories.map((dir) => previous.get(dir)).find(Boolean) || null;
+      const primary = existing ? existing.path : directories.find(isDirectory);
+      if (!primary || seen.has(primary)) continue;
+      seen.add(primary);
+      const orderedDirectories = [primary, ...directories.filter((dir) => dir !== primary)];
+      const title = typeof project.name === 'string' && project.name.trim()
+        ? project.name.trim()
+        : (path.basename(primary) || primary);
+      const nextDirectories = orderedDirectories.length > 1 ? orderedDirectories : undefined;
+      if (!existing) {
+        const item = {
+          workspaceId: workspaceIdOf(primary),
+          path: primary,
+          title,
+          sessionIds: [],
+          ...(nextDirectories ? { directories: nextDirectories } : {}),
+          createdAt: now,
+          updatedAt: now,
+        };
+        added.push(item.workspaceId);
+        next.push(item);
+        continue;
+      }
+      previous.delete(existing.path);
+      const changedTitle = existing.title !== title;
+      const changedDirectories = JSON.stringify(existing.directories || []) !== JSON.stringify(nextDirectories || []);
+      if (changedTitle || changedDirectories) {
+        const item = {
+          ...existing,
+          title,
+          ...(nextDirectories ? { directories: nextDirectories } : {}),
+          updatedAt: now,
+        };
+        if (!nextDirectories) delete item.directories;
+        updated.push(existing.workspaceId);
+        next.push(item);
+        continue;
+      }
+      next.push(existing);
+    }
+    const removed = [...previous.values()].map((item) => item.workspaceId);
+    // 项目已经从 Codex 消失（补删成功，或在桌面端删掉了）：待补删记录也该清了。
+    state.pendingProjectDeletes = state.pendingProjectDeletes.filter((dir) => seenProjectPaths.has(dir));
+    const nextOrder = next.map((item) => item.workspaceId);
+    const changed = added.length > 0 || updated.length > 0 || removed.length > 0
+      || JSON.stringify(pendingBefore) !== JSON.stringify(state.pendingProjectDeletes)
+      || nextOrder.length !== state.workspaceOrder.length
+      || nextOrder.some((id, index) => state.workspaceOrder[index] !== id);
+    if (!changed) return { ok: true, changed: false, added, updated, removed };
+    state.workspaces = next;
+    state.workspaceOrder = nextOrder;
+    persist();
+    return { ok: true, changed: true, added, updated, removed };
+  }
+
+  /** 记下「本地已删、Codex 项目还没删掉」的目录；下一次清单对齐时补删。 */
+  function deferProjectDelete(input) {
+    const target = projectRoot(input);
+    if (!target) return failure('bad-request', 'path 必须是非空绝对路径');
+    if (state.pendingProjectDeletes.includes(target)) return { ok: true, path: target, added: false };
+    state.pendingProjectDeletes.push(target);
+    persist();
+    return { ok: true, path: target, added: true };
+  }
+
+  function clearProjectDelete(input) {
+    const target = projectRoot(input);
+    if (!target) return failure('bad-request', 'path 必须是非空绝对路径');
+    const index = state.pendingProjectDeletes.indexOf(target);
+    if (index < 0) return { ok: true, path: target, cleared: false };
+    state.pendingProjectDeletes.splice(index, 1);
+    persist();
+    return { ok: true, path: target, cleared: true };
+  }
+
+  function pendingProjectDeletes() {
+    return [...state.pendingProjectDeletes];
+  }
+
   function changeSessionFlag(kind, sessionId, present) {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') {
       return failure('bad-request', 'sessionId 必须是非空字符串');
@@ -361,6 +507,10 @@ function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
     unregister,
     update,
     setWorkspaceOrder,
+    reconcileProjects,
+    deferProjectDelete,
+    clearProjectDelete,
+    pendingProjectDeletes,
     workspaceOrder: () => [...state.workspaceOrder],
     archiveSession: (sessionId) => changeSessionFlag('archived', sessionId, true),
     unarchiveSession: (sessionId) => changeSessionFlag('archived', sessionId, false),

@@ -11,23 +11,20 @@
 // 2026-12-25：外壳不再自更新；界面随核心静默换代自动刷新，不再弹窗要求重启桌面端。
 // 2026-12-26：审计收口：配对按钮只认同一份可配对集合；设备提示轮询；配对变化后重取 Agent 列表；
 // 首次读设备列表就标记引导已看过；桌面应用未运行共享服务时禁用配对。
+// 2026-12-27：控制台 Agent 列表只列本机真装的条目（与引导页同一套识别），注册表里没装的
+// 不再混进来；「设备可用」只标当前真正激活的那一个；配对后补读列表让徽标跟着换。
+// 2026-12-27：网络配置（原「高级设置」）从页尾移到页头正下方，配网时不用滚到底。
+// 2026-12-27：页尾补 Codex 桌面端「手动打开时自动接上」开关。
+// 2026-12-27：已配对但 Agent 没连上时，页头出状态卡 + 一键启动（以前只有手机上看到 500）。
+// 2026-12-27：删掉页尾「Agent 列表」整区：选 Agent 只在「添加设备」的下拉和首装引导里做，
+// 两边共用 usePairingQr；原来列表里的扫描按钮挪到配对卡的选择行，自定义预设删除入口随之去掉。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertDialog,
-  AlertDialogClose,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@appica/ui-react/alert-dialog';
-import { Badge } from '@appica/ui-react/badge';
 import { Button } from '@appica/ui-react/button';
 import { useToastManager } from '@appica/ui-react/toast';
 import { AddPhoneCard } from '../components/AddPhoneCard';
-import { AgentAvatar } from '../components/AgentAvatar';
+import { AgentNotRunningCard } from '../components/AgentNotRunningCard';
 import { AppHeader } from '../components/AppHeader';
+import { CodexDesktopCard } from '../components/CodexDesktopCard';
 import { EmptyState } from '../components/EmptyState';
 import { HostNoticeCard } from '../components/HostNoticeCard';
 import { OnboardingPage } from '../components/OnboardingPage';
@@ -38,14 +35,13 @@ import { SettingsSection } from '../components/SettingsSection';
 import { StartupCard } from '../components/StartupCard';
 import { VersionCard } from '../components/VersionCard';
 import { useAgents, type PresetRow } from '../hooks/useAgents';
+import { useAgentStatus } from '../hooks/useAgentStatus';
 import { usePairing } from '../hooks/usePairing';
 import { usePairingQr } from '../hooks/usePairingQr';
 import { api } from '../api/client';
 import { endpoints } from '../api/endpoints';
 import { isOnboardingDone, markOnboardingDone } from '../lib/onboarding';
 import type { HostNotice } from '../api/types';
-
-const SOURCE_LABEL: Record<string, string> = { builtin: '内置', custom: '自定义', registry: '注册表', installed: '本机' };
 
 function messageOf(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : '操作失败，请稍后重试';
@@ -67,12 +63,6 @@ function isPairable(preset: PresetRow): boolean {
   return preset.installed !== false && preset.running !== false;
 }
 
-function pairHint(preset: PresetRow): string | undefined {
-  if (preset.installed === false) return '本机没有找到这个 Agent，先安装再配对';
-  if (preset.running === false) return '先打开对应的桌面端，共享服务起来后再配对';
-  return undefined;
-}
-
 /** 可配对列表只留本机真装且共享服务就绪的条目，同一可执行文件只出现一条。 */
 function pairableOf(rows: PresetRow[]): PresetRow[] {
   const seenCommands = new Set<string>();
@@ -87,88 +77,16 @@ function pairableOf(rows: PresetRow[]): PresetRow[] {
   return kept.sort((a, b) => Number(b.id === 'codex-desktop') - Number(a.id === 'codex-desktop'));
 }
 
-function RemovePresetDialog({ preset, onConfirm }: { preset: PresetRow; onConfirm: (item: PresetRow) => Promise<void> }) {
-  const [open, setOpen] = useState(false);
-  const [pending, setPending] = useState(false);
-  return (
-    <AlertDialog open={open} onOpenChange={(next) => { if (!pending) setOpen(next); }}>
-      <AlertDialogTrigger render={<Button variant="outline" size="sm">删除</Button>} />
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>删除预设「{preset.name}」？</AlertDialogTitle>
-          <AlertDialogDescription>自定义预设会从本机配置中移除，删除后不可恢复。</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogClose disabled={pending} render={<Button variant="soft">取消</Button>} />
-          <Button
-            variant="destructive"
-            disabled={pending}
-            onClick={() => {
-              setPending(true);
-              void onConfirm(preset).finally(() => { setPending(false); setOpen(false); });
-            }}
-          >
-            {pending ? '删除中…' : '确认删除'}
-          </Button>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  );
-}
-
-type RowProps = {
-  preset: PresetRow;
-  onPair: () => void;
-  onRemove: (item: PresetRow) => Promise<void>;
-  pairDisabled?: boolean;
-  pairTitle?: string;
-};
-
-function AgentRow({ preset, onPair, onRemove, pairDisabled = false, pairTitle }: RowProps) {
-  const desktopApp = Boolean(preset.vendor && preset.vendor.endsWith('-desktop'));
-  const state = desktopApp
-    ? (preset.running === false ? '桌面应用未运行' : '桌面应用')
-    : preset.command
-      ? (preset.installed ? '命令可用' : '未安装')
-      : '未就绪';
-  const meta = [
-    preset.version ? `版本 ${preset.version}` : null,
-    preset.source ? (SOURCE_LABEL[preset.source] || preset.source) : null,
-    state,
-  ].filter(Boolean).join(' · ');
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-      <div className="flex min-w-0 items-center gap-3">
-        <AgentAvatar seed={preset.id} name={preset.name} icon={preset.icon} plain className="size-9 shrink-0" />
-        <div className="min-w-0">
-          <p className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-medium text-foreground" title={preset.name}>{preset.name}</span>
-            {preset.connectedToApp && !pairDisabled ? <Badge variant="soft" size="xs">设备可用</Badge> : null}
-          </p>
-          <p className="truncate text-xs text-muted-foreground">{meta}</p>
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        {preset.source === 'custom' ? <RemovePresetDialog preset={preset} onConfirm={onRemove} /> : null}
-        <Button size="sm" onClick={onPair} disabled={pairDisabled} title={pairTitle}>
-          配对
-        </Button>
-      </div>
-    </div>
-  );
-}
-
 export function AgentsPage() {
-  const { list, scan, remove } = useAgents();
+  const { list, scan } = useAgents();
+  const agentStatus = useAgentStatus();
   const pairing = usePairing();
   const pairingQr = usePairingQr();
   const toast = useToastManager();
   const [scanning, setScanning] = useState(false);
   const [notice, setNotice] = useState<HostNotice | null>(null);
   const [noticeBusy, setNoticeBusy] = useState(false);
-  const [query, setQuery] = useState('');
-  const [installedOnly, setInstalledOnly] = useState(false);
+  const [agentStarting, setAgentStarting] = useState(false);
   const [heroAgentId, setHeroAgentId] = useState('');
   const [addPhoneOpen, setAddPhoneOpen] = useState(false);
   const [onboardingDone, setOnboardingDone] = useState(() => isOnboardingDone());
@@ -192,6 +110,29 @@ export function AgentsPage() {
   const resetPairing = pairingQr.reset;
   const refreshPairing = pairing.status.refresh;
   const refreshAgents = list.refresh;
+  const refreshAgentStatus = agentStatus.refresh;
+
+  // 手机靠这台电脑上的 Agent 干活：断开时先在这儿说清楚，按上次选的预设一键连回来。
+  const startLastAgent = useCallback(async () => {
+    const id = agentStatus.data?.lastAgentId;
+    if (!id) return;
+    setAgentStarting(true);
+    try {
+      await api.post(endpoints.agentPresetActivate, { id });
+      const readBack = await agentStatus.refreshChecked();
+      void refreshAgents();
+      if (readBack.ok) {
+        toast.add({ title: 'Agent 已启动', description: '手机现在可以接着用了' });
+      }
+    } finally {
+      setAgentStarting(false);
+    }
+  }, [agentStatus, refreshAgents, toast]);
+
+  // 激活会换掉当前跑的 Agent，接入徽标也跟着换行：这次配对结束就补读一次列表。
+  function startPairingAndRefresh(id: string) {
+    void startPairing(id).then(() => { void refreshAgents(); });
+  }
 
   // 选中的 Agent 消失或还没选时，落回第一个可配对的条目。
   useEffect(() => {
@@ -286,6 +227,11 @@ export function AgentsPage() {
     if (pairingQr.qr) void refreshNotice();
   }, [pairingQr.qr, refreshNotice]);
 
+  // 二维码出来也说明刚激活过 Agent：状态卡要跟着消失，别停在「手机连不上」。
+  useEffect(() => {
+    if (pairingQr.qr) void refreshAgentStatus();
+  }, [pairingQr.qr, refreshAgentStatus]);
+
   async function handleScan() {
     setScanning(true);
     try {
@@ -295,30 +241,18 @@ export function AgentsPage() {
         return;
       }
       const rows = result.data?.presets ?? result.data?.agents ?? [];
-      const count = pairableOf(rows).length;
+      const installed = rows.filter((row) => row.installed !== false).length;
+      const pairable = pairableOf(rows).length;
       toast.add({
         title: '扫描完成',
         description: result.warning
-          ? `本机找到 ${count} 个可用的 Agent；ACP 注册表暂时读不到，沿用上次结果`
-          : `本机找到 ${count} 个可用的 Agent`,
+          ? `本机已装 ${installed} 个 Agent（其中 ${pairable} 个可直接配对）；ACP 注册表暂时读不到，沿用上次结果`
+          : `本机已装 ${installed} 个 Agent（其中 ${pairable} 个可直接配对）`,
       });
     } catch (cause) {
       toast.add({ title: '扫描失败', description: messageOf(cause), priority: 'high' });
     } finally {
       setScanning(false);
-    }
-  }
-
-  async function handleRemove(preset: PresetRow) {
-    try {
-      const result = await remove(preset.id);
-      if (!result.ok) {
-        toast.add({ title: '删除失败', description: result.error || '请稍后重试', priority: 'high' });
-        return;
-      }
-      toast.add({ title: '预设已删除', description: `“${preset.name}” 已从列表移除` });
-    } catch (cause) {
-      toast.add({ title: '删除失败', description: messageOf(cause), priority: 'high' });
     }
   }
 
@@ -338,17 +272,6 @@ export function AgentsPage() {
     }
   }, [notice]);
 
-  function pairWith(preset: PresetRow) {
-    if (!pairableIds.has(preset.id)) return;
-    setHeroAgentId(preset.id);
-    setAddPhoneOpen(true);
-    void startPairing(preset.id);
-    // 日常形态里的配对卡在折叠区，等展开后的节点挂上再滚过去。
-    window.setTimeout(() => {
-      document.getElementById('pairing-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 0);
-  }
-
   function changeAgent(id: string) {
     setHeroAgentId(id);
     resetPairing();
@@ -356,16 +279,8 @@ export function AgentsPage() {
 
   function startSelected() {
     const agent = pairableAgents.find((item) => item.id === heroAgentId) ?? pairableAgents[0] ?? null;
-    if (agent) void startPairing(agent.id);
+    if (agent) startPairingAndRefresh(agent.id);
   }
-
-  const needle = query.trim().toLowerCase();
-  const filteredPresets = useMemo(() => presets.filter((preset) => {
-    if (installedOnly && preset.installed === false) return false;
-    if (!needle) return true;
-    return [preset.name, preset.id, preset.command, preset.description, preset.version]
-      .some((value) => String(value || '').toLowerCase().includes(needle));
-  }), [installedOnly, needle, presets]);
 
   const pairingCardProps = {
     agents: pairableAgents,
@@ -432,6 +347,12 @@ export function AgentsPage() {
     <div className="flex flex-col gap-5">
       <AppHeader />
 
+      {deviceCount > 0 && agentStatus.data && !agentStatus.data.connected ? (
+        <AgentNotRunningCard status={agentStatus.data} busy={agentStarting} onStart={startLastAgent} />
+      ) : null}
+
+      <SettingsSection />
+
       {pairing.status.error && !pairingData ? (
         <Section title="配对状态读取失败">
           <EmptyState
@@ -468,90 +389,9 @@ export function AgentsPage() {
         </AddPhoneCard>
       )}
 
-      <Section
-        title="Agent 列表"
-        actions={
-          <Button variant="ghost" size="sm" disabled={scanning} onClick={() => void handleScan()}>
-            {scanning ? '扫描中…' : '扫描 Agent'}
-          </Button>
-        }
-      >
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索 Agent 名称、命令或版本"
-            aria-label="搜索 Agent"
-            className="h-9 min-w-[12rem] flex-1 rounded-md border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          />
-          <Button
-            variant={installedOnly ? 'soft' : 'ghost'}
-            size="sm"
-            aria-pressed={installedOnly}
-            onClick={() => setInstalledOnly((value) => !value)}
-          >
-            {installedOnly ? '显示全部' : '只看已安装'}
-          </Button>
-          <span className="ms-auto text-xs text-muted-foreground">
-            {filteredPresets.length} / {presets.length}
-          </span>
-        </div>
-
-        {list.loading ? (
-          <p className="py-8 text-center text-sm text-muted-foreground">正在读取 Agent 预设…</p>
-        ) : list.error ? (
-          <EmptyState
-            title="预设读取失败"
-            error={list.error}
-            action={<Button variant="soft" size="sm" onClick={() => void list.refresh()}>重试</Button>}
-          />
-        ) : presets.length === 0 ? (
-          <EmptyState
-            title="本机还没有可用的 Agent"
-            error="先扫描本机已安装的 Agent，或在本机装一个再回来。"
-            action={
-              <Button variant="soft" size="sm" disabled={scanning} onClick={() => void handleScan()}>
-                {scanning ? '扫描中…' : '扫描 Agent'}
-              </Button>
-            }
-          />
-        ) : filteredPresets.length === 0 ? (
-          <EmptyState
-            title="没有匹配的 Agent"
-            action={
-              <Button
-                variant="soft"
-                size="sm"
-                onClick={() => { setQuery(''); setInstalledOnly(false); }}
-              >
-                清除筛选
-              </Button>
-            }
-          />
-        ) : (
-          <div className="divide-y divide-border border-t border-border">
-            {filteredPresets.map((preset) => {
-              const pairable = pairableIds.has(preset.id);
-              return (
-                <AgentRow
-                  key={preset.id}
-                  preset={preset}
-                  onPair={() => pairWith(preset)}
-                  onRemove={handleRemove}
-                  pairDisabled={!pairable}
-                  pairTitle={pairable ? undefined : pairHint(preset) ?? '同一命令已经有一个可配对的 Agent，用那一条配对'}
-                />
-              );
-            })}
-          </div>
-        )}
-      </Section>
-
       {/* 自启与配对无关；0 台设备时也要能先设好，不能等配完才露出来。 */}
       <StartupCard />
-
-      <SettingsSection />
+      <CodexDesktopCard />
     </div>
   );
 }

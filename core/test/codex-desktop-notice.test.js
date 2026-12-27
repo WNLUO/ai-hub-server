@@ -102,7 +102,16 @@ function waitFor(predicate, timeoutMs = 1500) {
  * 假 execFile 维护一份进程状态：pgrep / ps / osascript / pkill / tasklist / taskkill 都只读写这份状态。
  * 断言的是调用序列，不会碰真实进程。
  */
-function createDesktopHarness(t, { platform = 'darwin', running = false, url = '', found = true, launchDesktop = null } = {}) {
+function createDesktopHarness(t, {
+  platform = 'darwin',
+  running = false,
+  url = '',
+  found = true,
+  launchDesktop = null,
+  autoReconnect = null,
+  autoReconnectIntervalMs = null,
+  autoReconnectCooldownMs = null,
+} = {}) {
   const dir = tempDir(t);
   const state = { running, url, pid: 7777 };
   const appPath = platform === 'win32' ? 'C:\\OpenAI\\Codex\\ChatGPT.exe' : APP_PATH;
@@ -179,6 +188,9 @@ function createDesktopHarness(t, { platform = 'darwin', running = false, url = '
     homeDir: dir,
     dataDir: dir,
     launchDesktop,
+    ...(autoReconnect ? { autoReconnect } : {}),
+    ...(autoReconnectIntervalMs ? { autoReconnectIntervalMs } : {}),
+    ...(autoReconnectCooldownMs ? { autoReconnectCooldownMs } : {}),
   });
   t.after(() => adapter.kill());
   return {
@@ -442,4 +454,50 @@ test('适配器关闭后不再给提示，也不再执行打开/重启动作', a
     (error) => error.code === 'NOTICE_UNAVAILABLE',
   );
   assert.equal(spawnCalls.length, 0);
+});
+
+test('自动接上开关关闭时不轮询、不自动重启', async (t) => {
+  const harness = createDesktopHarness(t, {
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => false,
+    autoReconnectIntervalMs: 20,
+  });
+  await connectPeer(harness.peer, harness.backend);
+  const before = harness.execCalls.length;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(harness.execCalls.length, before, '开关关着时连进程状态都不查');
+  assert.equal(harness.spawnCalls.filter((call) => call.command === '/usr/bin/open').length, 0);
+  assert.equal(harness.state.url, 'ws://127.0.0.1:9999');
+});
+
+test('自动接上开关打开后，手动打开的 Codex 会被带本次地址重开一次', async (t) => {
+  const harness = createDesktopHarness(t, {
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => true,
+    autoReconnectIntervalMs: 20,
+  });
+  await connectPeer(harness.peer, harness.backend);
+  await waitFor(() => harness.state.url === APP_URL, 2000);
+  const opened = () => harness.spawnCalls.filter((call) => call.command === '/usr/bin/open').length;
+  assert.equal(opened(), 1);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(opened(), 1, '接上之后不再重复重开');
+});
+
+test('自动重开连续三次不成就不再反复折腾', async (t) => {
+  let attempts = 0;
+  const harness = createDesktopHarness(t, {
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => true,
+    autoReconnectIntervalMs: 10,
+    autoReconnectCooldownMs: 5,
+    launchDesktop: async () => { attempts += 1; },
+  });
+  await connectPeer(harness.peer, harness.backend);
+  await waitFor(() => attempts >= 3, 2000);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(attempts, 3);
 });

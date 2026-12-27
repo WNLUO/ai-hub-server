@@ -2,8 +2,9 @@
 // 手机路径不在本表：配置面绝不调用 /api/mobile/v1/*。
 // 2026-12-20：新增设备提示的读取与动作两条本机路由。
 // 2026-12-26：新增桌面状态与更新检查路由；配对二维码也收进表内，去掉状态条与更新渠道的旧路由。
-
-const encoded = (value: string) => encodeURIComponent(value);
+// 2026-12-27：新增 Codex 桌面端「手动打开时自动接上」开关的写入路由。
+// 2026-12-27：新增 Agent 连接状态路由，给「手机连不上」状态卡与一键启动用。
+// 2026-12-27：Agent 列表撤掉后自定义预设删除入口也没了，去掉 agentPresetRemove 与唯一用到它的 encoded。
 
 export const endpoints = {
   pairingStatus: '/api/pairing/status',
@@ -15,13 +16,14 @@ export const endpoints = {
   agentPresets: '/api/agent-presets',
   agentCatalogRefresh: '/api/agent-catalog/refresh',
   agentPresetActivate: '/api/agent-presets/activate',
-  agentPresetRemove: (id: string) => `/api/agent-presets/${encoded(id)}/remove`,
+  agentStatus: '/api/agent/status',
 
   hostNotice: '/api/host-notice',
   hostNoticeAction: '/api/host-notice/action',
 
   desktopStatus: '/api/desktop/status',
   desktopAutostart: '/api/desktop/autostart',
+  desktopCodex: '/api/desktop/codex-desktop',
 
   updateAuto: '/api/update/auto',
   updateCheck: '/api/update/check',

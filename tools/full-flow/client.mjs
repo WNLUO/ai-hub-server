@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const e2ee = require(path.join(path.dirname(require.resolve('dsh-mobile-plugin/package.json')), 'lib/shared/e2ee.js'));
+const e2ee = require('../../../dsh-mobile-plugin/lib/shared/e2ee.js');
 
 const API = '/api/mobile/v1';
 

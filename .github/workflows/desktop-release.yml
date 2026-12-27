@@ -1,4 +1,6 @@
 # 桌面端发版：在本仓跑（标准跑者免费且不限时长），源码、安装包与更新清单都在本仓。
+# 2026-12-27：发版结构改为「每核心版本一条 release；固定渠道 tag 只放指针清单与外壳安装包」。
+# 本文件随 dsh-desktop 源码同步到公开仓 WNLUO/ai-hub-server 的 .github/workflows/。
 # 手动触发：Actions → Desktop release → Run workflow。
 #
 # 需要的 Secrets：
@@ -190,40 +192,169 @@ jobs:
     if: inputs.publish && inputs.only == ''
     needs: build
     runs-on: ubuntu-latest
+    # beta 与 stable 可以同时构建，但发布必须排队：版本 release 与渠道指针不能交叉改。
+    concurrency:
+      group: desktop-release-publish
+      cancel-in-progress: false
     env:
       TAG: ${{ inputs.channel == 'beta' && 'desktop-beta' || 'desktop-latest' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
+      - name: 读取本次核心版本
+        id: core
+        run: |
+          set -euo pipefail
+          CORE_VERSION="$(node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = "artifacts";
+            for (const name of fs.readdirSync(root)) {
+              const file = path.join(root, name, "meta.json");
+              if (!fs.existsSync(file)) continue;
+              const meta = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (meta.core && meta.core.version) { process.stdout.write(String(meta.core.version)); break; }
+            }
+          ')"
+          if [ -z "$CORE_VERSION" ]; then
+            echo '没有找到核心版本（artifacts/*/meta.json 里缺 core.version）' >&2
+            exit 1
+          fi
+          echo "version=$CORE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=desktop-core-v$CORE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "本次核心 $CORE_VERSION，外壳 ${{ inputs.version }}，渠道 ${{ inputs.channel }}"
+
       - name: 合成更新清单
+        env:
+          CORE_TAG: ${{ steps.core.outputs.tag }}
         run: |
           node scripts/build-manifest.mjs \
             --dir artifacts --version "${{ inputs.version }}" \
             --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG" \
+            --core-base-url "https://github.com/${{ github.repository }}/releases/download/$CORE_TAG" \
             --out artifacts/latest.json
 
-      - name: 建 release 并上传
+      - name: 发布核心版本
         env:
-          GH_TOKEN: ${{ github.token }}
+          CORE_TAG: ${{ steps.core.outputs.tag }}
+          CORE_VERSION: ${{ steps.core.outputs.version }}
         run: |
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server $TAG" --notes "桌面端更新入口（内容随发版覆盖）"
-          if [ "${{ inputs.mode }}" = "core" ]; then
-            # 只发完整核心包与新 core.json；固定外壳安装包与 latest.json 原样留着。
-            gh release upload "$TAG" artifacts/core.json \
-              $(find artifacts -name 'AI-HUB-Core-*.tar.gz' -print) \
-              -R "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          if gh release view "$CORE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 同版本不可覆盖：已有 release 为准。构建字节不同时把已留档的包换回来，
+            # 否则镜像会推新包配旧清单，sha256 对不上。
+            gh release download "$CORE_TAG" -R "$GITHUB_REPOSITORY" -p core.json -D "$RUNNER_TEMP" --clobber
+            gh release view "$CORE_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' \
+              > "$RUNNER_TEMP/core-assets.txt"
+            node -e '
+              const fs = require("fs");
+              const next = JSON.parse(fs.readFileSync("artifacts/core.json", "utf8"));
+              const old = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/core.json", "utf8"));
+              const assets = new Set(fs.readFileSync(process.env.RUNNER_TEMP + "/core-assets.txt", "utf8").split(/\r?\n/).filter(Boolean));
+              for (const [target, entry] of Object.entries(old.platforms || {})) {
+                const name = decodeURIComponent(String(entry.url || "").split("/").pop() || "");
+                if (!name || !assets.has(name)) {
+                  console.error("核心版本 " + old.version + " 的 release 缺少 " + target + " 的核心包（" + (name || "地址为空") + "）；请删掉残缺 release 后重跑。");
+                  process.exit(1);
+                }
+              }
+              const shape = (m) => ({
+                version: m.version,
+                platforms: Object.fromEntries(Object.entries(m.platforms || {}).map(([k, v]) => [k, {
+                  url: v.url,
+                  sha256: v.sha256,
+                  sources: (v.sources || []).map((s) => ({ url: s.url, sha256: s.sha256 })),
+                }])),
+              });
+              const keys = (m) => Object.keys(m.platforms || {}).sort().join(",");
+              if (old.version !== next.version || keys(old) !== keys(next)) {
+                console.error("核心版本 " + next.version + " 与已有 release 的版本或平台集合对不上；拒绝续发。");
+                process.exit(1);
+              }
+              if (JSON.stringify(shape(next)) !== JSON.stringify(shape(old))) {
+                fs.writeFileSync(process.env.RUNNER_TEMP + "/reuse-existing", "1");
+                console.warn("::warning::核心版本 " + next.version + " 本次构建与已有 release 字节不同；按不可变规则沿用已有 release，要换内容请抬核心版本。");
+              }
+            '
+            if [ -f "$RUNNER_TEMP/reuse-existing" ]; then
+              mkdir -p "$RUNNER_TEMP/existing-core"
+              gh release download "$CORE_TAG" -R "$GITHUB_REPOSITORY" \
+                -p 'AI-HUB-Core-*.tar.gz' -D "$RUNNER_TEMP/existing-core" --clobber
+              for meta in artifacts/*/meta.json; do
+                [ -f "$meta" ] || continue
+                dir="$(dirname "$meta")"
+                CORE_NAME="$(node -e '
+                  const fs = require("fs");
+                  const meta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                  process.stdout.write(String((meta.core && meta.core.name) || ""));
+                ' "$meta")"
+                if [ -z "$CORE_NAME" ] || [ ! -f "$RUNNER_TEMP/existing-core/$CORE_NAME" ]; then
+                  echo "已有核心版本 $CORE_VERSION 缺少 ${CORE_NAME:-未知核心包}，拒绝续发" >&2
+                  exit 1
+                fi
+                cp "$RUNNER_TEMP/existing-core/$CORE_NAME" "$dir/$CORE_NAME"
+              done
+              if grep -Fxq 'checksums.txt' "$RUNNER_TEMP/core-assets.txt"; then
+                gh release download "$CORE_TAG" -R "$GITHUB_REPOSITORY" -p checksums.txt \
+                  -D "$RUNNER_TEMP/existing-core" --clobber
+                cp "$RUNNER_TEMP/existing-core/checksums.txt" artifacts/checksums.txt
+              else
+                rm -f artifacts/checksums.txt
+              fi
+            fi
+            cp "$RUNNER_TEMP/core.json" artifacts/core.json
+            if [ "$(gh release view "$CORE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = "true" ]; then
+              gh release edit "$CORE_TAG" -R "$GITHUB_REPOSITORY" --draft=false
+            fi
+            echo "核心版本 $CORE_VERSION 已存在，沿用已有 release。"
           else
-            find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber
-            # 固定 tag 只留当前一版：历史安装包已在版本 tag 留档，留在此处只会让每次发版堆出几 GB。
-            find artifacts -type f ! -name 'meta.json' -printf '%f\n' | sort -u > "$RUNNER_TEMP/keep.txt"
+            mapfile -t CORE_FILES < <(find artifacts -name 'AI-HUB-Core-*.tar.gz' -print | sort)
+            if [ "${#CORE_FILES[@]}" -eq 0 ]; then
+              echo '没有找到任何核心包，拒绝发布空版本' >&2
+              exit 1
+            fi
+            EXTRA=()
+            if [ -f artifacts/checksums.txt ]; then EXTRA+=(artifacts/checksums.txt); fi
+            gh release create "$CORE_TAG" artifacts/core.json "${CORE_FILES[@]}" "${EXTRA[@]}" \
+              -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+              --title "AI-HUB Server 核心 $CORE_VERSION" \
+              --notes "桌面端核心 $CORE_VERSION（外壳 ${{ inputs.version }}，${{ inputs.channel }} 渠道）。安装包始终在 desktop-latest。"
+            gh release edit "$CORE_TAG" -R "$GITHUB_REPOSITORY" --draft=false
+            echo "已发布核心版本 $CORE_VERSION"
+          fi
+
+      - name: 更新渠道入口
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server $TAG" --notes "桌面端更新入口（固定 tag，只放指针清单与外壳安装包）"
+          if [ "${{ inputs.mode }}" = "core" ]; then
+            # 核心包已按版本留档；固定 tag 只更新指针，顺手清掉以前堆在这里的旧核心包。
+            gh release upload "$TAG" artifacts/core.json -R "$GITHUB_REPOSITORY" --clobber
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
+              | while IFS=$'\t' read -r id name; do
+                  case "$name" in
+                    AI-HUB-Core-*.tar.gz) gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null ;;
+                  esac
+                done
+          else
+            # 外壳模式：安装包、latest.json 与校验和留在固定 tag；核心包只在版本 release 留档。
+            find artifacts -type f ! -name 'meta.json' ! -name 'core.json' ! -name 'AI-HUB-Core-*.tar.gz' -print0 \
+              | xargs -0 gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" artifacts/core.json -R "$GITHUB_REPOSITORY" --clobber
+            find artifacts -type f ! -name 'meta.json' ! -name 'core.json' ! -name 'AI-HUB-Core-*.tar.gz' -printf '%f\n' \
+              | sort -u > "$RUNNER_TEMP/keep.txt"
+            echo 'core.json' >> "$RUNNER_TEMP/keep.txt"
+            sort -u -o "$RUNNER_TEMP/keep.txt" "$RUNNER_TEMP/keep.txt"
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
               | while IFS=$'\t' read -r id name; do
                   grep -Fxq "$name" "$RUNNER_TEMP/keep.txt" || gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
                 done
+            # 外壳安装包按外壳版本留档（沿用旧行为）。
             gh release view "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
               gh release create "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --title "AI-HUB Server ${{ inputs.version }}" --notes "桌面端 ${{ inputs.version }}"
             find artifacts -type f ! -name 'meta.json' -print0 | xargs -0 gh release upload "desktop-v${{ inputs.version }}" -R "$GITHUB_REPOSITORY" --clobber

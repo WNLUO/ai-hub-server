@@ -163,7 +163,7 @@ fn show_main(handle: &tauri::AppHandle) {
     }
 }
 
-/// 高级设置：先亮出窗口，再让前端切到设置页并触发它自己的展开逻辑。
+/// 网络配置：先亮出窗口，再让前端切到设置页并触发它自己的展开逻辑。
 fn open_settings(handle: &tauri::AppHandle) {
     show_main(handle);
     if let Some(window) = handle.get_webview_window("main") {
@@ -202,7 +202,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let open_window =
         MenuItem::with_id(app, "tray-show-window", "打开主窗口", true, None::<&str>)?;
     let settings =
-        MenuItem::with_id(app, "tray-open-settings", "高级设置…", true, None::<&str>)?;
+        MenuItem::with_id(app, "tray-open-settings", "网络配置…", true, None::<&str>)?;
     let open_data =
         MenuItem::with_id(app, "tray-open-data", "打开数据目录", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
@@ -234,7 +234,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 /// 中文菜单：macOS 上默认菜单是英文的，且没有「设置…」和打开数据目录的入口。
 fn build_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     let about = PredefinedMenuItem::about(app, Some("关于 AI-HUB Server"), None)?;
-    let settings = MenuItem::with_id(app, "open-settings", "高级设置…", true, Some("CmdOrCtrl+,"))?;
+    let settings = MenuItem::with_id(app, "open-settings", "网络配置…", true, Some("CmdOrCtrl+,"))?;
     let show_window =
         MenuItem::with_id(app, "show-window", "显示主窗口", true, Some("CmdOrCtrl+0"))?;
     let open_data =

@@ -4,8 +4,10 @@
 // 桌面端按它自动更新核心，不再从 npm 查版或执行 npm 装包。
 // 2026-12-23：平台项带 sources 数组时列出 GitHub 主源与 npm 备源，各自校验 sha256。
 // 2026-12-25：支持只收核心包（没有外壳更新包时只生成 core.json，不动 latest.json）。
+// 2026-12-27：外壳清单与核心清单可以各用各的基址：外壳指固定渠道 tag，核心指本次版本 release。
 // 用法：node scripts/build-manifest.mjs --dir artifacts --version 0.1.0 \
-//        --base-url https://github.com/<repo>/releases/download/desktop-latest --out latest.json
+//        --base-url https://github.com/<repo>/releases/download/desktop-latest \
+//        --core-base-url https://github.com/<repo>/releases/download/desktop-core-v0.5.301 --out latest.json
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,9 +19,11 @@ function arg(name, fallback) {
 }
 
 /** 每项：平台键必须是真的会装这个系统的键，写错了那一类用户永远收不到更新。 */
-export function buildManifest({ artifactsDir, version, baseUrl, notes = '', date = new Date().toISOString() }) {
+export function buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl = '', notes = '', date = new Date().toISOString() }) {
   const base = String(baseUrl || '').replace(/\/+$/, '')
   if (!base) throw new Error('缺少 base-url：更新包地址要指到发布仓的固定 tag')
+  const coreBase = String(coreBaseUrl || base).replace(/\/+$/, '')
+  if (!coreBase) throw new Error('缺少 core-base-url：核心包地址要指到对应版本的 release')
   if (!fs.existsSync(artifactsDir)) throw new Error(`产物目录不存在：${artifactsDir}`)
 
   const platforms = {}
@@ -55,7 +59,7 @@ export function buildManifest({ artifactsDir, version, baseUrl, notes = '', date
       }
       coreVersion = meta.core.version
       const sources = [{
-        url: `${base}/${encodeURIComponent(meta.core.name)}`,
+        url: `${coreBase}/${encodeURIComponent(meta.core.name)}`,
         sha256: String(meta.core.sha256).toLowerCase(),
       }]
       const npm = meta.core.npm
@@ -99,14 +103,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const artifactsDir = path.resolve(arg('dir', 'artifacts'))
   const version = arg('version', '')
   const baseUrl = arg('base-url', '')
+  const coreBaseUrl = arg('core-base-url', '')
   const out = path.resolve(arg('out', path.join(artifactsDir, 'latest.json')))
   const notesFile = arg('notes-file', '')
   if (!version) {
-    console.error('用法：node scripts/build-manifest.mjs --dir artifacts --version 0.1.0 --base-url <基址> --out latest.json')
+    console.error('用法：node scripts/build-manifest.mjs --dir artifacts --version 0.1.0 --base-url <外壳基址> [--core-base-url <核心基址>] --out latest.json')
     process.exit(2)
   }
   const notes = notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, 'utf8').trim() : ''
-  const { manifest, coreManifest, checksums } = buildManifest({ artifactsDir, version, baseUrl, notes })
+  const { manifest, coreManifest, checksums } = buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl, notes })
   if (manifest) fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`)
   if (coreManifest) fs.writeFileSync(path.join(path.dirname(out), 'core.json'), `${JSON.stringify(coreManifest, null, 2)}\n`)
   if (checksums) fs.writeFileSync(path.join(path.dirname(out), 'checksums.txt'), checksums)

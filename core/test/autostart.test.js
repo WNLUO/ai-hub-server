@@ -3,6 +3,7 @@
 // 2026-12-26：登录自启的定向测试。HOME 与数据目录逐条用临时目录替换，命令执行器全部是
 // 记录调用的假体，不跑真实 launchctl / reg，也不碰用户主目录。顺带覆盖 /api/desktop/*
 // 的契约和 /api/health 的 pairing 真读数。
+// 2026-12-27：桌面状态多了 codexDesktop 读数，这里注入假体并把断言补齐（不再依赖本机真实设置）。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -284,7 +285,11 @@ test('/api/desktop/status 与 /api/desktop/autostart 按契约转发，参数不
       return { ok: true, error: '' };
     },
   };
-  const base = await startServer(t, { autostart });
+  const codexDesktop = {
+    status: () => ({ supported: true, platform: 'darwin', autoReconnect: false }),
+    set: (patch) => ({ supported: true, platform: 'darwin', autoReconnect: false, ...patch }),
+  };
+  const base = await startServer(t, { autostart, codexDesktop });
 
   const status = await call(base, 'GET', '/api/desktop/status');
   assert.equal(status.status, 200);
@@ -294,6 +299,7 @@ test('/api/desktop/status 与 /api/desktop/autostart 按契约转发，参数不
     platform: process.platform,
     appPath: '/Applications/AI-HUB Server.app',
     autostart: { supported: true, enabled: false, startHidden: false, error: '' },
+    codexDesktop: { supported: true, platform: 'darwin', autoReconnect: false },
     pluginHost: null,
   });
 

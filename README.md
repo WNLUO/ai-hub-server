@@ -1,12 +1,12 @@
 # AI-HUB Server
 
-<!-- 2026-12-25：独立公开仓，源码、安装包与更新清单都在本仓。 -->
+<!-- 2026-12-27：独立公开仓，源码、安装包与更新清单都在本仓；每个核心版本一条 release。 -->
 
 > 独立的社区项目，与深度求索不存在隶属、合作、授权或背书关系。
 
 ## 下载安装
 
-六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包在 [本仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server/releases/tag/desktop-latest)，选对应系统的安装包下载即可；历史版本见 [全部 Releases](https://github.com/WNLUO/ai-hub-server/releases)。装一次之后外壳永久常驻，后续发版由核心静默换代，不弹窗、不重装、不重启。
+六个平台（macOS Intel / Apple 芯片、Windows x64 / arm64、Linux x64 / arm64）的安装包始终在 [本仓的 desktop-latest](https://github.com/WNLUO/ai-hub-server/releases/tag/desktop-latest)（0.1.16 外壳），选对应系统的安装包下载即可；后续每个核心版本在 [全部 Releases](https://github.com/WNLUO/ai-hub-server/releases) 里各有一条 `desktop-core-v…` 记录。装一次之后外壳永久常驻，后续发版由核心静默换代，不弹窗、不重装、不重启。
 
 ## 这是什么
 
@@ -24,13 +24,15 @@
 ```sh
 pnpm install --frozen-lockfile
 pnpm test:core          # 核心测试，用内置模拟 Agent，不依赖厂商 CLI
-pnpm dev:core           # 设备模式核心服务：127.0.0.1:37811（自动开插件宿主）
+pnpm dev:core:watch     # 设备模式核心服务：127.0.0.1:37811，保存即自动重起核心（自动开插件宿主）
+pnpm dev:core           # 同上，但不带监听（想固定一份不改时用）
 pnpm core               # 同上，但不开插件宿主
 pnpm dev                # Vite 开发界面：127.0.0.1:5173
 pnpm tauri dev          # 桌面外壳（窗口加载 Vite 地址，核心跑仓库里这一份）
+pnpm dev:shell          # 同上，但核心带 --watch：改 core/ 或插件保存即自动重起核心，窗口不动
 ```
 
-日常开发只跑 `pnpm dev:core` 与 `pnpm dev`，浏览器开 `127.0.0.1:5173` 就是连着真后端的界面，**不用启动桌面壳**；壳只在验收窗口行为时跑一次 `pnpm tauri dev`。`dev:core` 默认把插件包指向本仓安装的公开 `dsh-mobile-plugin` npm 包。
+日常开发只跑 `pnpm dev:core:watch` 与 `pnpm dev`，浏览器开 `127.0.0.1:5173` 就是连着真后端的界面，**不用启动桌面壳**；要窗口时用 `pnpm dev:shell`。三条命令都把插件包指向本仓的 `dsh-mobile-plugin` 源码目录：改插件或核心保存后核心自动重起即生效，前端走 Vite 热更新，外壳改完由 `tauri dev` 自己重编重启。哪层怎么生效、要等多久，见 [桌面端开发：改完哪层怎么生效](../docs/desktop-dev-workflow.md)。
 
 想看首次接入引导：浏览器打开 `127.0.0.1:5173/?onboarding=1`，不会动真实配对数据。
 
@@ -51,14 +53,16 @@ pnpm tauri dev          # 桌面外壳（窗口加载 Vite 地址，核心跑仓
 ```sh
 node scripts/stage-package.mjs                      # 把 Node、core、装好依赖的插件放进 src-tauri/resources
 TAURI_SIGNING_PRIVATE_KEY=~/.dsh-desktop/updater.key pnpm tauri build --bundles app
-node scripts/release-desktop.mjs --github           # 出包 + 更新清单 + 挂 GitHub
+node scripts/release-desktop.mjs                    # 出包 + 本地清单（不上传；正式发版走公开仓 CI）
 ```
 
 外壳不再自更新：它只负责窗口和核心进程生命周期，按数据目录里的指针启动当前版本的核心。每次发版产出一份包含 Node、core、前端和插件的完整核心包，桌面端按 `core.json` 静默下载校验、切版本目录与指针，然后只重启核心子进程、刷新窗口——外壳进程不动，用户不再走安装流程。分发与签名见 [桌面端分发与更新](docs/desktop-release.md)。
 
 ## Agent 发现与运行时
 
-Agent 来自本机清单（magpie 同步）里能按 ACP 启动的 CLI、ACP 官方注册表、内置桌面端适配器与用户自定义命令或绝对路径；内置模拟 Agent 只给协议测试用，不进列表。**Claude 桌面端**通过本机收件箱套接字发现在线 Claude Code / 桌面端会话，以跨会话纯文本消息投递并跟进回复，接收会话自己的权限规则仍生效。**Antigravity CLI（`agy`）**按原生 ACP 参数启动，免登录可用 API Key 配本机 Gemini 兼容端点跑逐字流式；它的本机共享服务需要账号登录，独立会话不与桌面窗口共用。Codex 分两条：**Codex CLI** 用本机 `codex` 起独立会话（自己的 app-server，不碰桌面窗口）；**Codex 桌面端** 识别本机 ChatGPT/Codex 桌面应用及其内置 Codex CLI，起共享 app-server；桌面端没在跑、或跑着但连的不是本次地址时，给出提示由用户点一下才打开 / 重启（接口见 [设备提示](docs/desktop-host-notice.md)，提示同时出现在桌面界面与手机上），不替用户中断正在跑的任务。用户先开 Codex 也能接上。**Cursor / Grok Build 桌面端**接它本机的 agent-host 共享守护进程，会话与桌面侧共用，正文整条消息更新、不逐字流式。注册表支持 npm、Python 与二进制分发；二进制不会自动下载，未安装时会明确报错。每个 Agent 槽位经启动前校验后才落库，设备进程按环境变量连接对应 Agent。
+Agent 来自本机清单（magpie 同步）里能按 ACP 启动的 CLI、ACP 官方注册表、内置桌面端适配器与用户自定义命令或绝对路径；内置模拟 Agent 只给协议测试用，不进列表。**Claude 桌面端**通过本机收件箱套接字发现在线 Claude Code / 桌面端会话，以跨会话纯文本消息投递并跟进回复，接收会话自己的权限规则仍生效。**Antigravity CLI（`agy`）**按原生 ACP 参数启动，免登录可用 API Key 配本机 Gemini 兼容端点跑逐字流式；它的本机共享服务需要账号登录，独立会话不与桌面窗口共用。Codex 分两条：**Codex CLI** 用本机 `codex` 起独立会话（自己的 app-server，不碰桌面窗口）；**Codex 桌面端** 识别本机 ChatGPT/Codex 桌面应用及其内置 Codex CLI，起共享 app-server；桌面端没在跑、或跑着但连的不是本次地址时，给出提示由用户点一下才打开 / 重启（接口见 [设备提示](docs/desktop-host-notice.md)，提示同时出现在桌面界面与手机上），不替用户中断正在跑的任务。它自己启动时连的是另一套服务（或云端），本机没有可接管的服务，所以「先开 Codex」也要点一次重启才能共享会话；桌面控制台可开「手动打开时自动接上」（默认关），让适配器把窗口带地址重开一次。**Cursor / Grok Build 桌面端**接它本机的 agent-host 共享守护进程，会话与桌面侧共用，正文整条消息更新、不逐字流式。注册表支持 npm、Python 与二进制分发；二进制不会自动下载，未安装时会明确报错。每个 Agent 槽位经启动前校验后才落库，设备进程按环境变量连接对应 Agent。
+
+桌面端会记住上次选中的 Agent（`~/.dsh-desktop/agent-choice.json`）：重启后自动把它连回来，已配对的手机不用每次等你点一下；桌面端厂商只连它自己的共享服务，不开也不重启对方的窗口，窗口没接上照旧出提示让你点。万一没连上，桌面首页会出「手机现在连不上这台电脑」的状态卡并给一键启动，手机那边的报错也从 ACP 内部说法改成「这台电脑上的 Agent 还没启动」。
 
 ACP 支持 v1 与 v2 双栈：按连接协商版本，v1 方法保持原语义，v2 的整消息替换、工具补丁、轮次收尾、计划、子会话、终端与回放事件会归约成适配层能消费的形状。非 ACP 的厂商 CLI 需要各自适配器，不能靠一层通用翻译接进来。
 
@@ -88,6 +92,7 @@ App 不改代码所需的能力已接：会话列表与工作区、发图与附�
 - 用量若只由 Agent 通过更新流给出，统计桶可能显示 0。
 - ACP v2 的逐项取消与后台任务帧已接到底层客户端，但子 Agent 实时卡、后台任务面板还没接到 App；定时任务服务只落盘、没有执行触发，写了也不会跑。
 - 非 ACP 的厂商 CLI 需要各自适配器：Claude Code 有适配器，Codex CLI 走自己的 app-server，Antigravity 原生就是 ACP。Codex 桌面端、Cursor / Grok Build 桌面端依赖未公开的启动开关或守护进程套接字，升级需重测；Codex 共享模式下桌面自带的 app 工具不可用，Cursor / Grok Build 与 Codex 桌面端的 Windows 路径尚未实测。
+- 在手机 App 里删工作区会删桌面 core 的登记和 Codex 服务端的项目，但 **Codex 桌面窗口左侧的项目列表删不掉**：那份是 Codex 应用自己本地存的（`~/.codex/.codex-global-state.sqlite` 的 `local-projects`），没有对外删除接口，要在 Codex 里自己删。
 - 控制口只听本机并拦跨源写，但不带 Origin 的同机进程仍能写；彻底强制令牌需要前端/外壳配合发一枚令牌。
 
 ## 前端开工前

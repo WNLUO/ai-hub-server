@@ -2,6 +2,7 @@
 // 2026-12-13：PresetRow 同步 Preset 的 version / connectedToApp，接入徽标只读后端字段。
 // 2026-12-17：新增改由扫描本机完成，去掉手工新增预设。
 // 2026-12-26：扫描时注册表抓取失败仍算本机扫描成功（回读本机结果并带 warning）；去掉无人调用的 activate。
+// 2026-12-27：Agent 列表整区撤掉后，自定义预设的删除入口也没了，去掉无人调用的 remove。
 import { useCallback } from 'react';
 import { api, ApiError } from '../api/client';
 import { endpoints } from '../api/endpoints';
@@ -33,11 +34,5 @@ export function useAgents() {
     return { data: readBack.data, ok: readBack.ok, error: readBack.error, warning };
   }, [refreshChecked]);
 
-  const remove = useCallback(async (id: string) => {
-    const result = await api.post<{ ok?: boolean }>(endpoints.agentPresetRemove(id), {});
-    const readBack = await refreshChecked();
-    return { data: result, ok: readBack.ok, error: readBack.error };
-  }, [refreshChecked]);
-
-  return { list, scan, remove };
+  return { list, scan };
 }

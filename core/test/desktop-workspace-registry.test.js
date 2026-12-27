@@ -3,6 +3,7 @@
 // 2026-12-23：用途——桌面端工作区登记守卫，覆盖原子原地更新与顺序/会话归属落盘。
 // 2026-12-16：补目录名末尾带空格的登记读回用例。
 // 2026-12-12：桌面端工作区登记的单测，只用临时目录，t.after 只删自己建的目录。
+// 2026-12-27：补按 Codex 项目清单对齐（增/改名/删/排序/多目录）的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -262,4 +263,134 @@ test('workspaceOrder 与各行 sessionIds 落盘，list/snapshot 对外形状不
     ['archivedSessionIds', 'generatedAt', 'pinnedSessionIds', 'revision', 'version', 'workspaces']);
   assert.deepEqual(snapshot.workspaces.map((item) => item.workspaceId), [b.item.workspaceId, a.item.workspaceId]);
   assert.equal(snapshot.revision, listed.revision);
+});
+
+test('reconcileProjects 以宿主项目清单为准：增/改名/删/排序/多目录，会话与归档置顶保留', (t) => {
+  const dir = tempDir(t, 'reconcile');
+  const a = path.join(dir, 'a');
+  const b = path.join(dir, 'b');
+  const c = path.join(dir, 'c');
+  const d = path.join(dir, 'd');
+  const e = path.join(dir, 'e');
+  for (const target of [a, b, c, d, e]) fs.mkdirSync(target);
+  const configPath = path.join(dir, 'workspaces.json');
+  const registry = createWorkspaceRegistry({ configPath });
+  const rowA = registry.register({ path: a, title: '甲' }).item;
+  const rowB = registry.register({ path: b, title: '乙' }).item;
+  registry.register({ path: c, title: '丙' });
+  registry.update({ workspaceId: rowA.workspaceId, sessionIds: ['s-a'] });
+  registry.archiveSession('s-arch');
+  registry.pinSession('s-pin');
+
+  const projects = [
+    { name: '乙的新名', paths: [b] },
+    { name: '甲的新名', paths: [a, d] },
+    { name: '戊', paths: [e] },
+  ];
+  const result = registry.reconcileProjects(projects);
+  assert.equal(result.ok, true);
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.added.length, 1);
+  assert.deepEqual(result.updated.sort(), [rowA.workspaceId, rowB.workspaceId].sort());
+  assert.equal(result.removed.length, 1);
+
+  const listed = registry.list();
+  assert.deepEqual(listed.items.map((item) => item.path), [b, a, e]);
+  assert.deepEqual(listed.items.map((item) => item.title), ['乙的新名', '甲的新名', '戊']);
+  assert.equal(listed.items[0].workspaceId, rowB.workspaceId);
+  assert.equal(listed.items[1].workspaceId, rowA.workspaceId);
+  assert.deepEqual(listed.items[1].directories, [a, d]);
+  assert.deepEqual(listed.items[1].sessionIds, ['s-a']);
+  assert.deepEqual(registry.archivedSessionIds(), ['s-arch']);
+  assert.deepEqual(registry.pinnedSessionIds(), ['s-pin']);
+  assert.deepEqual(registry.roots(), [b, a, e]);
+
+  const before = fs.readFileSync(configPath, 'utf8');
+  const revision = listed.revision;
+  const again = registry.reconcileProjects(projects);
+  assert.equal(again.changed, false);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), before, '无变化不能重写配置');
+  assert.equal(registry.list().revision, revision);
+
+  const reopened = createWorkspaceRegistry({ configPath });
+  assert.deepEqual(reopened.list().items.map((item) => item.path), [b, a, e]);
+  assert.deepEqual(reopened.byId(rowA.workspaceId).item.directories, [a, d]);
+  assert.deepEqual(reopened.archivedSessionIds(), ['s-arch']);
+  assert.deepEqual(reopened.pinnedSessionIds(), ['s-pin']);
+});
+
+test('reconcileProjects 空清单清空登记但保留归档；不存在的新项目跳过，已有行不因目录掉线被删', (t) => {
+  const dir = tempDir(t, 'reconcile-empty');
+  const project = path.join(dir, 'p');
+  const gone = path.join(dir, 'gone');
+  fs.mkdirSync(project);
+  fs.mkdirSync(gone);
+  const configPath = path.join(dir, 'workspaces.json');
+  const registry = createWorkspaceRegistry({ configPath });
+  const row = registry.register({ path: project, title: '项目' }).item;
+  registry.register({ path: gone, title: '外接盘' });
+  registry.archiveSession('s1');
+
+  const kept = registry.reconcileProjects([
+    { name: '项目改名', paths: [project] },
+    { name: '外接盘', paths: [gone] },
+    { name: '不存在的新项目', paths: [path.join(dir, 'missing')] },
+  ]);
+  assert.equal(kept.changed, true);
+  assert.deepEqual(registry.list().items.map((item) => item.path), [project, gone]);
+  assert.equal(registry.byId(row.workspaceId).item.title, '项目改名');
+
+  // 外接盘卸载：清单仍然列它，已有登记不能被同步删掉。
+  fs.rmSync(gone, { recursive: true });
+  assert.equal(registry.reconcileProjects([
+    { name: '项目改名', paths: [project] },
+    { name: '外接盘', paths: [gone] },
+  ]).changed, false);
+  assert.deepEqual(registry.list().items.map((item) => item.path), [project, gone]);
+
+  const cleared = registry.reconcileProjects([]);
+  assert.equal(cleared.changed, true);
+  assert.equal(cleared.removed.length, 2);
+  assert.equal(registry.list().emptyConfirmed, true);
+  assert.deepEqual(registry.archivedSessionIds(), ['s1']);
+  assert.equal(createWorkspaceRegistry({ configPath }).list().items.length, 0);
+});
+
+test('待补删：本地删掉的项目先隐藏并落盘，Codex 回来后补删完才清掉', (t) => {
+  const dir = tempDir(t, 'pending-delete');
+  const a = path.join(dir, 'a');
+  const b = path.join(dir, 'b');
+  const c = path.join(dir, 'c');
+  for (const target of [a, b, c]) fs.mkdirSync(target);
+  const configPath = path.join(dir, 'workspaces.json');
+  const registry = createWorkspaceRegistry({ configPath });
+  registry.register({ path: a, title: '甲' });
+  registry.register({ path: b, title: '乙' });
+
+  const deferred = registry.deferProjectDelete(a);
+  assert.equal(deferred.added, true);
+  assert.deepEqual(registry.pendingProjectDeletes(), [a]);
+  const listed = registry.list();
+  assert.deepEqual(listed.items.map((item) => item.path), [a, b]);
+
+  const hidden = registry.reconcileProjects([
+    { name: '甲', paths: [a] },
+    { name: '乙', paths: [b] },
+  ]);
+  assert.equal(hidden.changed, true);
+  assert.deepEqual(registry.list().items.map((item) => item.path), [b]);
+  assert.deepEqual(registry.pendingProjectDeletes(), [a]);
+  const reopened = createWorkspaceRegistry({ configPath });
+  assert.deepEqual(reopened.pendingProjectDeletes(), [a], '待补删要落盘，重启后不能把已删项目放回来');
+  assert.deepEqual(reopened.list().items.map((item) => item.path), [b]);
+
+  // 项目已经不在 Codex 清单里：待补删记录清掉，列表保持已删。
+  const cleared = registry.reconcileProjects([{ name: '乙', paths: [b] }]);
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(registry.pendingProjectDeletes(), []);
+
+  // 重新添加同一目录：撤销待补删。
+  registry.deferProjectDelete(c);
+  registry.register({ path: c, title: '丙' });
+  assert.deepEqual(registry.pendingProjectDeletes(), []);
 });

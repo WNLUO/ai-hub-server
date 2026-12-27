@@ -3,6 +3,8 @@
 // 2026-12-17：界面只留 Agent 与配对，类型同步收窄。
 // 2026-12-20：新增 HostNotice，提示文案、按钮与确认框全部由后端给。
 // 2026-12-26：补登录自启与版本更新用到的本机接口形状；状态条、更新渠道与按 Agent 吊销已移除。
+// 2026-12-27：补 Codex 桌面端「手动打开时自动接上」开关的形状。
+// 2026-12-27：补 Agent 连接状态：连没连上、上次选的是哪个。
 
 export type PairDevice = {
   deviceId: string;
@@ -59,6 +61,16 @@ export type HostNotice = {
   action: HostNoticeAction | null;
 };
 
+/** Agent 连接状态：界面据此决定是否提示「手机连不上」，以及一键启动哪个。 */
+export type AgentStatus = {
+  connected: boolean;
+  /** 当前真正连着的预设 id；没连上时为 null。 */
+  activeId: string | null;
+  /** 上次选的预设 id；从没选过是空串。 */
+  lastAgentId: string;
+  lastAgentName: string;
+};
+
 export type UpdateLastResult = {
   upToDate?: boolean;
   version?: string;
@@ -93,12 +105,19 @@ export type DesktopAutostartView = {
   error?: string | null;
 };
 
+export type DesktopCodexView = {
+  supported?: boolean;
+  platform?: string;
+  autoReconnect?: boolean;
+};
+
 export type DesktopStatusView = {
   ok?: boolean;
   shellVersion?: string;
   platform?: string;
   appPath?: string;
   autostart?: DesktopAutostartView | null;
+  codexDesktop?: DesktopCodexView | null;
   /** 插件宿主状态；装载失败时 error 给出原因。 */
   pluginHost?: {
     state?: string;
@@ -111,5 +130,11 @@ export type DesktopStatusView = {
 export type DesktopAutostartResult = {
   ok?: boolean;
   autostart?: DesktopAutostartView | null;
+  error?: string;
+};
+
+export type DesktopCodexResult = {
+  ok?: boolean;
+  codexDesktop?: DesktopCodexView | null;
   error?: string;
 };

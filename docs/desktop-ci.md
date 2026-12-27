@@ -1,11 +1,11 @@
-<!-- 2026-12-24：补构建缓存与固定标签清理，发版步骤对齐本机同步 SOP。 -->
+<!-- 2026-12-27：每核心版本一条 release；固定渠道 tag 只更新指针清单。 -->
 # 桌面端的 CI 发版
 
-2026-12-25。桌面端的 CI 直接在本仓跑（公开仓标准跑者免费且不限时长），构建完把安装包、更新包与清单发在本仓的 release 上。
+2026-12-25。桌面端的 CI、源码、安装包与更新清单统一在公开仓 `WNLUO/ai-hub-server`（标准跑者免费且不限时长）。
 
 ## 为什么是手动触发
 
-发版时机由人定，且一次六平台构建要二十来分钟。日常推送不跑，发版时在本仓的 Actions
+发版时机由人定，且一次六平台构建要二十来分钟。日常推送不跑，发版时在公开仓的 Actions
 页面点一次。
 
 ## 构建哪些平台
@@ -26,15 +26,15 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 
 ## 渠道
 
-核心清单由本机服务按当前渠道去本仓取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。
-渠道是应用里的设置（界面底部「更新渠道」），**同一份外壳安装包**，切换后下次检查按新渠道取版本。
-`mode=core` 的发版只重编六平台核心包并更新 `core.json`，不动外壳安装包，用户不会重装或重启桌面端。
+核心清单由本机服务按当前渠道去 `WNLUO/ai-hub-server` 取：`stable` 取 `desktop-latest`，`beta` 取 `desktop-beta`。
+渠道落在数据目录的 `update-channel.json`，当前桌面界面不提供切换入口，默认 `stable`；**同一份外壳安装包**，下次检查按该渠道取版本。
+`mode=core` 的发版新建一条核心版本 release，并只更新渠道 tag 的 `core.json` 指针；不动外壳安装包，用户不会重装或重启桌面端。
 
 渠道只影响更新来源，安装包与核心包的内容不随渠道改变。
 
-## 一次性准备（本仓的 Secrets）
+## 一次性准备（公开仓的 Secrets）
 
-在本仓的 Settings → Secrets and variables → Actions 里配置：
+在 `WNLUO/ai-hub-server` 的 Settings → Secrets and variables → Actions 里配置：
 
 | Secret | 用途 | 必填 |
 | --- | --- | --- |
@@ -45,16 +45,22 @@ Windows 不做代码签名（按产品决定），安装时系统会提示未知
 | `APPLE_SIGNING_IDENTITY` | 例如 `Developer ID Application: …` | 同上 |
 | `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID` | 公证用 | 同上 |
 | `MIRROR_SSH_KEY` / `MIRROR_KNOWN_HOSTS` | 推送自建镜像节点的私钥与固定主机公钥 | 镜像同步 |
-| `WRANGLER_CONFIG` | 推送 R2 镜像的登录配置（含自动续期凭据） | 镜像同步 |
+| `WRANGLER_CONFIG` | 推送对象存储镜像的登录配置（含自动续期凭据） | 镜像同步 |
 
 这些等证书发过来之后一步一步配，配置时会逐项核对。
 
 ## 发一次
 
-1. 外壳只需铺底一次（`mode=shell`，版本写进 `src-tauri/tauri.conf.json`，工作流核对输入与文件一致）；之后发版一律选 `mode=core`，不再抬外壳版本；
-2. 在本仓的 Actions → Desktop release → Run workflow，填版本、渠道、模式、是否发布；
-3. 构建期间在 Actions 里看各条 matrix；`mode=core` 只跑前端构建、打包内置运行时和核心包，不编 Rust、不签名公证；
-4. 勾了发布：`mode=core` 把六个平台的完整核心包 `AI-HUB-Core-<插件版本>-<平台>.tar.gz` 与新 `core.json` 覆盖到渠道 tag，外壳安装包与 `latest.json` 不动；`mode=shell` 还会生成 `latest.json` 与版本 tag 留档；
-5. 工作流转完最后一步会把本次产物直接推到 R2 与自建节点并核对清单版本，全程不需要本机参与。
+1. 先把公开仓 `package.json` 里锁定的 `dsh-mobile-plugin` 版本抬到本次要发的核心版本——工作流打包的就是这一版，发布时也从产物里读它当版本号；
+2. 外壳只需铺底一次（`mode=shell`，版本写进 `src-tauri/tauri.conf.json`，工作流核对输入与文件一致）；之后发版一律选 `mode=core`，不再抬外壳版本；
+3. 在 `WNLUO/ai-hub-server` 的 Actions → Desktop release → Run workflow，填外壳版本、渠道、模式、是否发布；
+4. 构建期间在 Actions 里看各条 matrix；`mode=core` 只跑前端构建、打包内置运行时和核心包，不编 Rust、不签名公证；
+5. 勾了发布后按顺序做三件事：
+   - 先发布 `desktop-core-v<核心版本>`：六平台完整核心包 `AI-HUB-Core-<核心版本>-<平台>.tar.gz`、`core.json`（地址指向本条 release）、`checksums.txt`；同一版本已存在就沿用已留档的 release（构建字节不同会告警并换回已留档的包），要换内容必须抬核心版本；
+   - 再把 `core.json` 作为指针上传到渠道 tag（`desktop-latest` / `desktop-beta`），并清掉固定 tag 里以前堆的旧核心包；外壳安装包与 `latest.json` 不动；
+   - `mode=shell` 还会生成 `latest.json` 与 `desktop-v<外壳版本>` 存档，核心包仍只进版本 release；
+6. 发布完成后工作流把本次核心包与指针清单直接推到对象存储与自建节点并核对版本，全程不需要本机参与。
+
+本机单平台脚本只负责出包与验签，不再上传 release；正式发版只走这条工作流。
 
 各平台缓存 pnpm store、npm 安装、内置 Node 运行时与 Cargo 产物，按目标平台分开留最近一版；外壳没改时第二次发版只需增量编译，macOS 预签内置原生二进制也并行执行。

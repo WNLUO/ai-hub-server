@@ -123,7 +123,7 @@ test('兜底原因写进日志：包缺失、导出缺失、权限钩子缺失�
 
 test('装了完整插件包且配了转写时，三条服务都从真工厂建起来', (t) => {
   // 用工作树里的完整插件包（含依赖）作「装好了」的样本；仅解包、没装依赖的包见下一条。
-  const realDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
+  const realDir = path.resolve(__dirname, '..', '..', '..', 'dsh-mobile-plugin');
   if (!['lib/relay/preview.js', 'lib/mobile/mux.js', 'lib/mobile/voice/stream.js']
     .every((relative) => fs.existsSync(path.join(realDir, relative)))) {
     t.skip('当前 checkout 没有完整插件包');

@@ -24,7 +24,7 @@ export function VersionCard() {
   const host = desktop.data?.pluginHost;
   const hostProblem = desktop.data
     ? (host === null
-      ? '本机插件宿主未启用，配对与高级设置不可用'
+      ? '本机插件宿主未启用，配对与网络配置不可用'
       : host && host.state === 'failed'
         ? `本机插件宿主装载失败：${host.error || '未知错误'}`
         : '')

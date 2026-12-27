@@ -1,5 +1,6 @@
 'use strict';
 
+// 2026-12-27：手机状态依赖表补当前 Agent 身份（来自桌面 core，供模型菜单隐藏非 DSH 的团队开关）。
 // 2026-12-12：桌面端的第一代 DSH 后端适配。业务代码来自装好的移动端插件包，
 // 适配本身住在桌面端；这一层负责把插件的路由注册到稳定路由表，并造出它认识
 // 的宿主上下文。会话能力落到 ACP 上；移动接口按插件包里的设备凭据校验，
@@ -23,12 +24,15 @@
 // 轮次收尾折成插件认的 completed / aborted / max-tokens，修「回复完了还显示正在处理」。
 // 2026-12-26：v2 回放/转录的用户消息回声认领回 App 那条（不重复）；ACP 退出给运行中
 // 轮次补 error 收尾并放行排队发送。
+// 2026-12-27：会话代理把 agent-not-connected 翻成给用户看的中文；手机不再显示 ACP 内部报错。
+// 2026-12-27：工作区清单改成与 Codex 项目双向对齐（增/改名/删/排序），bridge 写操作支持异步。
 
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { createHistoryStore } = require('./history-store.js');
 const { createWorkspaceRegistry } = require('./desktop-workspace-registry.js');
+const { createProjectSync } = require('./desktop-project-sync.js');
 const { createModelCatalog } = require('./desktop-model-catalog.js');
 const {
   createDesktopImageStore,
@@ -226,27 +230,40 @@ function workspaceIdOf(cwd, registry) {
   if (!cwd || !registry || typeof registry.list !== 'function') return '';
   const target = path.resolve(String(cwd));
   const items = registry.list().items || [];
-  const found = items.find((item) => item && typeof item.path === 'string' && path.resolve(item.path) === target);
+  const found = items.find((item) => item && (
+    (typeof item.path === 'string' && path.resolve(item.path) === target)
+    || (Array.isArray(item.directories) && item.directories.some((dir) => typeof dir === 'string' && path.resolve(dir) === target))
+  ));
   return found ? String(found.workspaceId || '') : '';
 }
 
-/** 把 ACP 侧报上来的项目根登记成桌面工作区；已有登记或无效目录都跳过。 */
+/**
+ * 把 ACP 侧报上来的项目根同步成桌面工作区。
+ *
+ * 支持项目清单的宿主（Codex 桌面端）走整份对齐；其余宿主仍按根追加登记，
+ * 多目录项目只认第一条根，不能把同一项目的第二条根登记成另一个工作区。
+ */
 async function syncAcpProjects(acp, registry, { refresh = true } = {}) {
-  if (!acp || !registry || typeof registry.register !== 'function') return;
+  if (!acp || !registry) return;
   let projects = typeof acp.projects === 'function' ? acp.projects() : [];
-  if (refresh && (!Array.isArray(projects) || projects.length === 0)
-    && typeof acp.listSessions === 'function') {
+  if (refresh && typeof acp.listSessions === 'function') {
     try { await acp.listSessions(); } catch { /* 取不到不影响已有工作区 */ }
     projects = typeof acp.projects === 'function' ? acp.projects() : [];
   }
+  const projectAware = typeof acp.can === 'function' && acp.can('project/list')
+    && typeof registry.reconcileProjects === 'function';
+  if (projectAware && Array.isArray(projects)) {
+    registry.reconcileProjects(projects);
+    return;
+  }
+  if (typeof registry.register !== 'function') return;
   for (const project of Array.isArray(projects) ? projects : []) {
     if (!project || typeof project !== 'object') continue;
     const name = typeof project.name === 'string' ? project.name : '';
     const paths = Array.isArray(project.paths) ? project.paths : [];
-    for (const root of paths) {
-      if (typeof root !== 'string' || !root) continue;
-      try { registry.register({ path: root, title: name }); } catch { /* 重复或不可登记都跳过 */ }
-    }
+    const root = paths.find((value) => typeof value === 'string' && value);
+    if (!root) continue;
+    try { registry.register({ path: root, title: name }); } catch { /* 重复或不可登记都跳过 */ }
   }
 }
 
@@ -313,6 +330,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const approvalSummaries = new Map();
   let approvalSettledListener = null;
   const loadedSessions = new Set();
+  let defaultOptionsListTried = false;
   const loadingSessions = new Map();
   const hydratedSessions = new Set();
   const knownSessions = new Set();
@@ -1407,9 +1425,14 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         options = readOptions();
       }
       let live = typeof acp.models === 'function' ? acp.models() : null;
+      // 新对话还没有会话号：会话级 configOptions 是空的，模型附加开关要读 session/list
+      // 带回来的默认模型配置项。没有目录分组时本来就会列一次；分组已有但默认项还没读到时补一次。
+      const needsDefaultOptions = !id && typeof acp.catalogConfigOptions === 'function'
+        && acp.catalogConfigOptions().length === 0 && !defaultOptionsListTried;
       if (typeof acp.listSessions === 'function'
         && (!options || !Array.isArray(options.groups) || options.groups.length === 0)
-        && (!live || !Array.isArray(live.groups) || live.groups.length === 0)) {
+        && (!live || !Array.isArray(live.groups) || live.groups.length === 0 || needsDefaultOptions)) {
+        if (needsDefaultOptions) defaultOptionsListTried = true;
         try { await acp.listSessions(); } catch { /* 目录拿不到时继续走本地兜底 */ }
         live = typeof acp.models === 'function' ? acp.models() : null;
         if (id) options = readOptions();
@@ -1464,6 +1487,23 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       const disjoint = hostProviders.length > 0 && groupProviders.length > 0
         && !groupProviders.some((provider) => hostProviders.includes(provider));
       const routableProviders = hostProviders.length > 0 && !disjoint ? hostProviders : groupProviders;
+      // ACP configOptions 里的布尔「速度」行翻成 App 的开关行（例如 Codex 快速模式）。
+      // 只认 category=speed + type=boolean，不让 App 理解任何厂商字段名；值统一为 on/off。
+      const optionRows = [];
+      const optionText = (candidate) => (typeof candidate === 'string' ? candidate : '');
+      const optionSource = !id && typeof acp.catalogConfigOptions === 'function'
+        ? acp.catalogConfigOptions()
+        : (options && options.configOptions);
+      for (const entry of (Array.isArray(optionSource) ? optionSource : [])) {
+        if (!entry || entry.category !== 'speed' || entry.type !== 'boolean' || !optionText(entry.id)) continue;
+        optionRows.push({
+          id: optionText(entry.id),
+          title: optionText(entry.name) || optionText(entry.id),
+          value: entry.currentValue === true ? 'on' : 'off',
+          choices: [],
+          kind: 'switch',
+        });
+      }
       return ok({
         current,
         defaultModel,
@@ -1472,6 +1512,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         routableProviders,
         groups,
         failures: Array.isArray(value.failures) ? value.failures : [],
+        ...(optionRows.length ? { options: optionRows } : {}),
       });
     },
 
@@ -1540,13 +1581,13 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     },
 
     async create(args) {
-      const { cwd, workspaceId } = payloadOf(args);
+      const { cwd, workspaceId, fastMode } = payloadOf(args);
       let target = typeof cwd === 'string' && cwd ? cwd : undefined;
       if (!target && workspaceId && registry && typeof registry.byId === 'function') {
         const found = registry.byId(String(workspaceId));
         if (found && found.ok && found.item && typeof found.item.path === 'string') target = found.item.path;
       }
-      const created = await acp.newSession({ cwd: target });
+      const created = await acp.newSession({ cwd: target, ...(fastMode === true ? { fastMode: true } : {}) });
       const sessionId = String(created?.sessionId || '');
       if (isV2()) resetV2EventState(sessionId);
       events.set(sessionId, []);
@@ -1657,6 +1698,32 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       }
       selections.set(sessionId, selected);
       return ok({ selected: { ...selected } });
+    },
+
+    /**
+     * 会话级模型附加选项写入（宿主布尔开关）。只认 ACP 当前 configOptions 里
+     * 确实存在的行，不接收 App 编出来的 config id；值用 on/off，翻成布尔交给 ACP。
+     */
+    async setModelOption(args) {
+      const payload = payloadOf(args);
+      const sessionId = String(payload.sessionId || '');
+      const optionId = typeof payload.optionId === 'string' ? payload.optionId.trim() : '';
+      const value = typeof payload.value === 'string' ? payload.value.trim() : '';
+      if (!sessionId || !optionId || !value) return fail('bad-request', '需要 { sessionId, optionId, value }');
+      const view = typeof acp.configOptions === 'function' ? acp.configOptions(sessionId) : null;
+      const entries = Array.isArray(view && view.configOptions) ? view.configOptions : [];
+      const row = entries.find((entry) => entry && typeof entry.id === 'string' && entry.id === optionId);
+      if (!row || row.type !== 'boolean') return fail('bad-request', '当前 Agent 没有这个模型选项');
+      if (value !== 'on' && value !== 'off') return fail('bad-request', '这个模型选项只接受 on / off');
+      const canSet = typeof acp.setConfigOption === 'function'
+        && (typeof acp.can !== 'function' || acp.can('session/set_config_option') === true);
+      if (!canSet) return fail('host-unavailable', '这台电脑的宿主不支持切换这个选项');
+      try {
+        await acp.setConfigOption({ sessionId, configId: optionId, value: value === 'on' });
+      } catch (error) {
+        return fail('host-unavailable', `切换选项失败: ${error && error.message ? error.message : String(error)}`);
+      }
+      return ok({ value: true });
     },
 
     async projections(args) {
@@ -1960,16 +2027,24 @@ async function* hostFrames(signal, workspaceRegistry) {
 
 /** 宿主 apiProxy 的最小形状：成功要回 {result:{ok:true,value}}。 */
 function createApiProxy(sessions, roots, catalog = null, workspace = null, workspaceBridge = null, eventSource = null, syncWorkspace = null, interactionBroker = null, nativeArchived = null, sessionArchive = null) {
-  /** bridge 的方法是同步信封；只转真正存在的函数，缺方法一律结构化失败，绝不调到 undefined。 */
+  /** bridge 的方法是同步或异步信封；只转真正存在的函数，缺方法一律结构化失败，绝不调到 undefined。 */
   const bridged = (namespace, method, fn, shape) => (...args) => {
-    try {
-      const out = fn(...args);
+    const failure = (error) => fail(
+      'host-unavailable',
+      `工作区后端调用失败: ${namespace}.${String(method)}: ${error && error.message ? error.message : String(error)}`,
+    );
+    const wrapResult = (out) => {
       if (out && typeof out === 'object' && Object.prototype.hasOwnProperty.call(out, 'result')) {
         return shape && out.result.ok === true ? { result: { ok: true, value: shape(out.result.value) } } : out;
       }
       return ok(shape ? shape(out) : out);
+    };
+    try {
+      const out = fn(...args);
+      if (out && typeof out.then === 'function') return out.then(wrapResult, failure);
+      return wrapResult(out);
     } catch (error) {
-      return fail('host-unavailable', `工作区后端调用失败: ${namespace}.${String(method)}: ${error.message}`);
+      return failure(error);
     }
   };
   const unavailable = (namespace, method) => async () => fail('host-unavailable', `后端还没接上: ${namespace}.${String(method)}`);
@@ -2059,8 +2134,20 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
       if (namespace === 'sessions') {
         return new Proxy(sessions || {}, {
           get(target, method) {
-            if (typeof target[method] === 'function') return target[method];
-            return unavailable('sessions', method);
+            const fn = target[method];
+            if (typeof fn !== 'function') return unavailable('sessions', method);
+            // 手机上的原文只有这一层能改：Agent 没连上不是内部故障，要说得让用户知道
+            // 该去电脑上点一下，而不是「加载失败」。其它错误照旧抛，不走这条。
+            return async (...args) => {
+              try {
+                return await fn(...args);
+              } catch (error) {
+                if (error && error.code === 'agent-not-connected') {
+                  return fail('agent-not-connected', '这台电脑上的 Agent 还没启动，请在电脑上打开 AI-HUB Server 点一下要用的 Agent。');
+                }
+                throw error;
+              }
+            };
           },
         });
       }
@@ -2281,10 +2368,14 @@ async function create({ dir, pkg, shell, id }) {
   } : null;
 
   // 工作区写桥接是可选模块：没装上时下面所有写动词都走结构化的 host-unavailable。
+  // 项目同步跟着当前代走：读写都先和 Codex 桌面端的项目清单对齐。
+  const projectSync = createProjectSync({ acp, registry });
   let workspaceBridge = null;
   try {
     const { createWorkspaceBridge } = require('./workspace-bridge.js');
-    if (typeof createWorkspaceBridge === 'function') workspaceBridge = createWorkspaceBridge({ registry });
+    if (typeof createWorkspaceBridge === 'function') {
+      workspaceBridge = createWorkspaceBridge({ registry, projects: projectSync });
+    }
   } catch {
     // 模块还没落盘，保留只读能力即可，不能调到 undefined。
   }
@@ -2427,7 +2518,7 @@ async function create({ dir, pkg, shell, id }) {
       registry,
       workspaceBridge,
       mirror,
-      () => syncAcpProjects(acp, registry, { refresh: true }),
+      () => projectSync.sync(),
       interactionBroker,
       nativeArchived,
       sessionArchive,
@@ -2500,6 +2591,16 @@ async function create({ dir, pkg, shell, id }) {
     guarded: createGuarded(ctx, authOutcome, null, pairing ? pairing.guardedExtras(pairing, pairing.state, pairing.credentials) : {}),
     state: pairing ? pairing.state : { enabled: false, relayUrl: null, instanceId: '', pairingCode: '', pairingTicket: '', pairingPolicy: 'code' },
     hostMetadata: () => ({}),
+    // 桌面 core 知道当前激活的是谁；这里必须显式给函数（哪怕暂时返回 null），
+    // 路由层才分得清「桌面还没连 Agent」和「DSH 宿主自己就是 Agent」。
+    agentInfo: () => {
+      try {
+        const read = shell.services && shell.services.currentAgentInfo;
+        return typeof read === 'function' ? read() : null;
+      } catch {
+        return null;
+      }
+    },
     getSidecarSnapshot: () => ({}),
     safeLanCandidates: pairing ? pairing.lanCandidates : () => [],
     safeIpv6Candidates: pairing ? pairing.ipv6Candidates : () => [],

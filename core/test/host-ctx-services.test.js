@@ -23,8 +23,9 @@ const { createDesktopScheduleService } = require('../src/host-services/desktop-s
 const { createGatewayShim } = require('../src/desktop-plugin-inventory.js');
 const { createWorkspaceBridge } = require('../src/workspace-bridge.js');
 const { createPluginHost } = require('../src/plugin-host.js');
-const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
-const { hostServesBrowse } = require(path.join(pluginDir, 'lib/mobile/directory-browse.js'));
+const { hostServesBrowse } = require(
+  path.resolve(__dirname, '../../../dsh-mobile-plugin/lib/mobile/directory-browse.js'),
+);
 
 function registryFake() {
   return {
@@ -291,6 +292,7 @@ test('插件宿主上下文提供 browse 目录门面与工作区登记，hostSe
     '  globalThis.__dshHostCtxProbe = { ctx, isolated: ctx.isolate("apiProxy") };',
     '}',
   ].join('\n'));
+  const pluginDir = path.resolve(__dirname, '../../../dsh-mobile-plugin');
   const cordisDir = path.dirname(require.resolve('@deepseek-ai/cordis/package.json', { paths: [pluginDir] }));
   fs.mkdirSync(path.join(dir, 'node_modules', '@deepseek-ai'), { recursive: true });
   fs.symlinkSync(cordisDir, path.join(dir, 'node_modules', '@deepseek-ai', 'cordis'), 'dir');

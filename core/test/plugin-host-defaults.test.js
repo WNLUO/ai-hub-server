@@ -8,7 +8,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ensurePluginHostDefaults } = require('../src/server.js');
-const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
 
 function tempFile(t, content) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-defaults-'));
@@ -58,7 +57,7 @@ test('首次启动就把实例身份与票据补齐，后加载的两份状态�
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const file = path.join(dir, 'relay.json');
-  const packageDir = pluginDir;
+  const packageDir = path.resolve(__dirname, '../../../dsh-mobile-plugin');
   ensurePluginHostDefaults(file, { packageDir });
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.match(saved.instanceId, /^[0-9a-f]{32}$/);

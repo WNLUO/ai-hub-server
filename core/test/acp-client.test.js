@@ -6,6 +6,8 @@
 // 2026-12-23：补 initializeParams 的客户端 fs 能力声明与 fs/workspace/listRoots、fs/read_text_file、
 // fs/write_text_file 的响应形状、越界与无 roots 行为守卫。
 // 2026-12-26：补 v2 并发拒绝/isBusy、退出清理、v1 能力声明兼容、目录回退、审批兜底与坏行日志守卫。
+// 2026-12-27：未连接时的错误带 agent-not-connected，界面与手机据此说「Agent 没启动」。
+// 2026-12-27：补 project/list|create|update|delete|move 的能力闸与参数守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -1035,4 +1037,46 @@ test('promptCapabilities 只读：v1/v2 两套声明都认，未声明的格子�
   assert.deepEqual(unknown.promptCapabilities(), { image: null, audio: null, embeddedContext: null });
   const empty = new AcpClient();
   assert.deepEqual(empty.promptCapabilities(), { image: null, audio: null, embeddedContext: null });
+});
+
+test('未连接时抛 agent-not-connected，不把协议内部说法当成人话', async () => {
+  const client = new AcpClient();
+  const error = await client.newSession({ cwd: '/tmp' }).then(() => null, (value) => value);
+  assert.ok(error instanceof Error);
+  assert.equal(error.code, 'agent-not-connected');
+});
+
+test('项目能力：未声明时 listProjects 回 null；声明后清单与写请求都走能力闸', async () => {
+  const unsupported = stubClient({}).client;
+  assert.equal(await unsupported.listProjects(), null);
+  const denied = await unsupported.createProject({ path: '/tmp' }).then(() => null, (value) => value);
+  assert.ok(denied instanceof Error);
+  assert.match(denied.message, /未声明可选能力 project\/create/);
+
+  const { client, calls } = stubClient(
+    { project: { list: true, create: true, update: true, delete: true, move: true } },
+    async (method, params) => {
+      if (method === 'project/list') {
+        return { projects: [{ id: 'p1', name: '一', paths: ['/tmp/a '] }] };
+      }
+      return { project: { id: params.projectId || 'p2', name: params.name || '', paths: params.paths || [] } };
+    },
+  );
+  const listed = await client.listProjects();
+  assert.deepEqual(listed, [{ id: 'p1', name: '一', paths: ['/tmp/a '] }]);
+  assert.deepEqual(client.projects(), listed);
+  await client.createProject({ path: '/tmp/b', title: '乙' });
+  await client.updateProject({ projectId: 'p1', name: '新名', paths: ['/tmp/b'] });
+  await client.deleteProject('p1');
+  await client.moveProject({ projectId: 'p1', beforeProjectId: 'p0' });
+  assert.deepEqual(
+    calls.filter((call) => call.method.startsWith('project/')).map((call) => [call.method, call.params]),
+    [
+      ['project/list', {}],
+      ['project/create', { path: '/tmp/b', title: '乙' }],
+      ['project/update', { projectId: 'p1', name: '新名', paths: ['/tmp/b'] }],
+      ['project/delete', { projectId: 'p1' }],
+      ['project/move', { projectId: 'p1', beforeProjectId: 'p0' }],
+    ],
+  );
 });

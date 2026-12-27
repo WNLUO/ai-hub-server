@@ -13,6 +13,17 @@ body,
   overscroll-behavior-x: contain;
 }
 
+/* 桌面外壳的整页滚动：滚动条不画出来，滚轮和触控板照常滚。 */
+.shell-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.shell-scroll::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* 面板副本用到的滚动条样式，跟插件面板同一份。 */
 .hscroll {
   overflow-x: auto;

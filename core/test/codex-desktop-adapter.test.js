@@ -5,6 +5,7 @@
 // 同日再补：交互请求映射、表单/链接 elicitation、审批展示字段、文件路径缓存与撤销用例。
 // 2026-12-15：Codex 桌面端 ACP 适配器测试。注入假 Codex 后端，只走 stdio JSON-RPC，
 // 不启动 Codex 进程、不联网、不读真实会话。
+// 2026-12-27：补项目清单与 project/create|update|delete|move 的能力与协议翻译守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -139,6 +140,110 @@ function waitFor(predicate, timeoutMs = 1500) {
     tick();
   });
 }
+
+test('项目接口：清单翻页与创建/改名/删除/排序翻成 Codex 项目请求', async (t) => {
+  const { fake, peer } = mount(t, {
+    'project/list': (params) => {
+      if (!params.cursor) {
+        return {
+          data: [{ id: 'p1', name: '项目一', roots: [{ path: '/tmp/project ' }] }],
+          nextCursor: 'page-2',
+        };
+      }
+      return {
+        data: [{ id: 'p2', name: '项目二', roots: [{ path: '/tmp/project2' }] }],
+        nextCursor: null,
+      };
+    },
+    'project/create': (params) => ({
+      project: { id: 'p3', name: params.name, roots: params.roots },
+    }),
+    'project/update': (params) => ({
+      project: { id: params.projectId, name: params.name, roots: params.roots || [] },
+    }),
+    'project/delete': {},
+    'project/move': {},
+  });
+  const init = await initialize(peer);
+  assert.equal(init.result.capabilities.project.list, true);
+  assert.equal(init.result.capabilities.project.create, true);
+  assert.equal(init.result.capabilities.project.update, true);
+  assert.equal(init.result.capabilities.project.delete, true);
+  assert.equal(init.result.capabilities.project.move, true);
+
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'project/list', params: {} });
+  const listed = await peer.wait((message) => message.id === 2);
+  assert.deepEqual(listed.result.projects.map((project) => project.paths), [
+    ['/tmp/project '],
+    ['/tmp/project2'],
+  ]);
+  const listCalls = fake.calls.filter((call) => call.method === 'project/list');
+  assert.equal(listCalls.length, 2);
+  assert.equal(listCalls[0].params.cursor, undefined);
+  assert.equal(listCalls[1].params.cursor, 'page-2');
+
+  // 已有同根项目不再新建，直接回现有那条。
+  peer.send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'project/create',
+    params: { path: '/tmp/project ', title: '重复' },
+  });
+  const existing = await peer.wait((message) => message.id === 3);
+  assert.equal(existing.result.project.id, 'p1');
+  assert.equal(fake.calls.filter((call) => call.method === 'project/create').length, 0);
+
+  peer.send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'project/create',
+    params: { path: '/tmp/new', title: '新的' },
+  });
+  const created = await peer.wait((message) => message.id === 4);
+  assert.equal(created.result.project.id, 'p3');
+  assert.deepEqual(created.result.project.paths, ['/tmp/new']);
+  const createCall = fake.calls.find((call) => call.method === 'project/create');
+  assert.equal(createCall.params.name, '新的');
+  assert.deepEqual(createCall.params.roots, [{ path: '/tmp/new' }]);
+  assert.equal(typeof createCall.params.idempotencyKey, 'string');
+  assert.ok(createCall.params.idempotencyKey.length > 0);
+
+  peer.send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'project/update',
+    params: { projectId: 'p3', name: '改名', paths: ['/tmp/renamed'] },
+  });
+  const updated = await peer.wait((message) => message.id === 5);
+  assert.equal(updated.result.project.name, '改名');
+  const updateCall = fake.calls.find((call) => call.method === 'project/update');
+  assert.deepEqual(updateCall.params, {
+    projectId: 'p3',
+    name: '改名',
+    roots: [{ path: '/tmp/renamed' }],
+  });
+
+  peer.send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'project/delete',
+    params: { projectId: 'p3' },
+  });
+  await peer.wait((message) => message.id === 6);
+  assert.deepEqual(fake.calls.find((call) => call.method === 'project/delete').params, { projectId: 'p3' });
+
+  peer.send({
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'project/move',
+    params: { projectId: 'p3', beforeProjectId: 'p1' },
+  });
+  await peer.wait((message) => message.id === 7);
+  assert.deepEqual(fake.calls.find((call) => call.method === 'project/move').params, {
+    projectId: 'p3',
+    beforeProjectId: 'p1',
+  });
+});
 
 async function expectNoMessage(peer, predicate, timeoutMs = 120) {
   let found = false;
@@ -392,6 +497,133 @@ test('切换模型与推理强度后，下一轮 turn/start 带上选择', async
   assert.equal(turnCall.params.model, 'gpt-6-sol');
   assert.equal(turnCall.params.effort, 'high');
   assert.equal(fake.calls.some((call) => call.method === 'thread/settings/update'), false);
+});
+
+test('Codex 快速模式：按模型可用档出开关，切换写线程设置并同步到下一轮', async (t) => {
+  const { fake, peer } = mount(t, {
+    'model/list': {
+      data: [
+        {
+          id: 'gpt-6-luna', name: 'Luna', isDefault: true,
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+          serviceTiers: [
+            { id: 'standard', name: 'Standard', description: '默认速度' },
+            { id: 'fast', name: 'Fast', description: '更快' },
+          ],
+        },
+        { id: 'gpt-6-sol', name: 'Sol', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+      ],
+    },
+    'thread/start': THREAD,
+    'thread/settings/update': {},
+    'turn/start': { turn: { id: 'turn-fast', status: 'inProgress' } },
+  });
+  peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 2 } });
+  await peer.wait((message) => message.id === 1);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp/project' } });
+  const created = await peer.wait((message) => message.id === 2);
+  assert.deepEqual(created.result.configOptions.find((item) => item.id === 'fastMode'), {
+    id: 'fastMode',
+    name: '快速模式',
+    category: 'speed',
+    type: 'boolean',
+    currentValue: false,
+  });
+
+  peer.send({ jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'codex', value: 'gpt-6-sol',
+  } });
+  const sol = await peer.wait((message) => message.id === 3);
+  assert.equal(sol.result.configOptions.some((item) => item.id === 'fastMode'), false,
+    '没有 fast 档的模型不出快速开关');
+  peer.send({ jsonrpc: '2.0', id: 4, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'codex', value: 'gpt-6-luna',
+  } });
+  await peer.wait((message) => message.id === 4);
+
+  peer.send({ jsonrpc: '2.0', id: 5, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'fastMode', value: true,
+  } });
+  const fast = await peer.wait((message) => message.id === 5);
+  assert.equal(fast.result.configOptions.find((item) => item.id === 'fastMode').currentValue, true);
+  assert.deepEqual(
+    fake.calls.find((call) => call.method === 'thread/settings/update').params,
+    { threadId: 'thread-1', serviceTier: 'fast' },
+  );
+
+  peer.send({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: {
+    sessionId: 'thread-1', prompt: [{ type: 'text', text: '快一点' }],
+  } });
+  await peer.wait((message) => message.id === 6);
+  const turns = fake.calls.filter((call) => call.method === 'turn/start');
+  assert.equal(turns.at(-1).params.serviceTier, 'fast');
+
+  peer.send({ jsonrpc: '2.0', id: 7, method: 'session/set_config_option', params: {
+    sessionId: 'thread-1', configId: 'fastMode', value: false,
+  } });
+  const off = await peer.wait((message) => message.id === 7);
+  assert.equal(off.result.configOptions.find((item) => item.id === 'fastMode').currentValue, false);
+  assert.deepEqual(
+    fake.calls.filter((call) => call.method === 'thread/settings/update').at(-1).params,
+    { threadId: 'thread-1', serviceTier: null },
+  );
+
+  fake.emitter.emit('notification', {
+    method: 'thread/settings/updated',
+    params: { threadId: 'thread-1', threadSettings: { model: 'gpt-6-luna', serviceTier: 'fast' } },
+  });
+  peer.send({ jsonrpc: '2.0', id: 8, method: 'session/prompt', params: {
+    sessionId: 'thread-1', prompt: [{ type: 'text', text: '桌面端刚打开快速' }],
+  } });
+  await peer.wait((message) => message.id === 8);
+  assert.equal(fake.calls.filter((call) => call.method === 'turn/start').at(-1).params.serviceTier, 'fast');
+});
+
+test('Codex 管理要求禁用快速模式时，即使模型有 fast 档也不出开关', async (t) => {
+  const { fake, peer } = mount(t, {
+    'model/list': {
+      data: [{
+        id: 'gpt-6-luna', name: 'Luna', isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+        serviceTiers: [{ id: 'fast', name: 'Fast', description: '更快' }],
+      }],
+    },
+    'thread/start': THREAD,
+    'configRequirements/read': { requirements: { featureRequirements: { fast_mode: false } } },
+  });
+  peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 2 } });
+  await peer.wait((message) => message.id === 1);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp/project' } });
+  const created = await peer.wait((message) => message.id === 2);
+  assert.equal(created.result.configOptions.some((item) => item.id === 'fastMode'), false);
+  assert.ok(fake.calls.some((call) => call.method === 'configRequirements/read'),
+    '开关可见性要按 Codex 自己的 featureRequirements.fast_mode 判');
+});
+
+test('Codex 新建会话可带快速模式：thread/start 带 serviceTier，配置行直接显示开', async (t) => {
+  const { fake, peer } = mount(t, {
+    'model/list': {
+      data: [{
+        id: 'gpt-6-luna', name: 'Luna', isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }],
+        serviceTiers: [{ id: 'priority', name: 'Fast' }],
+      }],
+    },
+    'thread/start': (params) => ({
+      thread: { id: 'thread-fast-new', cwd: '/tmp/project', model: 'gpt-6-luna', reasoningEffort: 'low' },
+      model: 'gpt-6-luna',
+      reasoningEffort: 'low',
+      serviceTier: params.serviceTier ?? null,
+    }),
+    'configRequirements/read': {},
+  });
+  peer.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 2 } });
+  await peer.wait((message) => message.id === 1);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp/project', fastMode: true } });
+  const created = await peer.wait((message) => message.id === 2);
+  assert.equal(created.result.sessionId, 'thread-fast-new');
+  assert.equal(fake.calls.find((call) => call.method === 'thread/start').params.serviceTier, 'priority');
+  assert.equal(created.result.configOptions.find((item) => item.id === 'fastMode').currentValue, true);
 });
 
 test('Codex 共享服务断开后自动重新连接', async (t) => {

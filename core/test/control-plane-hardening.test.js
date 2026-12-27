@@ -106,8 +106,7 @@ test('activate 把目录命令和发布方式交给 launcher，mock 保留工作
   assert.equal(result.command, 'node');
   assert.deepEqual(result.args, ['core/src/mock-agent.js']);
   assert.deepEqual(seen[0].distribution, { type: 'npx', package: 'demo' });
-  // 独立仓根目录不再固定叫 dsh-desktop，断言指向仓库根本身。
-  assert.equal(result.cwd, path.resolve(__dirname, '..', '..'));
+  assert.ok(result.cwd && result.cwd.endsWith('dsh-desktop'));
 });
 
 test('Windows .cmd：通用 ACP 经 cmd.exe 包装，厂商适配器保留原始命令', () => {
@@ -230,7 +229,7 @@ test('插件宿主注册的非移动写也过 Origin/令牌闸，移动路径仍
     '  });',
     '}',
   ].join('\n'));
-  const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
+  const pluginDir = path.resolve(__dirname, '../../../dsh-mobile-plugin');
   const cordisDir = path.dirname(require.resolve('@deepseek-ai/cordis/package.json', { paths: [pluginDir] }));
   fs.mkdirSync(path.join(dir, 'node_modules', '@deepseek-ai'), { recursive: true });
   fs.symlinkSync(cordisDir, path.join(dir, 'node_modules', '@deepseek-ai', 'cordis'), 'dir');

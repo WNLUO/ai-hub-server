@@ -1,5 +1,6 @@
 'use strict';
 
+// 2026-12-27：把当前激活的 Agent 身份供给手机心跳（只透传 id/名称/vendor，不暴露启动参数）。
 // 2026-12-12：核心服务有两种形态：--supervisor 是一机多设备的总控，普通启动是一个
 // 设备槽位；设备槽位开手机路由的局域网入口，总控只管本机设备与 Agent 清单。
 // 2026-12-13：控制口按来源收口——写接口拦跨源页面、CORS 不再通配；Agent 激活经启动前
@@ -24,6 +25,9 @@
 // 2026-12-26：补桌面端登录自启读写接口，/api/health 的 pairing 改读 pairingManager 真读数。
 // 2026-12-26：总控槽位看门狗优先盯 SUPERVISOR_PID；插件宿主的非移动写也过 Origin/令牌闸。
 // 2026-12-26：Windows .cmd/.bat 由厂商适配器或通用 ACP 经 cmd.exe 包装，启动校验不再一律拒绝。
+// 2026-12-27：加 Codex 桌面端「手动打开时自动接上」开关的读写接口；默认关，只在设备模式生效。
+// 2026-12-27：记住上次选的 Agent，设备模式重启自动连回来（桌面端只连共享服务、不碰窗口）；补 /api/agent/status 给界面读连接状态。
+// 2026-12-27：/api/workspaces 读取前先按 Codex 项目清单对齐，桌面面板与手机看到同一份工作区。
 
 const http = require('node:http');
 const net = require('node:net');
@@ -37,6 +41,7 @@ const { GenerationManager } = require('./generation-manager.js');
 const { resolvePackageDir } = require('./package-loader.js');
 const { createHistoryStore } = require('./history-store.js');
 const { createWorkspaceRegistry } = require('./desktop-workspace-registry.js');
+const { createProjectSync } = require('./desktop-project-sync.js');
 const { createModelCatalog } = require('./desktop-model-catalog.js');
 const { createDesktopImageStore } = require('./desktop-image-store.js');
 const { wrapShellCommand } = require('./windows-shell.js');
@@ -57,6 +62,8 @@ const { createHostUpgradeServices } = require('./host-upgrade-services.js');
 const { createAgentLauncher } = require('./agent-launcher.js');
 const { createDiagnostics } = require('./diagnostics.js');
 const { createAutostart } = require('./autostart.js');
+const { createCodexDesktopPrefs } = require('./codex-desktop-prefs.js');
+const { createAgentChoice } = require('./agent-choice.js');
 const { createClaudeCodeAdapter } = require('./vendor-adapters/claude-code.js');
 const { createCodexDesktopAdapter } = require('./vendor-adapters/codex-desktop.js');
 const { createCursorDesktopAdapter } = require('./vendor-adapters/cursor-desktop.js');
@@ -144,7 +151,7 @@ function isMobilePath(pathname) {
  * 按命令名猜会把用户自定义命令误判成厂商 CLI，所以绝不隐式推断。
  * 返回的 createProcess 交给 AcpClient.connect，让厂商输出归一到同一条 JSON-RPC 链路。
  */
-function vendorProcessOf(spec, onAdapter) {
+function vendorProcessOf(spec, onAdapter, options = {}) {
   const vendor = spec && spec.vendor;
   // 换 Agent 时一律先清掉上一家（尤其切到同族但走独立路径的 codex-cli），
   // 只有 Codex 桌面端真正连上时才重新登记自己的提示适配器。
@@ -165,6 +172,7 @@ function vendorProcessOf(spec, onAdapter) {
         args,
         cwd,
         env,
+        ...(options.autoReconnect ? { autoReconnect: options.autoReconnect } : {}),
       });
       // 适配器要知道自己那一代是不是当前这一代：设备提示只认最近连上的那个适配器。
       if (typeof onAdapter === 'function') onAdapter(adapter);
@@ -775,7 +783,9 @@ function createServer({ deps = {}, mode } = {}) {
    * 厂商适配器工厂。适配器连上 / 被替换时登记到 hostNotice：提示只认最近这一代，
    * 换成普通 ACP Agent（没有厂商适配器）时清空，旧提示不会留到下一个 Agent 头上。
    */
-  const vendorProcess = (spec) => vendorProcessOf(spec, (adapter) => hostNotice.setAdapter(adapter));
+  const vendorProcess = (spec) => vendorProcessOf(spec, (adapter) => hostNotice.setAdapter(adapter), {
+    autoReconnect: () => codexDesktop.status().autoReconnect,
+  });
   // 当前跑着的 Agent 预设。重复激活同一个预设时直接复用——每次重连都会重建厂商适配器，
   // 连点两下会把已经连上的那一代换掉。
   let activeAgentId = null;
@@ -790,7 +800,28 @@ function createServer({ deps = {}, mode } = {}) {
   const interactionBroker = createInteractionBroker({ logger: console });
   const shell = {
     logger: console,
-    services: { acpClient: client, interactionBroker },
+    services: {
+      acpClient: client,
+      interactionBroker,
+      /**
+       * 手机状态心跳用它认「现在连的是哪一家 Agent」。未连接 / 还没选定时不报；
+       * 只给展示用的身份，不带命令、参数或环境变量。
+       */
+      currentAgentInfo: () => {
+        if (!activeAgentId || client.connected !== true) return null;
+        let name = '';
+        let vendor = '';
+        try {
+          const detail = agentCatalog.get(activeAgentId);
+          const agent = detail && detail.agent ? detail.agent : detail;
+          if (agent && typeof agent === 'object') {
+            if (typeof agent.name === 'string') name = agent.name;
+            if (typeof agent.vendor === 'string') vendor = agent.vendor;
+          }
+        } catch { /* 名称读不到不影响 id 上报 */ }
+        return { id: activeAgentId, ...(name ? { name } : {}), ...(vendor ? { vendor } : {}) };
+      },
+    },
     registerGenerationRoute: (id, route) => generationRoutes.set(route.path, { id, route }),
     registerGenerationUpgrade: (id, route) => generationUpgrades.set(route.path, { id, route }),
     unregisterGeneration: (id) => {
@@ -828,6 +859,14 @@ function createServer({ deps = {}, mode } = {}) {
   const autostart = typeof effectiveDeps.autostart === 'function'
     ? effectiveDeps.autostart()
     : effectiveDeps.autostart || createAutostart({ dataDir: dataHome() });
+  // Codex 桌面端自动接上开关：适配器轮询时读它，本机接口写它。测试可注入假体。
+  const codexDesktop = typeof effectiveDeps.codexDesktop === 'function'
+    ? effectiveDeps.codexDesktop()
+    : effectiveDeps.codexDesktop || createCodexDesktopPrefs({ dataDir: dataHome() });
+  // 上次选中的 Agent：设备模式没有设备清单可读，重启后靠它把 Agent 自动连回来。测试可注入假体。
+  const agentChoice = typeof effectiveDeps.agentChoice === 'function'
+    ? effectiveDeps.agentChoice()
+    : effectiveDeps.agentChoice || createAgentChoice({ dataDir: dataHome() });
   let watcher = null;
   let watchSpec = null;
   let lanBridge = null;
@@ -874,9 +913,10 @@ function createServer({ deps = {}, mode } = {}) {
 
   /**
    * Agent 行的手机接入状态只认真实读数：配对状态，加上能拿到的设备槽位。
-   * 拿不到槽位（设备模式）时按"已配对且该行不是未安装条目"判定；拿得到时按启用槽位的
-   * agentId 匹配（总控没有自己的配对状态，各槽位的配对身份彼此独立）。任一依赖读不到
-   * 都退成 false / 空版本，绝不让列表接口失败。
+   * 设备模式没有槽位，配对是整台设备一份，手机实际连的是当前激活的那一代 Agent：
+   * 只把正在跑的这条标成可用，不再因为"已配对 + 已安装"给所有 Agent 都打标。
+   * 拿得到槽位时按启用槽位的 agentId 匹配（总控没有自己的配对状态，各槽位的配对身份
+   * 彼此独立）。任一依赖读不到都退成 false / 空版本，绝不让列表接口失败。
    */
   async function withAgentConnectionState(result, rowKeys) {
     if (!result || typeof result !== 'object' || Array.isArray(result) || result.ok === false) return result;
@@ -899,10 +939,13 @@ function createServer({ deps = {}, mode } = {}) {
           const item = row && typeof row === 'object' && !Array.isArray(row) ? row : {};
           // 总控自己并没有一份手机配对状态：每台设备槽位各有独立身份与凭据。有槽位时
           // 只认「启用的槽位且 agentId 对上」，不能再拿总控那份永远不存在的 paired 当前提，
-          // 否则总控下所有 Agent 的「手机可用」都恒为 false。设备模式没有槽位，仍按已配对判定。
+          // 否则总控下所有 Agent 的「手机可用」都恒为 false。设备模式没有槽位，只认当前激活的那条。
           const connectedToApp = slots
             ? slots.some((slot) => slot && slot.enabled === true && slot.agentId === item.id)
-            : paired && item.installed !== false;
+            : paired
+              && item.installed !== false
+              && client.connected === true
+              && item.id === activeAgentId;
           return { ...item, version: typeof item.version === 'string' ? item.version : '', connectedToApp };
         });
       }
@@ -1275,6 +1318,7 @@ function createServer({ deps = {}, mode } = {}) {
         platform: process.platform,
         appPath: String(process.env.DSH_DESKTOP_APP_PATH || ''),
         autostart: autostart.status(),
+        codexDesktop: codexDesktop.status(),
         // 插件宿主负责 /api/relay/* 与高级设置里的网络接口；装载失败时界面要能说清原因。
         pluginHost: pluginHost ? pluginHost.status() : null,
       });
@@ -1357,6 +1401,12 @@ function createServer({ deps = {}, mode } = {}) {
       return send(res, 200, withOk(await callDep(packageLink ? 'packageLink' : 'packageManager', 'status')));
     }
     if (req.method === 'GET' && pathname === '/api/workspaces') {
+      const registry = resolveDep('workspaceRegistry');
+      if (registry && typeof registry.reconcileProjects === 'function') {
+        try {
+          await createProjectSync({ acp: client, registry }).sync();
+        } catch { /* 同步失败仍回已有登记，不能因为 Agent 没连上就报 500 */ }
+      }
       return send(res, 200, withOk(await callDep('workspaceRegistry', 'list')));
     }
     if (req.method === 'GET' && pathname === '/api/plugins') {
@@ -1392,6 +1442,25 @@ function createServer({ deps = {}, mode } = {}) {
     if (req.method === 'GET' && pathname === '/api/agent-presets') {
       const presets = withOk(await callDep('agentRegistry', 'list'));
       return send(res, 200, await withAgentConnectionState(presets, ['presets', 'agents', 'items']));
+    }
+    // 界面上「手机连不上」那张卡读这个：Agent 连没连上、上次选的是谁。
+    if (req.method === 'GET' && pathname === '/api/agent/status') {
+      const connected = client.connected === true;
+      const lastAgentId = agentChoice.read();
+      let lastAgentName = '';
+      try {
+        const listed = await callDep('agentRegistry', 'list');
+        const rows = (listed && (listed.presets || listed.agents)) || [];
+        const row = Array.isArray(rows) ? rows.find((item) => item && item.id === lastAgentId) : null;
+        lastAgentName = row && typeof row.name === 'string' ? row.name : '';
+      } catch { /* 列表读不到就只给 id，界面按 id 也能启动 */ }
+      return send(res, 200, {
+        ok: true,
+        connected,
+        activeId: connected ? activeAgentId : null,
+        lastAgentId,
+        lastAgentName,
+      });
     }
     const historyMatch = req.method === 'GET' && /^\/api\/sessions\/([^/]+)\/history$/.exec(pathname);
     if (historyMatch) {
@@ -1484,6 +1553,21 @@ function createServer({ deps = {}, mode } = {}) {
         return send(res, unsupported ? 400 : 500, { ok: false, error: (result && result.error) || '设置登录自启失败' });
       }
       return send(res, 200, { ok: true, autostart: autostart.status() });
+    }
+    if (pathname === '/api/desktop/codex-desktop') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return send(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+      }
+      if (body.autoReconnect !== undefined && typeof body.autoReconnect !== 'boolean') {
+        return send(res, 400, { ok: false, error: 'autoReconnect 必须是布尔值' });
+      }
+      const patch = {};
+      if (body.autoReconnect !== undefined) patch.autoReconnect = body.autoReconnect;
+      try {
+        return send(res, 200, { ok: true, codexDesktop: codexDesktop.set(patch) });
+      } catch (error) {
+        return send(res, 500, { ok: false, error: error && error.message ? error.message : '保存 Codex 桌面端设置失败' });
+      }
     }
     if (pathname === '/api/host-notice/action') {
       try {
@@ -1620,9 +1704,12 @@ function createServer({ deps = {}, mode } = {}) {
         // 短窗口内重复激活同一个预设直接复用：防连点导致窗口反复退出重开。
         // 隔一会儿再点就是要重新接管（比如用户自己把桌面窗口关了又打开），照常重建。
         if (activeAgentId === presetId && client.connected && Date.now() - activeAgentAt < 30000) {
+          agentChoice.remember(presetId);
           return send(res, 200, { ok: true, agentInfo: null, reused: true });
         }
         client.close();
+        // 换 Agent 期间先把上一代标记清掉：连接失败时旧 Agent 已经不在了，不能让列表继续标可用。
+        activeAgentId = null;
         const result = await client.connect({
           command: String(activated.command || ''),
           args: Array.isArray(activated.args) ? activated.args.map(String) : [],
@@ -1632,6 +1719,8 @@ function createServer({ deps = {}, mode } = {}) {
         });
         activeAgentId = presetId;
         activeAgentAt = Date.now();
+        // 记下来：桌面端重启后靠它把 Agent 自动连回来，手机才不会一开就报连不上。
+        agentChoice.remember(presetId);
         return send(res, 200, { ok: true, agentInfo: result?.agentInfo ?? null });
       }
       const removeMatch = /^\/api\/agent-presets\/([^/]+)\/remove$/.exec(pathname);
@@ -1852,15 +1941,80 @@ function createServer({ deps = {}, mode } = {}) {
     activeAgentAt = Date.now();
   }
 
+  /** 厂商桌面端（*-desktop）：连的是对方桌面应用自己的共享服务，不打开也不重启窗口。 */
+  function isDesktopVendor(vendor) {
+    return String(vendor || '').endsWith('-desktop');
+  }
+
+  /** 配对读数要等插件宿主装好才有；读不到返回 null，由调用方决定重试还是放弃。 */
+  async function pairingRead() {
+    try {
+      const manager = resolveDep('pairingManager');
+      if (!manager || typeof manager.status !== 'function') return null;
+      const status = await manager.status();
+      return status ? status.paired === true : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 本机选过 Agent 就在开机后自动连回来。插件宿主是异步装载的，配对读数要等它起来，
+   * 所以按拍重试最多 15 秒；一直读不到或没配过手机就不白起 Agent。
+   * 厂商桌面端连的是它自己的共享服务，不开也不重启对方的窗口；窗口没接上仍由设备提示交给用户点。
+   */
+  function autoConnectRememberedAgent() {
+    const id = agentChoice.read();
+    if (!id) return;
+    let attempts = 0;
+    const attempt = async () => {
+      attempts += 1;
+      const paired = await pairingRead();
+      if (paired === null && attempts < 30) {
+        setTimeout(() => { attempt().catch(() => {}); }, 500);
+        return;
+      }
+      if (paired !== true) return;
+      let activation;
+      try {
+        activation = await callDep('agentRegistry', 'activate', [id]);
+      } catch (error) {
+        process.stderr.write(`上次选的 Agent 读不出来（${id}）：${error.message}\n`);
+        return;
+      }
+      if (!activation || activation.ok === false || !activation.command) {
+        process.stderr.write(`上次选的 Agent 启动不了（${id}），请在界面里重新选一个\n`);
+        return;
+      }
+      const spec = {
+        agentId: id,
+        command: String(activation.command),
+        args: Array.isArray(activation.args) ? activation.args.map(String) : [],
+        ...(activation.cwd ? { cwd: String(activation.cwd) } : {}),
+      };
+      bootstrapSpec = spec;
+      try {
+        await connectBootstrapAgent();
+      } catch (error) {
+        process.stderr.write(`上次选的 Agent 自动连接失败：${error.message}\n`);
+      }
+    };
+    void attempt().catch((error) => process.stderr.write(`自动连接 Agent 出错：${error.message}\n`));
+  }
+
   function bootstrapAgent() {
+    if (serverMode !== 'device') return;
     const raw = process.env.DSH_DESKTOP_AGENT;
-    if (!raw || serverMode !== 'device') return;
+    if (!raw) {
+      autoConnectRememberedAgent();
+      return;
+    }
     try {
       const spec = JSON.parse(raw);
       if (!spec || !spec.command) return;
       bootstrapSpec = spec;
       // 桌面端共享服务只起后端，不碰用户桌面窗口；其它 Agent 等用户在 App 点一下再起。
-      if (['codex-desktop', 'cursor-desktop', 'claude-desktop'].includes(fullSpecOf(spec).vendor)) {
+      if (isDesktopVendor(fullSpecOf(spec).vendor)) {
         connectBootstrapAgent().catch((error) => process.stderr.write(`本机 Agent 启动失败: ${error.message}\n`));
       }
     } catch (error) {

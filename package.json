@@ -9,7 +9,9 @@
     "core": "node core/src/server.js",
     "test:core": "node --test core/test/*.test.js",
     "tauri": "tauri",
-    "dev:core": "node core/dev-core.js"
+    "dev:core": "node core/dev-core.js",
+    "dev:core:watch": "node core/dev-core-watch.js",
+    "dev:shell": "node scripts/dev-shell.mjs"
   },
   "dependencies": {
     "@appica/icons-react": "1.1.0",

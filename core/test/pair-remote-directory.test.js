@@ -363,7 +363,7 @@ function makeBrokenPackage(t) {
 }
 
 test('插件 pairingPayload 的 directory 是返回值可选字段，邀请串逐字不变', () => {
-  const payloadModule = require(path.join(path.dirname(require.resolve('dsh-mobile-plugin/package.json')), 'lib/relay/pairing-payload.cjs'));
+  const payloadModule = require(path.resolve(__dirname, '../../../dsh-mobile-plugin/lib/relay/pairing-payload.cjs'));
   const state = {
     instanceId: INSTANCE, name: 'desktop', pairingCode: '123456', pairingTicket: 'A'.repeat(43),
     relayUrl: 'https://relay.example.com', lanEnabled: false, lanPort: 0,

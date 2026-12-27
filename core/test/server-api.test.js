@@ -9,12 +9,20 @@
 // 2026-12-25：外链转系统浏览器只收 http/https，非法协议与乱码直接 400。
 // 2026-12-26：总控槽位的看门狗优先盯 SUPERVISOR_PID，不被继承的 PARENT_PID 抢走。
 // 2026-12-26：/api/agent-catalog/refresh 也走同一份接入状态投影。
+// 2026-12-27：设备模式的接入标记只认当前激活的 Agent，不再按「已配对 + 已安装」全量打标。
+// 2026-12-27：补 Codex 桌面端自动接上开关的状态读取与写入守卫。
+// 2026-12-27：补「记住上次选的 Agent / 重启自动连 / 没配对不白起」与 Agent 连接状态接口的守卫。
+// 2026-12-27：补 /api/workspaces 读取前按 Codex 项目清单对齐的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { createServer, shouldDisablePluginSelfUpdate, watchdogPidOf, useReachableDownloadUrl } = require('../src/server.js');
 const { targetKey } = require('../src/package-manager.js');
+const { createCodexDesktopPrefs } = require('../src/codex-desktop-prefs.js');
 
 async function startServer(t, options = {}) {
   const server = options.bare ? createServer() : createServer({ deps: options.deps || {}, mode: options.mode });
@@ -73,6 +81,8 @@ function makeDeps() {
       activate: async (id) => { calls.push(['activate', id]); return { ok: true, id }; },
       remove: async (id) => { calls.push(['remove', id]); return { ok: true, id }; },
     },
+    // 记住上次选的 Agent 也要假体：不然测到激活路径会写进真实的 ~/.dsh-desktop。
+    agentChoice: { read: () => '', remember: (id) => id },
     historyStore: {
       read: async (sessionId, opts) => { calls.push(['read', sessionId, opts]); return { ok: true, messages: [] }; },
     },
@@ -117,6 +127,51 @@ test('status 类接口返回统一形状', async (t) => {
   const capabilities = await call(base, 'GET', '/api/host/capabilities');
   assert.equal(capabilities.status, 200);
   assert.deepEqual(capabilities.json.capabilities, ['chat']);
+});
+
+test('/api/workspaces 读取前按 Codex 项目清单对齐再回', async (t) => {
+  const deps = makeDeps();
+  const projects = [{ id: 'p1', name: 'Codex 项目', paths: ['/tmp/codex'] }];
+  deps.workspaceRegistry = {
+    list: () => ({ ok: true, items: [{ workspaceId: 'w1', path: '/tmp/codex', title: 'Codex 项目' }] }),
+    reconcileProjects: (rows) => {
+      deps.calls.push(['reconcile', rows]);
+      return { ok: true, changed: true };
+    },
+  };
+  const { server, base } = await startServer(t, { deps });
+  server.client.capabilities = { project: { list: true } };
+  server.client.listProjects = async () => projects;
+
+  const res = await call(base, 'GET', '/api/workspaces');
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.deepEqual(res.json.items.map((item) => item.path), ['/tmp/codex']);
+  assert.deepEqual(deps.calls.find((entry) => entry[0] === 'reconcile')?.[1], projects);
+});
+
+test('Codex 桌面端自动接上开关：状态里能读、接口能写', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-desktop-codex-api-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const deps = {
+    ...makeDeps(),
+    codexDesktop: createCodexDesktopPrefs({ dataDir: dir, platform: 'darwin' }),
+  };
+  const { base } = await startServer(t, { deps });
+
+  const before = await call(base, 'GET', '/api/desktop/status');
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.json.codexDesktop, { supported: true, platform: 'darwin', autoReconnect: false });
+
+  const set = await call(base, 'POST', '/api/desktop/codex-desktop', { autoReconnect: true });
+  assert.equal(set.status, 200);
+  assert.equal(set.json.codexDesktop.autoReconnect, true);
+
+  const after = await call(base, 'GET', '/api/desktop/status');
+  assert.equal(after.json.codexDesktop.autoReconnect, true);
+
+  const bad = await call(base, 'POST', '/api/desktop/codex-desktop', { autoReconnect: 'yes' });
+  assert.equal(bad.status, 400);
 });
 
 test('activate 与预设增删把 POST 参数原样传给 deps', async (t) => {
@@ -372,7 +427,7 @@ test('Agent 列表未配对时接入状态全为 false，version 字段存在', 
   }
 });
 
-test('设备模式已配对时只有已安装条目标记接入', async (t) => {
+test('设备模式已配对但没激活 Agent 时不标接入', async (t) => {
   const deps = connectionDeps({
     paired: true,
     presets: [
@@ -385,10 +440,39 @@ test('设备模式已配对时只有已安装条目标记接入', async (t) => {
   const res = await call(base, 'GET', '/api/agent-presets');
   assert.equal(res.status, 200);
   assert.deepEqual(res.json.presets.map(({ id, connectedToApp }) => ({ id, connectedToApp })), [
-    { id: 'claude-code', connectedToApp: true },
+    { id: 'claude-code', connectedToApp: false },
     { id: 'codex', connectedToApp: false },
   ]);
   for (const row of res.json.presets) assert.equal(typeof row.version, 'string');
+});
+
+test('设备模式只把当前激活的 Agent 标成接入', async (t) => {
+  const deps = connectionDeps({
+    paired: true,
+    presets: [
+      { id: 'claude-code', installed: true },
+      { id: 'codex', installed: true },
+    ],
+  });
+  deps.agentRegistry.activate = async (id) => ({ ok: true, id, command: 'node' });
+  const { server, base } = await startServer(t, { deps });
+  Object.defineProperty(server.client, 'connected', { value: true, configurable: true });
+  server.client.connect = async () => ({ agentInfo: null });
+  server.client.close = () => {};
+
+  assert.equal((await call(base, 'POST', '/api/agent-presets/activate', { id: 'codex' })).status, 200);
+  const afterCodex = await call(base, 'GET', '/api/agent-presets');
+  assert.deepEqual(afterCodex.json.presets.map(({ id, connectedToApp }) => ({ id, connectedToApp })), [
+    { id: 'claude-code', connectedToApp: false },
+    { id: 'codex', connectedToApp: true },
+  ]);
+
+  assert.equal((await call(base, 'POST', '/api/agent-presets/activate', { id: 'claude-code' })).status, 200);
+  const afterClaude = await call(base, 'GET', '/api/agent-presets');
+  assert.deepEqual(afterClaude.json.presets.map(({ id, connectedToApp }) => ({ id, connectedToApp })), [
+    { id: 'claude-code', connectedToApp: true },
+    { id: 'codex', connectedToApp: false },
+  ]);
 });
 
 test('总控有启用槽位时只认对应 agent，未启用与其它 agent 都不接入', async (t) => {
@@ -448,11 +532,16 @@ test('/api/agent-catalog/refresh 与 GET 一样投影 version / connectedToApp',
     paired: true,
     presets: [{ id: 'claude-code', installed: true }],
   });
+  deps.agentRegistry.activate = async (id) => ({ ok: true, id, command: 'node' });
   deps.agentCatalog.refresh = async () => ({
     ok: true,
     agents: [{ id: 'claude-code', installed: true, version: '2.1.318' }],
   });
-  const { base } = await startServer(t, { deps });
+  const { server, base } = await startServer(t, { deps });
+  Object.defineProperty(server.client, 'connected', { value: true, configurable: true });
+  server.client.connect = async () => ({ agentInfo: null });
+  server.client.close = () => {};
+  assert.equal((await call(base, 'POST', '/api/agent-presets/activate', { id: 'claude-code' })).status, 200);
 
   const res = await call(base, 'POST', '/api/agent-catalog/refresh', {});
   assert.equal(res.status, 200);
@@ -590,6 +679,93 @@ test('Cursor 桌面端共享服务随槽位启动，不碰桌面窗口', async (
   server.bootstrapAgent();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(connectCount, 1);
+});
+
+test('Agent 连接状态接口给出连没连上、上次选的是谁', async (t) => {
+  const deps = makeDeps();
+  deps.agentChoice = { read: () => 'preset-1', remember: (id) => id };
+  deps.agentRegistry.list = async () => ({ ok: true, presets: [{ id: 'preset-1', name: '一号' }] });
+  const { server, base } = await startServer(t, { deps });
+
+  const disconnected = await call(base, 'GET', '/api/agent/status');
+  assert.equal(disconnected.status, 200);
+  assert.deepEqual(disconnected.json, {
+    ok: true, connected: false, activeId: null, lastAgentId: 'preset-1', lastAgentName: '一号',
+  });
+
+  Object.defineProperty(server.client, 'connected', { value: true, configurable: true });
+  const connected = await call(base, 'GET', '/api/agent/status');
+  assert.equal(connected.json.connected, true);
+});
+
+test('激活成功记下选中的 Agent，重启后据此自动连', async (t) => {
+  const remembered = [];
+  const deps = makeDeps();
+  deps.agentChoice = { read: () => '', remember: (id) => { remembered.push(id); return id; } };
+  deps.agentRegistry.activate = async () => ({ ok: true, command: 'node', args: [] });
+  const { server, base } = await startServer(t, { deps, mode: 'device' });
+  Object.defineProperty(server.client, 'connect', { value: async () => ({ agentInfo: null }), configurable: true });
+
+  const res = await call(base, 'POST', '/api/agent-presets/activate', { id: 'preset-9' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(remembered, ['preset-9']);
+});
+
+test('设备模式重启后按上次选的 Agent 自动连回来', async (t) => {
+  let connectCount = 0;
+  const deps = makeDeps();
+  deps.agentChoice = { read: () => 'claude', remember: (id) => id };
+  deps.pairingManager.status = async () => ({ ok: true, paired: true, devices: [{ deviceId: 'phone-1' }] });
+  deps.agentRegistry.activate = async () => ({ ok: true, command: 'claude', args: [] });
+  const { server } = await startServer(t, { deps, mode: 'device' });
+  Object.defineProperty(server.client, 'connected', { get: () => connectCount > 0, configurable: true });
+  Object.defineProperty(server.client, 'connect', {
+    value: async () => { connectCount += 1; },
+    configurable: true,
+  });
+
+  server.bootstrapAgent();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(connectCount, 1);
+});
+
+test('没配过手机就不白起 Agent', async (t) => {
+  let connectCount = 0;
+  const deps = makeDeps();
+  deps.agentChoice = { read: () => 'claude', remember: (id) => id };
+  deps.agentRegistry.activate = async () => ({ ok: true, command: 'claude', args: [] });
+  const { server } = await startServer(t, { deps, mode: 'device' });
+  Object.defineProperty(server.client, 'connected', { value: false, configurable: true });
+  Object.defineProperty(server.client, 'connect', {
+    value: async () => { connectCount += 1; },
+    configurable: true,
+  });
+
+  server.bootstrapAgent();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(connectCount, 0);
+});
+
+test('上次选的是桌面端也自动连共享服务（不碰窗口）', async (t) => {
+  let connectCount = 0;
+  const deps = makeDeps();
+  deps.agentChoice = { read: () => 'codex-desktop', remember: (id) => id };
+  deps.pairingManager.status = async () => ({ ok: true, paired: true, devices: [{ deviceId: 'phone-1' }] });
+  deps.agentRegistry.activate = async () => ({ ok: true, command: 'codex', args: ['app-server'] });
+  deps.agentCatalog = { get: () => ({ agent: { vendor: 'codex-desktop' } }) };
+  const { server, base } = await startServer(t, { deps, mode: 'device' });
+  Object.defineProperty(server.client, 'connected', { get: () => connectCount > 0, configurable: true });
+  Object.defineProperty(server.client, 'connect', {
+    value: async () => { connectCount += 1; },
+    configurable: true,
+  });
+
+  server.bootstrapAgent();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(connectCount, 1);
+  // 共享服务连上之后不该再摆「Agent 还没启动」那条提示。
+  const notice = await call(base, 'GET', '/api/host-notice');
+  assert.equal(notice.json.notice, null);
 });
 
 test('外链转系统浏览器只收 http/https', async (t) => {

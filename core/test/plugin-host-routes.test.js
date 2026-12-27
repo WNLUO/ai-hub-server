@@ -28,7 +28,7 @@ test('插件宿主转发非移动的插件路由，移动 API 留给换代适配
     '}',
   ].join('\n'));
 
-  const pluginDir = path.dirname(require.resolve('dsh-mobile-plugin/package.json'));
+  const pluginDir = path.resolve(__dirname, '../../../dsh-mobile-plugin');
   const cordisDir = path.dirname(require.resolve('@deepseek-ai/cordis/package.json', { paths: [pluginDir] }));
   fs.mkdirSync(path.join(dir, 'node_modules', '@deepseek-ai'), { recursive: true });
   fs.symlinkSync(cordisDir, path.join(dir, 'node_modules', '@deepseek-ai', 'cordis'), 'dir');

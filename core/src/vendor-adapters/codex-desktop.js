@@ -4,6 +4,8 @@
 // （由本适配器负责启动），自己的会话也落在那个服务里。这里对外伪装成 ACP v2 stdio Agent，
 // 把 session/* 翻成 thread/* / turn/*；同一套共享服务让 App 和桌面窗口看到同一批会话。
 // 该路径依赖 Codex 桌面端未公开的 CODEX_APP_SERVER_WS_URL 启动开关，版本变化时需要重测。
+// 2026-12-27：接入 Codex 的快速模式（serviceTier）：模型清单给快速档才出「快速模式」开关，
+// 用 thread/settings/update 立即落线程设置，旧版 app-server 不支持时留给下一轮 turn/start。
 // 2026-12-16：断线自动重连；权限按用户选择授予；模型/推理强度随下一轮下发；历史补全到工具过程。
 // 同日再补：阻塞提问与表单/链接请求改走 dsh/interaction/request；审批卡片带上命令、文件与权限摘要。
 // 2026-12-20：connect() 不再自动打开或重启桌面端，改为给出 desktopNotice()，用户点按钮才执行。
@@ -18,6 +20,7 @@
 // 重开一次；连续三次不成或 30 秒内不重复，免得和用户抢窗口。
 // 2026-12-27：归档接上 Codex 自己那份——session/archive|unarchive 翻成 thread/archive|unarchive；
 // 清单按调用方要求带回归档线程（App 的归档页），桌面窗口自己的列表仍然只拿未归档的。
+// 2026-12-27：项目清单接通 project/list|create|update|delete|move，App 与 Codex 侧栏共用同一份工作区。
 
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
@@ -1057,6 +1060,9 @@ function createCodexDesktopAdapter({
   let managedDesktop = null;
   let clientInteractionsSupported = false;
   let modelCatalog = null;
+  // Codex 的管理要求也可能整体关掉快速模式；读不到要求（老版本）时按「模型有档就可用」处理。
+  let fastModeAllowed = true;
+  let speedPolicyChecked = false;
   let reconnectTimer = null;
   let reconnectAttempts = 0;
   let autoReconnectTimer = null;
@@ -1525,11 +1531,36 @@ function createCodexDesktopAdapter({
     const current = await ensureBackend();
     const result = await current.request('model/list', { limit: 100 });
     const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.models) ? result.models : []);
+    if (!speedPolicyChecked) {
+      speedPolicyChecked = true;
+      try {
+        const policy = await current.request('configRequirements/read');
+        const flag = policy?.requirements?.featureRequirements?.fast_mode;
+        if (typeof flag === 'boolean') fastModeAllowed = flag;
+      } catch { /* 老 app-server 没有这个要求查询，按允许处理 */ }
+    }
     modelCatalog = rows;
     return modelCatalog;
   }
 
-  function configOptionsFor(model, effort) {
+  /** Codex 桌面端认「快速」的同一口径：id/name 为 fast 或 priority（见其 serviceTiers）。 */
+  function isFastTier(value) {
+    const token = text(value).toLowerCase();
+    return token === 'fast' || token === 'priority';
+  }
+
+  /** 当前模型可用的快速档；没有就不出开关。旧版目录只有 additionalSpeedTiers 也兼容。 */
+  function fastTierOf(model) {
+    if (!fastModeAllowed) return null;
+    const tiers = Array.isArray(model?.serviceTiers) ? model.serviceTiers : [];
+    const found = tiers.find((tier) => isFastTier(tier?.id) || isFastTier(tier?.name));
+    if (found) return { id: text(found.id), name: text(found.name) };
+    const legacy = Array.isArray(model?.additionalSpeedTiers) ? model.additionalSpeedTiers : [];
+    const legacyId = legacy.map((item) => text(item)).find((id) => isFastTier(id));
+    return legacyId ? { id: legacyId, name: 'Fast' } : null;
+  }
+
+  function configOptionsFor(model, effort, serviceTier) {
     const rows = Array.isArray(modelCatalog) ? modelCatalog : [];
     const modelOptions = rows.map((row) => {
       const id = text(row.id ?? row.model);
@@ -1583,6 +1614,16 @@ function createCodexDesktopAdapter({
         options: effortOptions,
       });
     }
+    const fastTier = active ? fastTierOf(active) : null;
+    if (fastTier && fastTier.id) {
+      options.push({
+        id: 'fastMode',
+        name: '快速模式',
+        category: 'speed',
+        type: 'boolean',
+        currentValue: isFastTier(serviceTier),
+      });
+    }
     return options;
   }
 
@@ -1590,19 +1631,21 @@ function createCodexDesktopAdapter({
     const previous = sessions.get(threadId) || {};
     const model = text(thread?.model ?? fallback.model ?? previous.model);
     const effort = text(thread?.reasoningEffort ?? fallback.effort ?? previous.effort);
+    const serviceTier = text(thread?.serviceTier ?? fallback.serviceTier ?? previous.serviceTier);
     const row = {
       ...previous,
       cwd: rawPath(thread?.cwd ?? fallback.cwd ?? previous.cwd),
       title: sessionTitleOf(thread, fallback.title ?? previous.title),
       model,
       effort,
+      serviceTier,
     };
     try {
       await models();
     } catch {
       // 模型目录拿不到不影响会话本身。
     }
-    row.configOptions = configOptionsFor(row.model, row.effort);
+    row.configOptions = configOptionsFor(row.model, row.effort, row.serviceTier);
     sessions.set(threadId, row);
     return row;
   }
@@ -1692,6 +1735,18 @@ function createCodexDesktopAdapter({
       // 归档变了就丢掉缓存行：桌面窗口自己的 `/api/sessions` 只查未归档，缓存行会把它又
       // unshift 回列表，看着像「桌面端还留着这条对话」（2026-12-27 用户反馈）。
       if (method === 'thread/archived') sessions.delete(sessionId);
+      return;
+    }
+    if (method === 'thread/settings/updated') {
+      // 桌面端自己拨了速度 / 开关时，把同一份线程状态抄回来，下一轮和下次读取才不会旧。
+      const row = sessions.get(sessionId);
+      const settings = isObject(params.threadSettings) ? params.threadSettings : null;
+      if (row && settings && Object.prototype.hasOwnProperty.call(settings, 'serviceTier')) {
+        row.serviceTier = text(settings.serviceTier);
+        if (Array.isArray(modelCatalog)) {
+          row.configOptions = configOptionsFor(row.model, row.effort, row.serviceTier);
+        }
+      }
       return;
     }
     if (method === 'turn/started') {
@@ -2120,6 +2175,9 @@ function createCodexDesktopAdapter({
         input,
         ...(text(row.model) ? { model: text(row.model) } : {}),
         ...(text(row.effort) ? { effort: text(row.effort) } : {}),
+        // 快速模式也是线程级设置；旧 app-server 没有 thread/settings/update 时靠这里补上。
+        ...(Object.prototype.hasOwnProperty.call(row, 'serviceTier')
+          ? { serviceTier: text(row.serviceTier) || null } : {}),
       });
       const turn = result?.turn || result || {};
       entry.messageId = text(turn.id);
@@ -2135,6 +2193,16 @@ function createCodexDesktopAdapter({
     const request = {};
     const targetCwd = rawPath(params.cwd);
     if (targetCwd) request.cwd = targetCwd;
+    if (params.fastMode === true) {
+      // 新对话页先拨好的快速模式：建线程时就把线程级速度定下来，第一轮直接按快速跑。
+      // 默认模型没有快速档（或管理要求禁用）时不悄悄降级，明确拒绝这次建会话。
+      const catalog = await models();
+      const rows = Array.isArray(catalog) ? catalog : [];
+      const defaultRow = rows.find((row) => row && row.isDefault) || rows[0];
+      const fastTier = defaultRow ? fastTierOf(defaultRow) : null;
+      if (!fastTier || !fastTier.id) throw new Error('当前 Codex 模型不支持快速模式');
+      request.serviceTier = fastTier.id;
+    }
     const created = await current.request('thread/start', request);
     const thread = created?.thread || created || {};
     const id = text(thread.id);
@@ -2143,6 +2211,8 @@ function createCodexDesktopAdapter({
       cwd: targetCwd || rawPath(thread.cwd),
       model: text(created.model ?? thread.model),
       effort: text(created.reasoningEffort ?? thread.reasoningEffort),
+      ...(created && Object.prototype.hasOwnProperty.call(created, 'serviceTier')
+        ? { serviceTier: text(created.serviceTier) } : {}),
     });
     return {
       sessionId: id,
@@ -2215,26 +2285,48 @@ function createCodexDesktopAdapter({
       const currentModel = text(fallback.id ?? fallback.model);
       const currentEffort = text(fallback.defaultReasoningEffort)
         || text((Array.isArray(fallback.supportedReasoningEfforts) ? fallback.supportedReasoningEfforts[0]?.reasoningEffort : ''));
-      configOptions = configOptionsFor(currentModel, currentEffort);
+      configOptions = configOptionsFor(currentModel, currentEffort, '');
     } catch {
       configOptions = [];
     }
     try {
-      const projectResult = await current.request('project/list', { limit: 200 });
-      const rows = Array.isArray(projectResult?.data)
-        ? projectResult.data
-        : (Array.isArray(projectResult?.projects) ? projectResult.projects : []);
-      projects = rows.map((project) => ({
-        id: text(project?.id),
-        name: text(project?.name),
-        paths: (Array.isArray(project?.roots) ? project.roots : [])
-          .map((root) => rawPath(root?.path))
-          .filter(Boolean),
-      })).filter((project) => project.paths.length > 0);
+      projects = await listProjects(current);
     } catch {
       projects = [];
     }
     return { sessions: out, configOptions, projects };
+  }
+
+  function projectRow(project) {
+    return {
+      id: text(project?.id),
+      name: text(project?.name),
+      paths: (Array.isArray(project?.roots) ? project.roots : [])
+        .map((root) => rawPath(root?.path))
+        .filter(Boolean),
+    };
+  }
+
+  /** Codex 的项目清单，按 Codex 返回顺序翻完所有页。 */
+  async function listProjects(current) {
+    const rows = [];
+    const seenCursors = new Set();
+    let cursor = null;
+    for (let page = 0; page < 20; page += 1) {
+      const result = await current.request('project/list', {
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      });
+      const pageRows = Array.isArray(result?.data)
+        ? result.data
+        : (Array.isArray(result?.projects) ? result.projects : []);
+      rows.push(...pageRows);
+      const next = text(result?.nextCursor);
+      if (!next || pageRows.length === 0 || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+    return rows.map(projectRow).filter((project) => project.id && project.paths.length > 0);
   }
 
   /** 归档 / 取消归档：翻成 Codex 自己的 thread/archive|unarchive，桌面端与 App 看到同一份。 */
@@ -2248,8 +2340,9 @@ function createCodexDesktopAdapter({
   async function handleSessionResume(sessionId, params) {
     const current = await ensureBackend();
     let thread = null;
+    let resumed = null;
     try {
-      await current.request('thread/resume', { threadId: sessionId, excludeTurns: true });
+      resumed = await current.request('thread/resume', { threadId: sessionId, excludeTurns: true });
     } catch (error) {
       if (!sessions.has(sessionId)) throw error;
     }
@@ -2263,6 +2356,8 @@ function createCodexDesktopAdapter({
     const row = await rememberSession(sessionId, thread, {
       cwd: rawPath(params.cwd) || cached.cwd,
       title: cached.title,
+      ...(resumed && Object.prototype.hasOwnProperty.call(resumed, 'serviceTier')
+        ? { serviceTier: text(resumed.serviceTier) } : {}),
     });
     if (thread) await replayHistory(sessionId);
     return {
@@ -2273,22 +2368,42 @@ function createCodexDesktopAdapter({
   }
 
   async function handleSetConfig(sessionId, params) {
-    await ensureBackend();
+    const current = await ensureBackend();
     const configId = text(params.configId ?? params.id);
-    const value = text(params.value);
-    if (!sessionId || !configId || !value) {
+    const value = typeof params.value === 'string' ? text(params.value) : '';
+    const hasValue = typeof params.value === 'boolean' || value !== '';
+    if (!sessionId || !configId || !hasValue) {
       throw new Error('sessionId、configId 与 value 不能为空');
     }
-    const row = sessions.get(sessionId) || { cwd: '', title: '', model: '', effort: '' };
+    const row = sessions.get(sessionId) || { cwd: '', title: '', model: '', effort: '', serviceTier: '' };
     const patch = {};
     if (configId === 'model' || configId === 'codex') patch.model = value;
     else if (configId === 'effort') patch.effort = value;
+    else if (configId === 'fastMode') {
+      if (typeof params.value === 'boolean') patch.fastMode = params.value;
+      else if (value === 'true' || value === 'on') patch.fastMode = true;
+      else if (value === 'false' || value === 'off') patch.fastMode = false;
+      else throw new Error('快速模式只接受开关值');
+    }
     else throw new Error(`不支持的配置项: ${configId}`);
     let catalog = null;
     try {
       catalog = await models();
     } catch {
       // 目录暂时拿不到就不拦，下一轮失败时由 Codex 自己报错。
+    }
+    let fastTier = null;
+    if (patch.fastMode !== undefined) {
+      if (!Array.isArray(catalog) || catalog.length === 0) {
+        throw new Error('暂时拿不到 Codex 模型目录，无法切换快速模式');
+      }
+      const modelIdOf = (item) => text(item && (item.id ?? item.model));
+      const activeForFast = (patch.model ? catalog.find((item) => modelIdOf(item) === patch.model) : null)
+        || (row.model ? catalog.find((item) => modelIdOf(item) === text(row.model)) : null)
+        || catalog.find((item) => item && item.isDefault)
+        || catalog[0];
+      fastTier = activeForFast ? fastTierOf(activeForFast) : null;
+      if (patch.fastMode && (!fastTier || !fastTier.id)) throw new Error('当前模型不支持快速模式');
     }
     if (Array.isArray(catalog) && catalog.length) {
       const modelId = (item) => text(item && (item.id ?? item.model));
@@ -2308,11 +2423,26 @@ function createCodexDesktopAdapter({
           throw new Error(`模型 ${modelId(active)} 不支持推理强度: ${patch.effort}`);
         }
       }
+      // 换到不支持快速档的模型时清掉旧的快速档，避免下一轮带着模型不认的 tier。
+      if (patch.model && active && isFastTier(row.serviceTier) && !fastTierOf(active)) {
+        row.serviceTier = '';
+      }
     }
-    // 新选的值记在会话上，下一轮 turn/start 带给 Codex；协议里没有 thread/settings/update 请求。
+    // 新选的值记在会话上，下一轮 turn/start 带给 Codex。
     if (patch.model) row.model = patch.model;
     if (patch.effort) row.effort = patch.effort;
-    row.configOptions = configOptionsFor(row.model, row.effort);
+    if (patch.fastMode !== undefined) {
+      const nextTier = patch.fastMode ? text(fastTier && fastTier.id) : '';
+      row.serviceTier = nextTier;
+      // 新版 Codex app-server 可立即写线程设置；旧版没有这个请求就靠下一轮 turn/start 补上。
+      try {
+        await current.request('thread/settings/update', {
+          threadId: sessionId,
+          serviceTier: nextTier || null,
+        });
+      } catch { /* 下一轮 turn/start 会再带一次 */ }
+    }
+    row.configOptions = configOptionsFor(row.model, row.effort, row.serviceTier);
     sessions.set(sessionId, row);
     return { configOptions: row.configOptions };
   }
@@ -2344,6 +2474,15 @@ function createCodexDesktopAdapter({
             archive: true,
             unarchive: true,
           },
+          // 工作区即 Codex 项目：清单与写操作都走 Codex 自己的 project/*，
+          // 手机与桌面窗口看到的是同一批项目，不再各存一份。
+          project: {
+            list: true,
+            create: true,
+            update: true,
+            delete: true,
+            move: true,
+          },
         },
         authMethods: [],
       });
@@ -2359,6 +2498,77 @@ function createCodexDesktopAdapter({
     }
     if (method === 'session/list') {
       respond(await handleSessionList(params));
+      return;
+    }
+    if (method === 'project/list') {
+      const current = await ensureBackend();
+      respond({ projects: await listProjects(current) });
+      return;
+    }
+    if (method === 'project/create') {
+      const current = await ensureBackend();
+      const target = rawPath(params.path);
+      if (!target) {
+        respond(undefined, { code: -32602, message: 'path 必须是非空绝对路径' });
+        return;
+      }
+      const title = text(params.title) || pathModule.basename(target) || target;
+      const existing = (await listProjects(current)).find((project) => project.paths.includes(target));
+      if (existing) {
+        respond({ project: existing });
+        return;
+      }
+      const result = await current.request('project/create', {
+        idempotencyKey: text(params.idempotencyKey) || randomUUID(),
+        name: title,
+        roots: [{ path: target }],
+      });
+      const project = projectRow(result?.project);
+      respond({ project: project.id ? project : { id: '', name: title, paths: [target] } });
+      return;
+    }
+    if (method === 'project/update') {
+      const current = await ensureBackend();
+      const projectId = text(params.projectId);
+      if (!projectId) {
+        respond(undefined, { code: -32602, message: 'projectId 不能为空' });
+        return;
+      }
+      const payload = { projectId };
+      const name = text(params.name);
+      if (name) payload.name = name;
+      if (Array.isArray(params.paths)) {
+        const roots = params.paths.map((value) => rawPath(value)).filter(Boolean).map((value) => ({ path: value }));
+        if (roots.length) payload.roots = roots;
+      }
+      const result = await current.request('project/update', payload);
+      respond({ project: projectRow(result?.project) });
+      return;
+    }
+    if (method === 'project/delete') {
+      const current = await ensureBackend();
+      const projectId = text(params.projectId);
+      if (!projectId) {
+        respond(undefined, { code: -32602, message: 'projectId 不能为空' });
+        return;
+      }
+      await current.request('project/delete', { projectId });
+      respond({});
+      return;
+    }
+    if (method === 'project/move') {
+      const current = await ensureBackend();
+      const projectId = text(params.projectId);
+      if (!projectId) {
+        respond(undefined, { code: -32602, message: 'projectId 不能为空' });
+        return;
+      }
+      const beforeProjectId = text(params.beforeProjectId);
+      await current.request('project/move', {
+        projectId,
+        ...(beforeProjectId ? { beforeProjectId } : {}),
+      });
+      respond({});
       return;
     }
     if (method === 'session/archive' || method === 'session/unarchive') {
@@ -2439,7 +2649,11 @@ function createCodexDesktopAdapter({
       const created = result?.thread || result || {};
       const id = text(created.id ?? result?.threadId);
       if (!id) throw new Error('Codex 没有返回分叉后的会话 id');
-      await rememberSession(id, created, { cwd: sessions.get(sessionId)?.cwd || '' });
+      await rememberSession(id, created, {
+        cwd: sessions.get(sessionId)?.cwd || '',
+        ...(result && Object.prototype.hasOwnProperty.call(result, 'serviceTier')
+          ? { serviceTier: text(result.serviceTier) } : {}),
+      });
       respond({ sessionId: id });
       return;
     }

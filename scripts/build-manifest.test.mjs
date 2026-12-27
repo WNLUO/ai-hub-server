@@ -1,6 +1,7 @@
 'use strict'
 
 // 2026-12-20：多平台更新清单的纯逻辑：平台键、地址、校验和；错一项就是整类用户收不到更新。
+// 2026-12-27：补一条「外壳与核心各用独立基址」的守卫，防止核心包又指回固定渠道 tag。
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -88,6 +89,38 @@ test('核心清单：每个平台一项地址与 sha256，版本取核心自己�
     'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/AI-HUB-Core-0.5.300-darwin-aarch64.tar.gz',
   )
   assert.equal(coreManifest.platforms['windows-x86_64'].sha256, 'a'.repeat(64))
+})
+
+test('核心清单可以指向版本 release，外壳清单仍指固定入口', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsh-manifest-core-tag-'))
+  writeMeta(root, 'darwin-aarch64', {
+    version: '0.1.16',
+    installer: 'darwin-aarch64.dmg',
+    bundle: 'darwin-aarch64.app.tar.gz',
+    core: {
+      name: 'AI-HUB-Core-0.5.301-darwin-aarch64.tar.gz',
+      version: '0.5.301',
+      sha256: 'c'.repeat(64),
+    },
+  })
+  const { manifest, coreManifest } = buildManifest({
+    artifactsDir: root,
+    version: '0.1.16',
+    baseUrl: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/',
+    coreBaseUrl: 'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-core-v0.5.301/',
+  })
+  assert.equal(
+    manifest.platforms['darwin-aarch64'].url,
+    'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest/darwin-aarch64.app.tar.gz',
+  )
+  assert.equal(
+    coreManifest.platforms['darwin-aarch64'].url,
+    'https://github.com/WNLUO/ai-hub-server/releases/download/desktop-core-v0.5.301/AI-HUB-Core-0.5.301-darwin-aarch64.tar.gz',
+  )
+  assert.equal(
+    coreManifest.platforms['darwin-aarch64'].sha256,
+    'c'.repeat(64),
+  )
 })
 
 test('核心清单：带 npm 备源时输出 sources 两项，各自 sha256 独立', () => {

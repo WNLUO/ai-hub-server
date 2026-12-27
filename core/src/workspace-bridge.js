@@ -4,12 +4,16 @@
 // 2026-12-23：手机侧「添加工作区」是全文件系统浏览与采纳，路径不按已登记根划沙箱。
 // 只让写操作改 registry 自己的 JSON：登记与新建文件夹都不删目录、不碰用户已有文件。
 // 所有路径先 path.resolve 校验绝对与无 .. 穿越，目录浏览形状与插件自带 browse 对齐。
+// 2026-12-27：接上 Codex 项目同步——增/改名/删/排序先落到宿主项目，再改本地登记，两边界面对齐。
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 const MAX_ENTRIES = 1000;
+// Codex 项目同步只是登记层面的操作，不能把手机的工作区写入一直拖到 ACP 默认 30 秒超时。
+const PROJECT_SYNC_TIMEOUT_MS = 4000;
+const PROJECT_DELETE_TIMEOUT_MS = 3000;
 
 function ok(value) {
   return { result: { ok: true, value } };
@@ -21,6 +25,17 @@ function fail(code, message) {
 
 function messageOf(error) {
   return error && typeof error.message === 'string' ? error.message : String(error);
+}
+
+function withDeadline(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Codex 项目同步超时（${ms}ms）`)), ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
 }
 
 function iso(value) {
@@ -72,6 +87,9 @@ function project(row) {
     path: typeof item.path === 'string' ? item.path : '',
     title: typeof item.title === 'string' ? item.title : '',
     sessionIds: unique(item.sessionIds),
+    ...(Array.isArray(item.directories) && item.directories.length > 1
+      ? { directories: unique(item.directories) }
+      : {}),
     createdAt: iso(item.createdAt),
     updatedAt: iso(item.updatedAt),
   };
@@ -142,6 +160,9 @@ function createWorkspaceBridge(options = {}) {
   const registry = options && typeof options === 'object' && options.registry && typeof options.registry === 'object'
     ? options.registry
     : {};
+  const projects = options && typeof options === 'object' && options.projects && typeof options.projects === 'object'
+    ? options.projects
+    : null;
 
   function wrap(handler) {
     return (input) => {
@@ -150,10 +171,16 @@ function createWorkspaceBridge(options = {}) {
       if (payload.payload && typeof payload.payload === 'object' && !Array.isArray(payload.payload)) {
         payload = payload.payload;
       }
+      const failure = (error) => fail(
+        error && typeof error.code === 'string' && error.code ? error.code : 'workspace-unavailable',
+        `工作区后端不可用: ${messageOf(error)}`,
+      );
       try {
-        return handler(payload);
+        const out = handler(payload);
+        if (out && typeof out.then === 'function') return out.catch(failure);
+        return out;
       } catch (error) {
-        return fail('workspace-unavailable', `工作区后端不可用: ${messageOf(error)}`);
+        return failure(error);
       }
     };
   }
@@ -193,15 +220,35 @@ function createWorkspaceBridge(options = {}) {
     if (typeof registry.register !== 'function') return fail('backend-unavailable', '工作区登记没有实现 register');
     const checked = checkTarget(payload.path);
     if (checked.error) return fail('outside-workspace', checked.error);
-    const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : undefined;
-    const added = registry.register({ path: checked.value, ...(title ? { title } : {}) });
-    if (added && added.ok === false && added.error && added.error.code === 'duplicate-path') {
-      const existing = findRowByPath(registry, checked.value);
-      if (existing) return ok({ workspace: project(existing), created: false });
+    const existing = findRowByPath(registry, checked.value);
+    if (existing) {
+      if (!projects || typeof projects.ensureProject !== 'function') {
+        return ok({ workspace: project(existing), created: false });
+      }
+      // 老登记里可能还有 Codex 项目清单里没有的本地行；这次「添加」顺手补进 Codex，
+      // 否则下一次清单对齐会把它当已删除项目清掉。
+      return withDeadline(projects.ensureProject({ path: checked.value, title: existing.title }), PROJECT_SYNC_TIMEOUT_MS).then(
+        () => ok({ workspace: project(existing), created: false }),
+        (error) => fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`),
+      );
     }
-    const result = fromRegistry(added, 'workspace-create-failed');
-    if (result.result.ok === false) return result;
-    return ok({ workspace: project(added.item || added.workspace), created: true });
+    const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : undefined;
+    const register = (resolvedTitle) => {
+      const added = registry.register({ path: checked.value, ...(resolvedTitle ? { title: resolvedTitle } : {}) });
+      if (added && added.ok === false && added.error && added.error.code === 'duplicate-path') {
+        const found = findRowByPath(registry, checked.value);
+        if (found) return ok({ workspace: project(found), created: false });
+      }
+      const result = fromRegistry(added, 'workspace-create-failed');
+      if (result.result.ok === false) return result;
+      return ok({ workspace: project(added.item || added.workspace), created: true });
+    };
+    if (!projects || typeof projects.ensureProject !== 'function') return register(title);
+    return withDeadline(projects.ensureProject({ path: checked.value, title }), PROJECT_SYNC_TIMEOUT_MS).then((synced) => {
+      const resolved = title
+        || (synced && typeof synced.name === 'string' && synced.name.trim() ? synced.name.trim() : undefined);
+      return register(resolved);
+    }, (error) => fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`));
   });
 
   const rename = wrap((payload) => {
@@ -209,24 +256,52 @@ function createWorkspaceBridge(options = {}) {
     if (owned.code) return fail(owned.code, owned.message);
     const title = typeof payload.title === 'string' ? payload.title.trim() : '';
     if (!title) return fail('bad-request', 'title 必须是非空字符串');
-    if (typeof registry.update !== 'function') {
-      return fail('backend-unavailable', '工作区登记没有实现 rename 所需的 update');
-    }
-    const updated = fromRegistry(
-      registry.update({ workspaceId: owned.row.workspaceId, title }),
-      'workspace-rename-failed',
+    const apply = () => {
+      if (typeof registry.update !== 'function') {
+        return fail('backend-unavailable', '工作区登记没有实现 rename 所需的 update');
+      }
+      const updated = fromRegistry(
+        registry.update({ workspaceId: owned.row.workspaceId, title }),
+        'workspace-rename-failed',
+      );
+      if (updated.result.ok === false) return updated;
+      return ok({ workspace: project(updated.result.value.item) });
+    };
+    if (!projects || typeof projects.renameProject !== 'function') return apply();
+    return withDeadline(projects.renameProject({ path: owned.row.path, title }), PROJECT_SYNC_TIMEOUT_MS).then(
+      apply,
+      (error) => fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`),
     );
-    if (updated.result.ok === false) return updated;
-    return ok({ workspace: project(updated.result.value.item) });
   });
 
   const remove = wrap((payload) => {
     const owned = ownedRow(payload.workspaceId);
     if (owned.code) return fail(owned.code, owned.message);
-    if (typeof registry.unregister !== 'function') return fail('backend-unavailable', '工作区登记没有实现 unregister');
-    const result = fromRegistry(registry.unregister(owned.row.workspaceId), 'workspace-remove-failed');
-    if (result.result.ok === false) return result;
-    return ok({ workspaceId: owned.row.workspaceId, deleted: true, removed: true });
+    const synced = Boolean(projects && typeof projects.deleteProject === 'function');
+    const apply = () => {
+      if (typeof registry.unregister !== 'function') return fail('backend-unavailable', '工作区登记没有实现 unregister');
+      const removed = registry.unregister(owned.row.workspaceId);
+      // Codex 项目刚删完，列表同步可能先一步把本地行收走；这不是失败。
+      if (synced && removed && removed.ok === false && removed.error && removed.error.code === 'not-found') {
+        return ok({ workspaceId: owned.row.workspaceId, deleted: true, removed: true });
+      }
+      const result = fromRegistry(removed, 'workspace-remove-failed');
+      if (result.result.ok === false) return result;
+      return ok({ workspaceId: owned.row.workspaceId, deleted: true, removed: true });
+    };
+    if (!synced) return apply();
+    return withDeadline(projects.deleteProject({ path: owned.row.path }), PROJECT_DELETE_TIMEOUT_MS).then(
+      apply,
+      (error) => {
+        // Codex 没连上 / 超时：先把 App 这边的登记删掉并记下待补删，下一次清单对齐时再删项目。
+        // 否则删除要等 ACP 默认超时，手机侧会看到「连接未完成」，而这一行又留了下来。
+        if (registry && typeof registry.deferProjectDelete === 'function') {
+          registry.deferProjectDelete(owned.row.path);
+          return apply();
+        }
+        return fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`);
+      },
+    );
   });
 
   const move = wrap((payload) => {
@@ -237,12 +312,19 @@ function createWorkspaceBridge(options = {}) {
     }
     const checked = checkTarget(payload.path);
     if (checked.error) return fail('outside-workspace', checked.error);
-    const updated = fromRegistry(
-      registry.update({ workspaceId: owned.row.workspaceId, path: checked.value }),
-      'workspace-move-failed',
+    const apply = () => {
+      const updated = fromRegistry(
+        registry.update({ workspaceId: owned.row.workspaceId, path: checked.value }),
+        'workspace-move-failed',
+      );
+      if (updated.result.ok === false) return updated;
+      return ok({ workspace: project(updated.result.value.item) });
+    };
+    if (!projects || typeof projects.changePath !== 'function') return apply();
+    return withDeadline(projects.changePath({ from: owned.row.path, to: checked.value, title: owned.row.title }), PROJECT_SYNC_TIMEOUT_MS).then(
+      apply,
+      (error) => fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`),
     );
-    if (updated.result.ok === false) return updated;
-    return ok({ workspace: project(updated.result.value.item) });
   });
 
   const moveSession = wrap((payload) => {
@@ -274,12 +356,23 @@ function createWorkspaceBridge(options = {}) {
     }
     const ids = list().result.value.items.map((item) => item.workspaceId).filter((id) => id !== owned.row.workspaceId);
     const before = typeof payload.beforeWorkspaceId === 'string' ? payload.beforeWorkspaceId.trim() : '';
-    const at = before ? ids.indexOf(before) : -1;
-    if (at >= 0) ids.splice(at, 0, owned.row.workspaceId);
-    else ids.push(owned.row.workspaceId);
-    const updated = fromRegistry(registry.setWorkspaceOrder(ids), 'workspace-order-failed');
-    if (updated.result.ok === false) return updated;
-    return ok({ workspaceIds: updated.result.value.workspaceIds });
+    const apply = () => {
+      const at = before ? ids.indexOf(before) : -1;
+      if (at >= 0) ids.splice(at, 0, owned.row.workspaceId);
+      else ids.push(owned.row.workspaceId);
+      const updated = fromRegistry(registry.setWorkspaceOrder(ids), 'workspace-order-failed');
+      if (updated.result.ok === false) return updated;
+      return ok({ workspaceIds: updated.result.value.workspaceIds });
+    };
+    if (!projects || typeof projects.moveProject !== 'function') return apply();
+    const beforeRow = before ? findRow(registry, before) : null;
+    return withDeadline(projects.moveProject({
+      path: owned.row.path,
+      beforePath: beforeRow && beforeRow.row ? beforeRow.row.path : '',
+    }), PROJECT_SYNC_TIMEOUT_MS).then(
+      apply,
+      (error) => fail('workspace-project-sync-failed', `Codex 项目同步失败: ${messageOf(error)}`),
+    );
   });
 
   function flag(method, payload) {
