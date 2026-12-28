@@ -2,6 +2,7 @@
 // 2026-12-25：公开仓 CI 内直接把服务端产物推到镜像线路，不再经过本机下载再上传。
 // 2026-12-28：统一用单个 Cloudflare API Token；推送后自动同步 R2 白名单、清掉三条线路缓存再复核。
 // 2026-12-28：外壳发版生成的无版本固定别名放进 artifacts/aliases/，随核心包一起推到每条线路。
+// 2026-12-29：核心发版清理节点时只删旧核心包，不删外壳发版常驻的安装包与固定别名。
 // 用法：node scripts/push-mirrors.mjs --artifacts artifacts --version 0.1.16
 // 凭据来自 Actions Secrets：MIRROR_SSH_KEY / MIRROR_KNOWN_HOSTS / CLOUDFLARE_API_TOKEN；
 // 账号与区域 ID 默认取项目固定值，也可用 CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ZONE_ID 覆盖。
@@ -19,6 +20,12 @@ const ACCOUNT = process.env.CLOUDFLARE_ACCOUNT_ID || 'd4e5a11b5350adbf467b08edd7
 const ZONE = process.env.CLOUDFLARE_ZONE_ID || '7b9d065d01abdfc32a7afa4abbc56450';
 const PURGE_BATCH_SIZE = 30;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SHELL_ALIASES = Object.freeze([
+  'AI-HUB-Server-windows-x86_64.exe',
+  'AI-HUB-Server-darwin-aarch64.dmg',
+  'AI-HUB-Server-darwin-x86_64.dmg',
+  'AI-HUB-Server-linux-x86_64.AppImage',
+]);
 const TARGETS = [
   { id: 'r2', base: 'https://ai-hub-app-download-r2.uxu.me/d/server', node: null },
   { id: 'us', base: 'https://ai-hub-app-download-us-1.uxu.me/d/server',
@@ -30,6 +37,22 @@ const TARGETS = [
 function arg(name, fallback) {
   const at = process.argv.indexOf(`--${name}`);
   return at >= 0 && process.argv[at + 1] ? process.argv[at + 1] : fallback;
+}
+
+/** 节点清理命令：核心发布不能把外壳安装包与固定别名一起删掉。 */
+export function pruneExpr(names, shell) {
+  const keep = [...new Set(names)].sort().flatMap((name) => ['!', '-name', `'${name}'`]).join(' ');
+  const scope = shell
+    ? "\\( -name 'AI-HUB-Server-*' -o -name 'AI-HUB-Core-*' \\)"
+    : "-name 'AI-HUB-Core-*'";
+  return `find . -maxdepth 1 -type f ${scope} ${keep} -delete`;
+}
+
+/** 外壳包的校验和必须覆盖四个固定别名，否则官网/安装脚本/镜像无法验真。 */
+export function assertShellChecksums(checksumsText, aliases = SHELL_ALIASES) {
+  const text = String(checksumsText || '');
+  const missing = aliases.filter((name) => !new RegExp(`^[0-9a-f]{64}  ${name.replace(/\./g, '\\.')}$`, 'm').test(text));
+  if (missing.length) throw new Error(`checksums.txt 缺少外壳包校验和：${missing.join(', ')}`);
 }
 
 function apiToken() {
@@ -141,6 +164,13 @@ async function verify(base, coreVersion, shell, latestVersion) {
       if (!entry.url.startsWith(`${base}/`)) throw new Error(`${url} 下载地址没有指向本线路：${entry.url}`);
     }
   }
+  if (shell) {
+    const { stdout: checksums } = await execFileAsync('curl', ['-fsSL', '--max-time', '20', `${base}/checksums.txt`], { maxBuffer: 8 * 1024 * 1024 });
+    assertShellChecksums(checksums);
+    for (const name of SHELL_ALIASES) {
+      await execFileAsync('curl', ['-fsS', '-r', '0-0', '--max-time', '20', `${base}/${name}`, '-o', '/dev/null'], { maxBuffer: 8 * 1024 * 1024 });
+    }
+  }
   console.log(`  ✔ ${base} 核心 ${coreVersion}${shell ? ` / 外壳 ${latestVersion}` : ''}`);
 }
 
@@ -221,14 +251,13 @@ async function main() {
     }
 
     // 节点磁盘有限，只留本次清单引用的版本；历史包在 GitHub release 留档。
-    const keep = [...new Set(plans.filter((p) => p.target.node).map((p) => p.name))]
-      .sort()
-      .flatMap((name) => ['!', '-name', `'${name}'`])
-      .join(' ');
+    // 外壳安装包由外壳发版维护，核心发版（shell=false）不许清掉它们。
+    const keep = plans.filter((p) => p.target.node).map((p) => p.name);
+    const prune = pruneExpr(keep, Boolean(shell));
     for (const target of TARGETS) {
       if (!target.node) continue;
       await execFileAsync('ssh', sshArgs(keyFile, knownFile, target.node,
-        `cd ${target.node.data}/desktop/server && find . -maxdepth 1 -type f \\( -name 'AI-HUB-Server-*' -o -name 'AI-HUB-Core-*' \\) ${keep} -delete`),
+        `cd ${target.node.data}/desktop/server && ${prune}`),
       { maxBuffer: 8 * 1024 * 1024 });
     }
 
