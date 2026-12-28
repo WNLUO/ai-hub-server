@@ -301,22 +301,80 @@ fn build_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &window_menu])
 }
 
+// 2026-12-28：校验版本化指针，清掉重装后残留的旧指针，避免新外壳仍启动旧界面。
+
 /// 随包 Node 的文件名按平台不同：Windows 是可执行文件 node.exe，其它平台是 node。
 #[cfg(windows)]
 const NODE_BIN: &str = "node.exe";
 #[cfg(not(windows))]
 const NODE_BIN: &str = "node";
 
+fn version_gt(a: &str, b: &str) -> bool {
+    let nums = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|part| {
+                part.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .collect()
+    };
+    let pa = nums(a);
+    let pb = nums(b);
+    for i in 0..3 {
+        let x = *pa.get(i).unwrap_or(&0);
+        let y = *pb.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn bundled_core_version(bundled: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(
+        bundled.join("plugin").join("node_modules").join("dsh-mobile-plugin").join("package.json"),
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value.get("version")?.as_str().map(str::to_string)
+}
+
 /// 指针指向当前生效的完整核心资源目录（node + core + dist + plugin）。
-fn pointer_resources() -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(data_home().join("current-resources.json")).ok()?;
+/// 重装新外壳时，旧指针可能仍指向上一版的版本目录；只有指针版本严格高于随包资源才继续用它，
+/// 否则清掉旧指针，让新外壳自带的界面与核心生效。
+fn pointer_resources(bundled: Option<&Path>) -> Option<PathBuf> {
+    let pointer = data_home().join("current-resources.json");
+    let raw = std::fs::read_to_string(&pointer).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let dir = PathBuf::from(value.get("dir")?.as_str()?);
-    if dir.join(NODE_BIN).exists() && dir.join("core").join("src").join("server.js").exists() {
-        Some(dir)
-    } else {
-        None
+    let valid = dir.join(NODE_BIN).exists()
+        && dir.join("core").join("src").join("server.js").exists()
+        && dir.join("dist").join("index.html").exists();
+    if !valid {
+        let _ = std::fs::remove_file(&pointer);
+        return None;
     }
+    let ptr_version = value.get("version").and_then(|v| v.as_str()).map(str::to_string).or_else(|| {
+        let raw = std::fs::read_to_string(
+            dir.join("plugin").join("node_modules").join("dsh-mobile-plugin").join("package.json"),
+        )
+        .ok()?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()?
+            .get("version")?
+            .as_str()
+            .map(str::to_string)
+    });
+    if let (Some(ptr), Some(pkg)) = (ptr_version, bundled.and_then(bundled_core_version)) {
+        if !version_gt(&ptr, &pkg) {
+            let _ = std::fs::remove_file(&pointer);
+            return None;
+        }
+    }
+    Some(dir)
 }
 
 /// 核心的 stdout/stderr 统一落到数据目录；Windows 上再隐藏控制台黑窗。
@@ -402,7 +460,9 @@ fn spawn_core(app: &tauri::AppHandle, pid: u32) -> Result<(Child, bool), String>
 
     let bundled = app.path().resource_dir().ok().map(|dir| dir.join("resources"));
     if !cfg!(debug_assertions) {
-        if let Some(dir) = pointer_resources().or_else(|| bundled.clone().filter(|p| p.join(NODE_BIN).exists())) {
+        if let Some(dir) = pointer_resources(bundled.as_deref())
+            .or_else(|| bundled.clone().filter(|p| p.join(NODE_BIN).exists()))
+        {
             return spawn_from_dir(&dir, pid).map(|child| (child, true));
         }
     }
