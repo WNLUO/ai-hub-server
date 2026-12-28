@@ -4,6 +4,8 @@
 # 2026-12-28：macOS arm64 托管 runner 连续排队 15 分钟被取消；mode=core 只交叉备资源、不编 Rust，
 # darwin-aarch64 改走 macos-15-intel 并交叉编译 aarch64-apple-darwin（stage-package.mjs 已支持跨平台补装目标架构 Node 与可选依赖）。
 # 外壳模式额外上传不带版本号的固定安装包别名，官网下载页永久指向别名，无需随发版改链接。
+# 2026-12-29：沿用已有核心 release 时不整份覆盖 checksums.txt（会抹掉外壳安装包哈希），
+# 固定别名哈希也写进 checksums.txt，镜像同步逐条核对别名与校验和。
 # 手动触发：Actions → Desktop release → Run workflow。
 #
 # 需要的 Secrets：
@@ -239,7 +241,8 @@ jobs:
             --dir artifacts --version "${{ inputs.version }}" \
             --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG" \
             --core-base-url "https://github.com/${{ github.repository }}/releases/download/$CORE_TAG" \
-            --out artifacts/latest.json
+            --out artifacts/latest.json \
+            ${{ inputs.mode == 'shell' && '--require-installer-checksums' || '' }}
 
       - name: 发布核心版本
         env:
@@ -301,13 +304,20 @@ jobs:
                 fi
                 cp "$RUNNER_TEMP/existing-core/$CORE_NAME" "$dir/$CORE_NAME"
               done
-              if grep -Fxq 'checksums.txt' "$RUNNER_TEMP/core-assets.txt"; then
-                gh release download "$CORE_TAG" -R "$GITHUB_REPOSITORY" -p checksums.txt \
-                  -D "$RUNNER_TEMP/existing-core" --clobber
-                cp "$RUNNER_TEMP/existing-core/checksums.txt" artifacts/checksums.txt
-              else
-                rm -f artifacts/checksums.txt
-              fi
+            # 渠道 tag 与镜像共用的 checksums.txt 必须保留外壳安装包哈希；
+            # 2026-12-28 这里整份覆盖成核心 release 的哈希，导致 install.sh 校验不到外壳包。
+            if [ -f artifacts/checksums.txt ]; then
+              awk '!/  AI-HUB-Core-/' artifacts/checksums.txt > "$RUNNER_TEMP/installer-checksums.txt"
+            else
+              : > "$RUNNER_TEMP/installer-checksums.txt"
+            fi
+            if grep -Fxq 'checksums.txt' "$RUNNER_TEMP/core-assets.txt"; then
+              gh release download "$CORE_TAG" -R "$GITHUB_REPOSITORY" -p checksums.txt \
+                -D "$RUNNER_TEMP/existing-core" --clobber
+              cat "$RUNNER_TEMP/installer-checksums.txt" "$RUNNER_TEMP/existing-core/checksums.txt" > artifacts/checksums.txt
+            else
+              mv "$RUNNER_TEMP/installer-checksums.txt" artifacts/checksums.txt
+            fi
             fi
             cp "$RUNNER_TEMP/core.json" artifacts/core.json
             if [ "$(gh release view "$CORE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = "true" ]; then
@@ -321,7 +331,14 @@ jobs:
               exit 1
             fi
             EXTRA=()
-            if [ -f artifacts/checksums.txt ]; then EXTRA+=(artifacts/checksums.txt); fi
+            if [ -f artifacts/checksums.txt ]; then
+              # 核心版本 release 只放核心包哈希；外壳安装包哈希留给渠道 tag 与镜像。
+              mkdir -p "$RUNNER_TEMP/core-release"
+              awk '/  AI-HUB-Core-/' artifacts/checksums.txt > "$RUNNER_TEMP/core-release/checksums.txt"
+              if [ -s "$RUNNER_TEMP/core-release/checksums.txt" ]; then
+                EXTRA+=("$RUNNER_TEMP/core-release/checksums.txt")
+              fi
+            fi
             gh release create "$CORE_TAG" artifacts/core.json "${CORE_FILES[@]}" "${EXTRA[@]}" \
               -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
               --title "AI-HUB Server 核心 $CORE_VERSION" \
@@ -367,6 +384,12 @@ jobs:
             done
             if [ "${#ALIASES[@]}" -gt 0 ]; then
               gh release upload "$TAG" "${ALIASES[@]}" -R "$GITHUB_REPOSITORY" --clobber
+              # 无版本固定别名同样进 checksums.txt，供官网、安装脚本与镜像同步校验。
+              CHECKSUMS="$PWD/artifacts/checksums.txt"
+              for alias in "${ALIASES[@]}"; do
+                (cd "$RUNNER_TEMP" && sha256sum "$(basename "$alias")") >> "$CHECKSUMS"
+              done
+              gh release upload "$TAG" "$CHECKSUMS" -R "$GITHUB_REPOSITORY" --clobber
             fi
             sort -u -o "$RUNNER_TEMP/keep.txt" "$RUNNER_TEMP/keep.txt"
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
