@@ -65,4 +65,6 @@ https://github.com/WNLUO/ai-hub-server/releases/download/desktop-latest
 
 多线路（2026-12-25）：桌面外壳、核心服务与服务器安装脚本都读签名线路清单 `lines.json` 的 `artifacts.desktop.server`，按 GitHub 直连 → GitHub 代理 → 自建节点 / R2 逐条回退；`core.json` 与 `latest.json` 在每个自建基址上各有一份，下载地址指向同一基址，sha256 与 Tauri 签名不变。发版工作流在挂完 GitHub 资产后，直接把本次产物推到 R2 与各自建节点并核对版本，**不再需要本机下载再上传**；`mode=core` 只推新核心包与指针 `core.json`，不动外壳安装包与 `latest.json`。CDN 缓存规则是一年，所以推送完成后会自动按桶内保留对象同步 R2 精确白名单、清掉三条线路的缓存再复核，避免同名文件或清单继续回旧内容（2026-12-28 补）。这几步和推送共用同一个 `CLOUDFLARE_API_TOKEN`，不再需要单独的 wrangler OAuth 登录配置。线路清单不变时不必重签重发 `lines.json`，只有线路地址、节点或签名变化时跑 `node mirror-node/tools/sign-lines.mjs` 与 `node mirror-node/tools/publish-lines.mjs`。启动器那边的清单不重写地址，侧车按同一份线路清单换基址下载，Ed25519 验签与 sha256 照旧。
 
+外壳固定别名与校验和（2026-12-29 补）：官网与 `install.sh` 用的四个无版本别名（`AI-HUB-Server-{windows-x86_64.exe,darwin-aarch64.dmg,darwin-x86_64.dmg,linux-x86_64.AppImage}`）随外壳发版覆盖到 GitHub、R2、us-1、jp-1，并把别名与版本化安装包的 sha256 一并写进渠道 tag 与镜像的 `checksums.txt`；沿用已有核心 release 时不得整份覆盖该文件。镜像同步逐条验收四个别名可取且校验和齐全，核心发版只清旧核心包、不删外壳包。本机补推工具 `mirror-node/tools/push-desktop.mjs` 同样带别名与验收。
+
 旧版 0.1.15 及更早的外壳仍按 `latest.json` 升到 0.1.16 这一次，之后永久不再需要外壳更新。Windows 上核心服务不再弹出黑色控制台窗口，日志写到桌面数据目录的 `core.log`。
