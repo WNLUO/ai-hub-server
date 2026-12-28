@@ -5,6 +5,7 @@
 // 2026-12-23：平台项带 sources 数组时列出 GitHub 主源与 npm 备源，各自校验 sha256。
 // 2026-12-25：支持只收核心包（没有外壳更新包时只生成 core.json，不动 latest.json）。
 // 2026-12-27：外壳清单与核心清单可以各用各的基址：外壳指固定渠道 tag，核心指本次版本 release。
+// 2026-12-29：外壳发版可要求 checksums.txt 必须含安装包 sha256，防止 install.sh 无校验。
 // 用法：node scripts/build-manifest.mjs --dir artifacts --version 0.1.0 \
 //        --base-url https://github.com/<repo>/releases/download/desktop-latest \
 //        --core-base-url https://github.com/<repo>/releases/download/desktop-core-v0.5.301 --out latest.json
@@ -19,7 +20,7 @@ function arg(name, fallback) {
 }
 
 /** 每项：平台键必须是真的会装这个系统的键，写错了那一类用户永远收不到更新。 */
-export function buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl = '', notes = '', date = new Date().toISOString() }) {
+export function buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl = '', notes = '', date = new Date().toISOString(), requireInstallerChecksums = false }) {
   const base = String(baseUrl || '').replace(/\/+$/, '')
   if (!base) throw new Error('缺少 base-url：更新包地址要指到发布仓的固定 tag')
   const coreBase = String(coreBaseUrl || base).replace(/\/+$/, '')
@@ -78,6 +79,9 @@ export function buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl = ''
   if (!Object.keys(platforms).length && !Object.keys(corePlatforms).length) {
     throw new Error('没有任何平台的产物，拒绝生成空清单')
   }
+  if (requireInstallerChecksums && !checksums.some((line) => /  AI-HUB-Server-/.test(line))) {
+    throw new Error('外壳产物缺少 installer.sha256，拒绝生成无法校验安装包的 checksums.txt')
+  }
   const coreManifest = Object.keys(corePlatforms).length
     ? { version: coreVersion, desktopVersion: version, pub_date: date, platforms: corePlatforms }
     : null
@@ -111,7 +115,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(2)
   }
   const notes = notesFile && fs.existsSync(notesFile) ? fs.readFileSync(notesFile, 'utf8').trim() : ''
-  const { manifest, coreManifest, checksums } = buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl, notes })
+  const requireInstallerChecksums = process.argv.includes('--require-installer-checksums')
+  const { manifest, coreManifest, checksums } = buildManifest({ artifactsDir, version, baseUrl, coreBaseUrl, notes, requireInstallerChecksums })
   if (manifest) fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`)
   if (coreManifest) fs.writeFileSync(path.join(path.dirname(out), 'core.json'), `${JSON.stringify(coreManifest, null, 2)}\n`)
   if (checksums) fs.writeFileSync(path.join(path.dirname(out), 'checksums.txt'), checksums)
