@@ -3,6 +3,7 @@
 # 本文件随 dsh-desktop 源码同步到公开仓 WNLUO/ai-hub-server 的 .github/workflows/。
 # 2026-12-28：macOS arm64 托管 runner 连续排队 15 分钟被取消；mode=core 只交叉备资源、不编 Rust，
 # darwin-aarch64 改走 macos-15-intel（stage-package.mjs 已支持跨平台补装目标架构 Node 与可选依赖）。
+# 外壳模式额外上传不带版本号的固定安装包别名，官网下载页永久指向别名，无需随发版改链接。
 # 手动触发：Actions → Desktop release → Run workflow。
 #
 # 需要的 Secrets：
@@ -351,6 +352,20 @@ jobs:
             find artifacts -type f ! -name 'meta.json' ! -name 'core.json' ! -name 'AI-HUB-Core-*.tar.gz' -printf '%f\n' \
               | sort -u > "$RUNNER_TEMP/keep.txt"
             echo 'core.json' >> "$RUNNER_TEMP/keep.txt"
+            # 官网下载入口用不带版本号的固定别名，换外壳时原地覆盖，官网无需改链接。
+            ALIASES=()
+            for target in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64; do
+              for installer in artifacts/*/AI-HUB-Server-${{ inputs.version }}-${target}.{exe,dmg,AppImage}; do
+                [ -f "$installer" ] || continue
+                alias="AI-HUB-Server-${target}.${installer##*.}"
+                cp "$installer" "$RUNNER_TEMP/$alias"
+                ALIASES+=("$RUNNER_TEMP/$alias")
+                echo "$alias" >> "$RUNNER_TEMP/keep.txt"
+              done
+            done
+            if [ "${#ALIASES[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${ALIASES[@]}" -R "$GITHUB_REPOSITORY" --clobber
+            fi
             sort -u -o "$RUNNER_TEMP/keep.txt" "$RUNNER_TEMP/keep.txt"
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[] | [.id, .name] | @tsv' \
               | while IFS=$'\t' read -r id name; do
