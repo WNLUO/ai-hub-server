@@ -3,6 +3,7 @@
 // 2026-12-25：完整核心静默换代的守卫——版本比较、校验、版本目录与指针、失败不切指针。
 // 全程用临时目录与本地 HTTP，不碰用户数据目录、不触发真实进程重启。
 // 2026-12-26：补指针写失败清理半成品目录、指针落地后重启失败不回滚新版本。
+// 2026-12-28：清单请求带时间戳绕缓存，测试服务按路径而非整条查询串取文件。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -31,7 +32,7 @@ function makeResourceRoot(dir, version) {
 
 function serveFiles(t, files) {
   const server = http.createServer((req, res) => {
-    const body = files[req.url];
+    const body = files[(req.url || '').split('?')[0]];
     if (!body) { res.writeHead(404); res.end('not found'); return; }
     res.writeHead(200);
     res.end(body);

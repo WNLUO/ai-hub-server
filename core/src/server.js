@@ -1,5 +1,6 @@
 'use strict';
 
+// 2026-12-28：桌面核心首查前先拉签名线路清单，国内 GitHub 不通时也能从镜像取 core.json。
 // 2026-12-27：把当前激活的 Agent 身份供给手机心跳（只透传 id/名称/vendor，不暴露启动参数）。
 // 2026-12-12：核心服务有两种形态：--supervisor 是一机多设备的总控，普通启动是一个
 // 设备槽位；设备槽位开手机路由的局域网入口，总控只管本机设备与 Agent 清单。
@@ -260,8 +261,9 @@ function coreManifestUrl() {
   const tag = UPDATE_TAGS[readUpdateChannel()] || UPDATE_TAGS.stable;
   return `https://github.com/${UPDATE_REPO}/releases/download/${tag}/core.json`;
 }
-/** 核心清单也按签名线路清单多源回退；GitHub 直连与代理由核心包管理器自己展开。 */
-function coreManifestUrls() {
+/** 核心清单也按签名线路清单多源回退；先拉签名线路，国内用户在 GitHub 不通时也能取到 core.json。 */
+async function coreManifestUrls() {
+  await fetchDesktopLines().catch(() => null);
   return [coreManifestUrl(), ...cachedLineBases().server.map((base) => `${base}/core.json`)];
 }
 

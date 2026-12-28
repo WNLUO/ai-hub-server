@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 2026-12-25：公开仓 CI 内直接把服务端产物推到镜像线路，不再经过本机下载再上传。
 // 2026-12-28：统一用单个 Cloudflare API Token；推送后自动同步 R2 白名单、清掉三条线路缓存再复核。
+// 2026-12-28：外壳发版生成的无版本固定别名放进 artifacts/aliases/，随核心包一起推到每条线路。
 // 用法：node scripts/push-mirrors.mjs --artifacts artifacts --version 0.1.16
 // 凭据来自 Actions Secrets：MIRROR_SSH_KEY / MIRROR_KNOWN_HOSTS / CLOUDFLARE_API_TOKEN；
 // 账号与区域 ID 默认取项目固定值，也可用 CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ZONE_ID 覆盖。
@@ -82,6 +83,12 @@ function collect(artifactsDir, version) {
     if (shell) {
       for (const bundle of meta.bundles || []) { add(bundle.name); add(`${bundle.name}.sig`); }
       if (meta.installer) { add(meta.installer.name); add(`${meta.installer.name}.sig`); }
+    }
+  }
+  const aliasDir = path.join(root, 'aliases');
+  if (fs.existsSync(aliasDir)) {
+    for (const entry of fs.readdirSync(aliasDir, { withFileTypes: true })) {
+      if (entry.isFile()) files.set(entry.name, path.join(aliasDir, entry.name));
     }
   }
   if (![...files.keys()].some((name) => name.startsWith('AI-HUB-Core-'))) {

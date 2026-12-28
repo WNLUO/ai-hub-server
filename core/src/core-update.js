@@ -4,6 +4,7 @@
 // 资源包；下载校验后解到版本目录、原子切换指针，再让核心子进程退出，由常驻外壳按新指针拉起。
 // 外壳不更新、不重启，用户从安装那一次之后不再走安装流程。
 // 2026-12-26：指针写失败时清掉已解的新版本目录；指针落地后重启失败不再回收新版本。
+// 2026-12-28：清单请求带时间戳并禁缓存，签名线路返回的地址也可异步提供。
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -103,7 +104,7 @@ function createCoreUpdater({
   }
 
   async function fetchManifest() {
-    const urls = urlsOf() || [];
+    const urls = (await urlsOf()) || [];
     let lastError = null;
     for (const raw of urls) {
       const url = String(raw || '');
@@ -113,8 +114,10 @@ function createCoreUpdater({
         : [''];
       for (const prefix of mirrors) {
         try {
-          const response = await fetchImpl(`${prefix}${url}`, {
+          const target = `${prefix}${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
+          const response = await fetchImpl(target, {
             redirect: 'follow',
+            cache: 'no-store',
             signal: timeoutSignal(MANIFEST_TIMEOUT_MS),
           });
           if (!response || response.ok !== true) throw new Error(`HTTP ${response ? response.status : 0}`);

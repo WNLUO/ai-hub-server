@@ -4,6 +4,7 @@
 // 清单类 JSON / 签名 / 校验和会跟随转正式或重发更新 → 5 分钟边缘缓存 + 过期后 revalidate
 // （不得设 immutable；也不用 max-age=0，否则每次清单请求都会穿透到 R2 计 Class B）。
 // 2026-12-27 二轮：保留窗口收紧到「只留最新正式版」，并支持生成精确路径放行集（WAF 表达式上限 4096）。
+// 2026-12-28：桌面首装包的无版本固定别名常驻 R2 并随外壳发版覆盖，按可变清单缓存（非 immutable）。
 
 const MANAGED_PREFIXES = ['v/', 'd/', 'e/', 'o/', 'plugin-update/'];
 const ALWAYS_KEEP = new Set([
@@ -12,6 +13,10 @@ const ALWAYS_KEEP = new Set([
   'd/server/latest.json',
   'd/server/core.json',
   'd/server/checksums.txt',
+  'd/server/AI-HUB-Server-windows-x86_64.exe',
+  'd/server/AI-HUB-Server-darwin-aarch64.dmg',
+  'd/server/AI-HUB-Server-darwin-x86_64.dmg',
+  'd/server/AI-HUB-Server-linux-x86_64.AppImage',
   'd/launcher/launcher-manifest.json',
   'plugin-update/plugin-release.json',
   'e/extensions-catalog.json',
@@ -24,16 +29,15 @@ export const WAF_EXPRESSION_LIMIT = 4096;
  * 下面这些交给 GitHub / us-1 / jp-1 承载，R2 上一律不留（谁再传上来，下一轮清理也会删掉）：
  * - iOS OTA：iOS 主要走 App Store，us-1/jp-1 都有；
  * - 隧道助手：电脑端一次性，GitHub 与两台节点都有；
- * - 扩展 zip / files.json：以后扩展会越来越多，R2 只留 extensions-catalog.json；
- * - 桌面首装包 dmg/deb：首装一次，us-1/jp-1 都有。
- * 核心包（AI-HUB-Core-*）是桌面端的换代载荷，必须留。
+ * - 扩展 zip / files.json：以后扩展会越来越多，R2 只留 extensions-catalog.json。
+ * 核心包（AI-HUB-Core-*）是桌面端的换代载荷，桌面首装包与固定别名供国内直接下载，必须留；
+ * 带版本旧包按 selectPrunable 的版本窗口自动清理。
  */
 const RETIRED_ON_R2 = [
   /^o\//,
   /^tailcat-helper\//,
   /^e\/[^/]+\.zip$/,
   /^e\/[^/]+\.files\.json$/,
-  /^d\/server\/[^/]+\.(dmg|deb)$/,
 ];
 
 export function isRetiredOnR2(key) {
@@ -44,6 +48,7 @@ export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 export const MUTABLE_CACHE_CONTROL = 'public, max-age=300, must-revalidate';
 
 export function isMutableKey(key) {
+  if (ALWAYS_KEEP.has(String(key || '')) && /^d\/server\/AI-HUB-Server-/.test(String(key))) return true;
   const name = String(key || '').split('/').pop().toLowerCase();
   return name.endsWith('.json') || name.endsWith('.sig') || name === 'checksums.txt'
     || name === 'sha256sums' || name.startsWith('sha256sums.');

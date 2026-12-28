@@ -2,7 +2,7 @@
 # 2026-12-27：发版结构改为「每核心版本一条 release；固定渠道 tag 只放指针清单与外壳安装包」。
 # 本文件随 dsh-desktop 源码同步到公开仓 WNLUO/ai-hub-server 的 .github/workflows/。
 # 2026-12-28：macOS arm64 托管 runner 连续排队 15 分钟被取消；mode=core 只交叉备资源、不编 Rust，
-# darwin-aarch64 改走 macos-15-intel（stage-package.mjs 已支持跨平台补装目标架构 Node 与可选依赖）。
+# darwin-aarch64 改走 macos-15-intel 并交叉编译 aarch64-apple-darwin（stage-package.mjs 已支持跨平台补装目标架构 Node 与可选依赖）。
 # 外壳模式额外上传不带版本号的固定安装包别名，官网下载页永久指向别名，无需随发版改链接。
 # 手动触发：Actions → Desktop release → Run workflow。
 #
@@ -58,7 +58,7 @@ jobs:
         run: |
           node -e '
             const all = [
-              { target: "darwin-aarch64", os: "macos-15-intel", platform: "darwin", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "dmg,app" },
+              { target: "darwin-aarch64", os: "macos-15-intel", platform: "darwin", arch: "arm64", triple: "aarch64-apple-darwin", bundle_dir: "src-tauri/target/release/bundle", bundles: "dmg,app" },
               { target: "darwin-x86_64", os: "macos-15-intel", platform: "darwin", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "dmg,app" },
               { target: "windows-x86_64", os: "windows-latest", platform: "win32", arch: "x64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
               { target: "windows-aarch64", os: "windows-11-arm", platform: "win32", arch: "arm64", triple: "", bundle_dir: "src-tauri/target/release/bundle", bundles: "nsis" },
@@ -354,11 +354,13 @@ jobs:
             echo 'core.json' >> "$RUNNER_TEMP/keep.txt"
             # 官网下载入口用不带版本号的固定别名，换外壳时原地覆盖，官网无需改链接。
             ALIASES=()
+            mkdir -p artifacts/aliases
             for target in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64; do
               for installer in artifacts/*/AI-HUB-Server-${{ inputs.version }}-${target}.{exe,dmg,AppImage}; do
                 [ -f "$installer" ] || continue
                 alias="AI-HUB-Server-${target}.${installer##*.}"
                 cp "$installer" "$RUNNER_TEMP/$alias"
+                cp "$installer" "artifacts/aliases/$alias"
                 ALIASES+=("$RUNNER_TEMP/$alias")
                 echo "$alias" >> "$RUNNER_TEMP/keep.txt"
               done
