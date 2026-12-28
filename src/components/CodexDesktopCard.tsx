@@ -1,4 +1,5 @@
 // 2026-12-27：Codex 桌面端「手动打开时自动接上」开关。文案与动作都由后端给，这里只负责显示与写回。
+// 2026-12-28：加手动释放本方会话占用的按钮，供 Codex 窗口报「已在另一个应用中打开」时用。
 import { Button } from '@appica/ui-react/button';
 import { Spinner } from '@appica/ui-react/spinner';
 import { Switch } from '@appica/ui-react/switch';
@@ -25,6 +26,15 @@ export function CodexDesktopCard() {
       await desktop.updateCodex({ autoReconnect: next });
     } catch (cause) {
       toast.add({ title: '设置失败', description: messageOf(cause), priority: 'high' });
+    }
+  }
+
+  async function release() {
+    try {
+      await desktop.releaseCodexSessions();
+      toast.add({ title: '已释放这边占着的会话', description: '回到 Codex 桌面窗口点「重试」即可。' });
+    } catch (cause) {
+      toast.add({ title: '释放失败', description: messageOf(cause), priority: 'high' });
     }
   }
 
@@ -77,6 +87,10 @@ export function CodexDesktopCard() {
               开启后，检测到你手动打开 Codex 桌面端，会带当前服务的地址把它重开一次，
               两边看到同一批会话，不用再回 App 点按钮。重开会中断那个窗口里正在跑的任务，默认关闭。
             </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">桌面窗口提示「已在另一个应用中打开」时释放这边会话</span>
+              <Button variant="soft" size="sm" disabled={desktop.saving} onClick={() => void release()}>释放这边会话</Button>
+            </div>
           </>
         )}
       </div>

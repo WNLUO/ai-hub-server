@@ -28,6 +28,7 @@
 // 2026-12-27：加 Codex 桌面端「手动打开时自动接上」开关的读写接口；默认关，只在设备模式生效。
 // 2026-12-27：记住上次选的 Agent，设备模式重启自动连回来（桌面端只连共享服务、不碰窗口）；补 /api/agent/status 给界面读连接状态。
 // 2026-12-27：/api/workspaces 读取前先按 Codex 项目清单对齐，桌面面板与手机看到同一份工作区。
+// 2026-12-28：新增本机手动释放 Codex 会话占用的接口，只供桌面控制台用，不开放给手机侧。
 
 const http = require('node:http');
 const net = require('node:net');
@@ -779,11 +780,16 @@ function createServer({ deps = {}, mode } = {}) {
   // 设备提示：适配器报「有事要用户点一下」，这里供给本机界面与手机（插件经网关取）。
   let agentStartNotice = null;
   const hostNotice = createHostNoticeService({ logger: console, defaultAdapter: () => agentStartNotice });
+  // 当前厂商适配器：桌面控制台手动释放 Codex 会话占用时用，不给手机侧开放。
+  let currentVendorAdapter = null;
   /**
    * 厂商适配器工厂。适配器连上 / 被替换时登记到 hostNotice：提示只认最近这一代，
    * 换成普通 ACP Agent（没有厂商适配器）时清空，旧提示不会留到下一个 Agent 头上。
    */
-  const vendorProcess = (spec) => vendorProcessOf(spec, (adapter) => hostNotice.setAdapter(adapter), {
+  const vendorProcess = (spec) => vendorProcessOf(spec, (adapter) => {
+    currentVendorAdapter = adapter;
+    hostNotice.setAdapter(adapter);
+  }, {
     autoReconnect: () => codexDesktop.status().autoReconnect,
   });
   // 当前跑着的 Agent 预设。重复激活同一个预设时直接复用——每次重连都会重建厂商适配器，
@@ -1554,7 +1560,7 @@ function createServer({ deps = {}, mode } = {}) {
       }
       return send(res, 200, { ok: true, autostart: autostart.status() });
     }
-    if (pathname === '/api/desktop/codex-desktop') {
+      if (pathname === '/api/desktop/codex-desktop') {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return send(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
       }
@@ -1567,6 +1573,15 @@ function createServer({ deps = {}, mode } = {}) {
         return send(res, 200, { ok: true, codexDesktop: codexDesktop.set(patch) });
       } catch (error) {
         return send(res, 500, { ok: false, error: error && error.message ? error.message : '保存 Codex 桌面端设置失败' });
+      }
+    }
+    if (pathname === '/api/desktop/codex-release') {
+      try {
+        const released = currentVendorAdapter && typeof currentVendorAdapter.releaseHeldThreads === 'function'
+          ? await currentVendorAdapter.releaseHeldThreads() : 0;
+        return send(res, 200, { ok: true, released });
+      } catch (error) {
+        return send(res, 500, { ok: false, error: error && error.message ? error.message : '释放 Codex 会话失败' });
       }
     }
     if (pathname === '/api/host-notice/action') {
@@ -1741,6 +1756,7 @@ function createServer({ deps = {}, mode } = {}) {
 
       if (pathname === '/api/agent') {
         const args = Array.isArray(body.args) ? body.args.map(String) : [];
+        currentVendorAdapter = null;
         hostNotice.setAdapter(null);
         client.close();
         const result = await client.connect({ command: String(body.command || ''), args, cwd: body.cwd ? String(body.cwd) : undefined });

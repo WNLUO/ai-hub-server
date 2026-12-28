@@ -2,6 +2,9 @@
 
 // 2026-12-20：Codex 桌面端不再自动打开/重启，改为 desktopNotice() 给出提示、用户点按钮后
 // runNoticeAction() 执行。测试用假 spawn/execFile/launchDesktop 与假后端，不起真实应用、不联网。
+// 2026-12-28：需求变更（用户定）：未打开只是中性提醒、文案简短，按新口径更新断言。
+// 2026-12-28：审计补守卫：「env 对但服务不可用」「多个主进程」「服务没起来时不自动重开窗口」。
+// 2026-12-28：正常加载会话不误报冲突；只在实测到「另一边占着会话」错误时提示，释放改为手动动作。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -111,9 +114,12 @@ function createDesktopHarness(t, {
   autoReconnect = null,
   autoReconnectIntervalMs = null,
   autoReconnectCooldownMs = null,
+  serverProbe = null,
+  serverUp = true,
+  resumeError = null,
 } = {}) {
   const dir = tempDir(t);
-  const state = { running, url, pid: 7777 };
+  const state = { running, url, pid: 7777, pids: ['4242'], envByPid: {}, serverUp };
   const appPath = platform === 'win32' ? 'C:\\OpenAI\\Codex\\ChatGPT.exe' : APP_PATH;
   const cliPath = platform === 'win32' ? 'C:\\OpenAI\\Codex\\resources\\codex.exe' : CLI_PATH;
   const execCalls = [];
@@ -121,9 +127,11 @@ function createDesktopHarness(t, {
     execCalls.push({ command, args });
     let stdout = '';
     if (command === '/usr/bin/pgrep') {
-      stdout = state.running ? '4242\n' : '';
+      stdout = state.running ? `${state.pids.join('\n')}\n` : '';
     } else if (command === '/bin/ps') {
-      stdout = state.running && state.url ? `CODEX_APP_SERVER_WS_URL=${state.url}` : '';
+      const pid = String(args[2] || '').trim();
+      const url = Object.prototype.hasOwnProperty.call(state.envByPid, pid) ? state.envByPid[pid] : state.url;
+      stdout = state.running && url ? `CODEX_APP_SERVER_WS_URL=${url}` : '';
     } else if (command === '/usr/bin/osascript' || command === '/usr/bin/pkill' || command === 'taskkill') {
       state.running = false;
       state.url = '';
@@ -159,6 +167,7 @@ function createDesktopHarness(t, {
   };
 
   const emitter = new EventEmitter();
+  const requests = [];
   const backend = {
     connected: true,
     url: APP_URL,
@@ -166,8 +175,13 @@ function createDesktopHarness(t, {
     connect: async () => { backend.connectCount += 1; },
     close: async () => {},
     on: emitter.on.bind(emitter),
-    request: async () => ({}),
+    request: async (method, params) => {
+      requests.push({ method, params });
+      if (method === 'thread/resume' && resumeError) throw new Error(resumeError);
+      return {};
+    },
   };
+  backend.requests = requests;
 
   const detector = () => ({
     found,
@@ -188,6 +202,7 @@ function createDesktopHarness(t, {
     homeDir: dir,
     dataDir: dir,
     launchDesktop,
+    serverProbe: serverProbe || (async () => state.serverUp),
     ...(autoReconnect ? { autoReconnect } : {}),
     ...(autoReconnectIntervalMs ? { autoReconnectIntervalMs } : {}),
     ...(autoReconnectCooldownMs ? { autoReconnectCooldownMs } : {}),
@@ -277,9 +292,9 @@ test('macOS 未运行时给出启动提示，动作只负责带地址打开', as
   const notice = await adapter.desktopNotice();
   assert.deepEqual(notice, {
     id: 'codex-desktop-launch',
-    tone: 'warning',
+    tone: 'info',
     title: 'Codex 桌面端还没打开',
-    body: '它现在没在运行。点下面的按钮会打开 Codex 桌面端，并让它连上这次启动的 Codex 服务。',
+    body: '不影响远程使用。想在桌面上也看到，点下面打开就行。',
     action: {
       id: 'launch-codex-desktop',
       label: '打开 Codex 桌面端',
@@ -304,6 +319,75 @@ test('macOS 已连本次地址时不给提示，连别的地址时提示重启',
   assert.equal(notice.action.id, 'restart-codex-desktop');
   assert.equal(notice.action.confirm.destructive, true);
   assert.match(notice.body, /正在跑的任务会中断/);
+});
+
+test('macOS 环境变量对得上但共享服务已不可用：仍提示重启，不假装已接上', async (t) => {
+  const harness = createDesktopHarness(t, { running: true, url: APP_URL });
+  await connectPeer(harness.peer, harness.backend);
+  harness.state.serverUp = false;
+  const notice = await harness.adapter.desktopNotice();
+  assert.equal(notice.id, 'codex-desktop-restart', '服务死了不能因为 env 没变就报正常');
+  assert.equal(notice.action.id, 'restart-codex-desktop');
+});
+
+test('macOS pgrep 列出多个进程时逐个查，不因第一个 helper 没地址就误报重启', async (t) => {
+  const harness = createDesktopHarness(t, { running: true, url: APP_URL });
+  await connectPeer(harness.peer, harness.backend);
+  harness.state.pids = ['100', '200'];
+  harness.state.envByPid = { '100': '', '200': APP_URL };
+  assert.equal(await harness.adapter.desktopNotice(), null, '第二个主进程连着本次地址就算已接上');
+  harness.state.envByPid = { '100': '', '200': 'ws://127.0.0.1:9999' };
+  assert.equal((await harness.adapter.desktopNotice()).id, 'codex-desktop-restart');
+});
+
+test('共享服务没起来时自动接上不重开窗口，避免和用户抢窗口', async (t) => {
+  const harness = createDesktopHarness(t, {
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => true,
+    autoReconnectIntervalMs: 20,
+    serverUp: false,
+  });
+  await connectPeer(harness.peer, harness.backend);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(harness.spawnCalls.filter((call) => call.command === '/usr/bin/open').length, 0);
+});
+
+test('正常加载会话不算冲突：两边都能用时不给误报提示', async (t) => {
+  const harness = createDesktopHarness(t, { running: true, url: APP_URL });
+  await connectPeer(harness.peer, harness.backend);
+
+  harness.peer.send({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'thread-1' } });
+  const loaded = await harness.peer.wait((msg) => msg.id === 2);
+  assert.equal(loaded.error, undefined);
+  assert.ok(harness.backend.requests.some((call) => call.method === 'thread/resume' && call.params.threadId === 'thread-1'));
+  assert.equal(await harness.adapter.desktopNotice(), null, 'thread/resume 成功只是本方加载，不能当成冲突');
+  assert.equal(await harness.adapter.releaseHeldThreads(), 1);
+  assert.ok(harness.backend.requests.some((call) => call.method === 'thread/unsubscribe' && call.params.threadId === 'thread-1'));
+});
+
+test('实测到会话被另一边占着时才提示，点重试后清掉', async (t) => {
+  const harness = createDesktopHarness(t, { running: true, url: APP_URL, resumeError: 'Thread is already open in another app' });
+  await connectPeer(harness.peer, harness.backend);
+  harness.peer.send({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'thread-2' } });
+  const blocked = await harness.peer.wait((msg) => msg.id === 2);
+  assert.ok(blocked.error, '被另一边占着时这边打开失败，不能假装成功');
+  const notice = await harness.adapter.desktopNotice();
+  assert.equal(notice.id, 'codex-desktop-session-blocked');
+  assert.equal(notice.action.id, 'retry-codex-desktop-sessions');
+  assert.equal(await harness.adapter.runNoticeAction('retry-codex-desktop-sessions'), null);
+  assert.equal(await harness.adapter.desktopNotice(), null);
+});
+
+test('会话关闭后释放本方占用记录', async (t) => {
+  const harness = createDesktopHarness(t, { running: true, url: APP_URL });
+  await connectPeer(harness.peer, harness.backend);
+  harness.peer.send({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'thread-2' } });
+  await harness.peer.wait((msg) => msg.id === 2);
+
+  harness.peer.send({ jsonrpc: '2.0', id: 3, method: 'session/close', params: { sessionId: 'thread-2' } });
+  await harness.peer.wait((msg) => msg.id === 3);
+  assert.equal(await harness.adapter.releaseHeldThreads(), 0);
 });
 
 test('没安装、尚未连接、standalone 都不产生提示', async (t) => {

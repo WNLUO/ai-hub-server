@@ -5,6 +5,7 @@
 // 2026-12-27：新增 Codex 桌面端「手动打开时自动接上」开关的写入路由。
 // 2026-12-27：新增 Agent 连接状态路由，给「手机连不上」状态卡与一键启动用。
 // 2026-12-27：Agent 列表撤掉后自定义预设删除入口也没了，去掉 agentPresetRemove 与唯一用到它的 encoded。
+// 2026-12-28：新增手动释放本方 Codex 会话占用的本机路由。
 
 export const endpoints = {
   pairingStatus: '/api/pairing/status',
@@ -24,6 +25,7 @@ export const endpoints = {
   desktopStatus: '/api/desktop/status',
   desktopAutostart: '/api/desktop/autostart',
   desktopCodex: '/api/desktop/codex-desktop',
+  desktopCodexRelease: '/api/desktop/codex-release',
 
   updateAuto: '/api/update/auto',
   updateCheck: '/api/update/check',

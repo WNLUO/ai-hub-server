@@ -16,15 +16,15 @@
 // 2026-12-27：网络配置（原「高级设置」）从页尾移到页头正下方，配网时不用滚到底。
 // 2026-12-27：页尾补 Codex 桌面端「手动打开时自动接上」开关。
 // 2026-12-27：已配对但 Agent 没连上时，页头出状态卡 + 一键启动（以前只有手机上看到 500）。
+// 2026-12-28：顶栏设置按钮进独立设置页，「启动与后台」「Codex 桌面端」从首页移过去。
+// 2026-12-28：去掉「添加设备」折叠壳，配对内容直接常显在网络配置下方。
 // 2026-12-27：删掉页尾「Agent 列表」整区：选 Agent 只在「添加设备」的下拉和首装引导里做，
 // 两边共用 usePairingQr；原来列表里的扫描按钮挪到配对卡的选择行，自定义预设删除入口随之去掉。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@appica/ui-react/button';
 import { useToastManager } from '@appica/ui-react/toast';
-import { AddPhoneCard } from '../components/AddPhoneCard';
 import { AgentNotRunningCard } from '../components/AgentNotRunningCard';
 import { AppHeader } from '../components/AppHeader';
-import { CodexDesktopCard } from '../components/CodexDesktopCard';
 import { EmptyState } from '../components/EmptyState';
 import { HostNoticeCard } from '../components/HostNoticeCard';
 import { OnboardingPage } from '../components/OnboardingPage';
@@ -32,7 +32,7 @@ import { AuthorizedDevicesSection } from '../components/PairingPanel';
 import { PairingCard } from '../components/PairingCard';
 import { Section } from '../components/Section';
 import { SettingsSection } from '../components/SettingsSection';
-import { StartupCard } from '../components/StartupCard';
+import { SettingsPage } from '../components/SettingsPage';
 import { VersionCard } from '../components/VersionCard';
 import { useAgents, type PresetRow } from '../hooks/useAgents';
 import { useAgentStatus } from '../hooks/useAgentStatus';
@@ -88,7 +88,7 @@ export function AgentsPage() {
   const [noticeBusy, setNoticeBusy] = useState(false);
   const [agentStarting, setAgentStarting] = useState(false);
   const [heroAgentId, setHeroAgentId] = useState('');
-  const [addPhoneOpen, setAddPhoneOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [onboardingDone, setOnboardingDone] = useState(() => isOnboardingDone());
   const lastDeviceCount = useRef<number | null>(null);
   // 想再看一遍接入流程时用 ?onboarding=1（浏览器里直接看，不动真实配对状态）。
@@ -193,11 +193,6 @@ export function AgentsPage() {
     lastDeviceCount.current = deviceCount;
   }, [deviceCount, pairingData, toast, resetPairing, refreshAgents]);
 
-  // 日常形态里已经出过码时自动展开「添加设备」，让刚配对成功的用户看到继续再配的提示。
-  useEffect(() => {
-    if (!firstRun && pairingQr.qr) setAddPhoneOpen(true);
-  }, [firstRun, pairingQr.qr]);
-
   // 提示会在激活 Codex / Cursor 桌面端之后才出现，不能只在挂载时读一次；轮询时保留上一条，
   // 读失败不把已经显示的提示抹掉。
   const refreshNotice = useCallback(async () => {
@@ -300,6 +295,7 @@ export function AgentsPage() {
   // 控制在控制台挂载后按 #settings 自己展开。
   useEffect(() => {
     const openSettings = () => {
+      setSettingsOpen(false);
       if (reviewOnboarding) {
         clearReviewQuery();
         setReviewOnboarding(false);
@@ -343,15 +339,26 @@ export function AgentsPage() {
     );
   }
 
+  if (settingsOpen) return <SettingsPage onBack={() => setSettingsOpen(false)} />;
+
   return (
     <div className="flex flex-col gap-5">
-      <AppHeader />
+      <AppHeader onOpenSettings={() => setSettingsOpen(true)} />
 
       {deviceCount > 0 && agentStatus.data && !agentStatus.data.connected ? (
         <AgentNotRunningCard status={agentStatus.data} busy={agentStarting} onStart={startLastAgent} />
       ) : null}
 
       <SettingsSection />
+
+      {firstRun ? null : (
+        <section
+          id="pairing-card"
+          className="min-w-0 scroll-mt-4 rounded-xl border border-border bg-card p-4 shadow-sm"
+        >
+          <PairingCard {...pairingCardProps} embedded />
+        </section>
+      )}
 
       {pairing.status.error && !pairingData ? (
         <Section title="配对状态读取失败">
@@ -380,18 +387,6 @@ export function AgentsPage() {
           <VersionCard />
         </div>
       </div>
-
-      {firstRun ? null : (
-        <AddPhoneCard open={addPhoneOpen} onOpenChange={setAddPhoneOpen}>
-          <div id="pairing-card" className="min-w-0 scroll-mt-4">
-            <PairingCard {...pairingCardProps} embedded />
-          </div>
-        </AddPhoneCard>
-      )}
-
-      {/* 自启与配对无关；0 台设备时也要能先设好，不能等配完才露出来。 */}
-      <StartupCard />
-      <CodexDesktopCard />
     </div>
   );
 }

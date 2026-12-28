@@ -21,10 +21,13 @@
 // 2026-12-27：归档接上 Codex 自己那份——session/archive|unarchive 翻成 thread/archive|unarchive；
 // 清单按调用方要求带回归档线程（App 的归档页），桌面窗口自己的列表仍然只拿未归档的。
 // 2026-12-27：项目清单接通 project/list|create|update|delete|move，App 与 Codex 侧栏共用同一份工作区。
+// 2026-12-28：审计修「已接上」误判：验服务实测可用、只接管带本方标记的服务、遍历全部主进程、共享服务 detached 保活。
+// 2026-12-28：会话冲突只在实测到「另一边占着会话」错误时提示；本方占用提供手动释放入口，不误报。
+// 2026-12-28：未打开的提示降为中性提醒（info）并缩短正文：不影响远程，只是想在桌面上也看时可点开。
 
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
-const { randomUUID } = require('node:crypto');
+const { randomBytes, randomUUID } = require('node:crypto');
 const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -35,6 +38,8 @@ const { wrapShellCommand } = require('../windows-shell.js');
 
 const NAME = 'codex-desktop-vendor-adapter';
 const VERSION = '0.1.0';
+/** 我们自己起的共享 app-server 的归属标记，端口认领时核对，避免接管 Codex 自启或 IDE 的服务。 */
+const OWNER_ENV_NAME = 'DSH_CODEX_APP_SERVER_OWNER';
 const APPROVAL_OPTIONS = Object.freeze([
   { optionId: 'allow', kind: 'allow_once', name: '允许' },
   { optionId: 'reject', kind: 'reject_once', name: '拒绝' },
@@ -366,6 +371,92 @@ function attachSocket(socket, onText) {
   else if (typeof socket.on === 'function') socket.on('message', handler);
 }
 
+function loopbackPortOf(url) {
+  const match = /^ws:\/\/127\.0\.0\.1:(\d+)\/?$/i.exec(text(url));
+  const port = match ? Number(match[1]) : 0;
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+}
+
+function tcpPortOpen(port) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    let settled = false;
+    const finish = (open) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch { /* 已断开 */ }
+      resolve(open);
+    };
+    socket.setTimeout(400);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(false));
+  });
+}
+
+/**
+ * 「这边服务真的能用」的实测：端口在听，并且 WebSocket 能完成一次 initialize 握手。
+ * 只看窗口环境变量不够：服务死了 / 端口被别的服务占着时，环境变量仍然是上次那个地址。
+ */
+function probeAppServer(url, WebSocketImpl, timeoutMs = 1800) {
+  const port = loopbackPortOf(url);
+  if (!port || typeof WebSocketImpl !== 'function') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let done = false;
+    let sock = null;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try { if (sock) sock.close(); } catch { /* 已断开 */ }
+      resolve(ok);
+    };
+    void Promise.resolve().then(async () => {
+      if (!(await tcpPortOpen(port))) return finish(false);
+      try {
+        sock = new WebSocketImpl(url);
+      } catch {
+        return finish(false);
+      }
+      timer = setTimeout(() => finish(false), timeoutMs);
+      const onMessage = (data) => {
+        const value = socketText(data);
+        if (value === null) return;
+        try {
+          const message = JSON.parse(value);
+          if (message && message.id === 1 && !message.error) finish(true);
+        } catch { /* 非 JSON 忽略 */ }
+      };
+      const onFail = () => finish(false);
+      const sendInit = () => {
+        if (done) return;
+        try {
+          sock.send(JSON.stringify({
+            jsonrpc: '2.0', id: 1, method: 'initialize',
+            params: { clientInfo: { name: 'dsh-desktop-probe', version: VERSION }, capabilities: { experimentalApi: true } },
+          }));
+        } catch { finish(false); }
+      };
+      if (typeof sock.addEventListener === 'function') {
+        sock.addEventListener('message', (event) => onMessage(event.data));
+        sock.addEventListener('open', sendInit);
+        sock.addEventListener('error', onFail);
+        sock.addEventListener('close', onFail);
+        if (sock.readyState === 1) sendInit();
+      } else if (typeof sock.on === 'function') {
+        sock.on('message', onMessage);
+        sock.on('open', sendInit);
+        sock.on('error', onFail);
+        sock.on('close', onFail);
+        if (sock.readyState === 1) sendInit();
+      } else {
+        finish(false);
+      }
+    }).catch(() => finish(false));
+  });
+}
+
 function execFileQuiet(execFileFn, command, args, options = {}) {
   return new Promise((resolve) => {
     let child;
@@ -406,6 +497,30 @@ function isCodexAppServerCommand(commandLine) {
   return (line.match(/"[^"]*"|\S+/g) || [])
     .map((word) => word.replace(/^["']+|["']+$/g, ''))
     .some((word) => CODEX_PROGRAM_RE.test(word));
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 端口占用者是不是「我们上次亲自起的」那个共享 app-server。
+ * 命令行像一个 codex app-server 还不够：Codex 自己、IDE 插件都会起同类进程；
+ * 这里还要求地址就是保存的端口，且 macOS 上环境变量里带着我们写下的归属标记。
+ * Windows 读不到别的进程的环境变量（且经过 cmd.exe 包装，PID 也会变），一律不认领。
+ */
+function defaultOwnerMatches(execFileFn, platform) {
+  return async (port, owner, record) => {
+    if (!owner || !record || !record.owner || platform === 'win32') return false;
+    if (!isCodexAppServerCommand(owner.command)) return false;
+    if (!String(owner.command).includes(`127.0.0.1:${port}`)) return false;
+    const envText = await new Promise((resolve) => {
+      try {
+        execFileFn('/bin/ps', ['eww', '-p', String(owner.pid)], { timeout: 2000 }, (_err, stdout) => resolve(String(stdout || '')));
+      } catch { resolve(''); }
+    });
+    return new RegExp(`${OWNER_ENV_NAME}=${escapeRegExp(record.owner)}(?:\\s|$)`).test(envText);
+  };
 }
 
 /** 端口占用者 {pid, command}；读不到就当不知道（返回 null），调用方按「不是我们的」处理。 */
@@ -487,20 +602,24 @@ async function waitForMacProcessStart(execFileFn, pattern, timeoutMs = 5000) {
   return false;
 }
 
-/** 运行中的桌面端是不是已经连着我们这个地址：是的话重启服务后它会自己重连，不用动窗口。 */
+/**
+ * 运行中的桌面端是不是已经连着我们这个地址：是的话重启服务后它会自己重连，不用动窗口。
+ * pgrep 可能列出多个进程（主进程、helper），逐一看环境变量；只看第一个容易误判成「没接上」。
+ */
 async function macAppUsesUrl(execFile, pattern, url) {
   if (!url) return false;
   try {
     const pids = await new Promise((resolve) => {
       execFile('/usr/bin/pgrep', ['-f', pattern], { timeout: 2000 }, (_error, stdout) => resolve(String(stdout || '')));
     });
-    const pid = pids.split(/\s+/).filter(Boolean)[0];
-    if (!pid) return false;
-    const envText = await new Promise((resolve) => {
-      execFile('/bin/ps', ['eww', '-p', pid], { timeout: 2000 }, (_error, stdout) => resolve(String(stdout || '')));
-    });
-    const match = /CODEX_APP_SERVER_WS_URL=(\S+)/.exec(envText);
-    return Boolean(match && match[1] === url);
+    for (const pid of pids.split(/\s+/).filter(Boolean)) {
+      const envText = await new Promise((resolve) => {
+        execFile('/bin/ps', ['eww', '-p', pid], { timeout: 2000 }, (_error, stdout) => resolve(String(stdout || '')));
+      });
+      const match = /CODEX_APP_SERVER_WS_URL=(\S+)/.exec(envText);
+      if (match && match[1] === url) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -605,6 +724,8 @@ function createCodexDesktopBackend({
   /** 测试注入：判断端口能不能用、查占用者；默认走本机探测。 */
   isPortFree = null,
   portOwner = null,
+  /** 测试注入：保存端口上的占用者是不是我们亲自起的那个服务。 */
+  ownerMatches = null,
   dataDir = process.env.DSH_DESKTOP_HOME || path.join(os.homedir(), '.dsh-desktop'),
   /** 独立会话与共享桌面端各记各的端口，不互相接管。 */
   portFileName = 'codex-app-server.json',
@@ -628,21 +749,22 @@ function createCodexDesktopBackend({
 
   const portFile = path.join(dataDir, portFileName);
 
-  /** 上次用的端口：沿用同一个地址，桌面端就不用每次被重启。 */
-  function readSavedPort() {
+  /** 上次用的端口与归属标记：沿用同一个地址，桌面端就不用每次被重启。 */
+  function readPortRecord() {
     try {
       const saved = JSON.parse(fs.readFileSync(portFile, 'utf8'));
       const port = Number(saved && saved.port);
-      return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return { port: 0, owner: '' };
+      return { port, owner: text(saved && saved.owner) };
     } catch {
-      return 0;
+      return { port: 0, owner: '' };
     }
   }
 
-  function savePort(port) {
+  function savePort(port, owner) {
     try {
       fs.mkdirSync(dataDir, { recursive: true });
-      fs.writeFileSync(portFile, `${JSON.stringify({ port }, null, 2)}\n`, 'utf8');
+      fs.writeFileSync(portFile, `${JSON.stringify({ port, owner }, null, 2)}\n`, 'utf8');
     } catch { /* 记不住端口只是会多重启一次 */ }
   }
 
@@ -666,6 +788,7 @@ function createCodexDesktopBackend({
 
   const probePortFree = isPortFree || portFree;
   const probePortOwner = portOwner || ((value) => findPortOwner(value, execFile, platform));
+  const probeOwnerMatches = ownerMatches || defaultOwnerMatches(execFile, platform);
 
   function warn(message) {
     if (logger && typeof logger.warn === 'function') logger.warn(message);
@@ -819,23 +942,27 @@ function createCodexDesktopBackend({
     connecting = (async () => {
       if (!cliPath) throw new Error('没有找到 Codex 桌面端内置的 Codex CLI');
       // 端口沿用上次那个：桌面端窗口里记着这个地址，服务重起后它会自己重连，不用重启窗口。
-      let port = readSavedPort();
+      const saved = readPortRecord();
+      let port = saved.port;
       let adopted = false;
       if (port) {
         if (!(await probePortFree(port))) {
-          // 占着端口的是我们上次的服务就接管它；是别的程序才换端口（换端口才需要重启桌面端）。
-          const owner = await probePortOwner(port);
-          if (allowAdopt && owner && isCodexAppServerCommand(owner.command)) adopted = await adoptOnPort(port);
-          if (!adopted) port = await getPort();
+          // 只接管带本方归属标记的服务：Codex 自启的、IDE 插件的同类 app-server 一律不碰，
+          // 换端口后由桌面提示让窗口重开到这边，免得和「另一个服务」互抢。
+          const running = await probePortOwner(port);
+          if (allowAdopt && running && await probeOwnerMatches(port, running, saved)) {
+            adopted = await adoptOnPort(port);
+          }
+          if (!adopted) port = 0;
         }
-      } else {
-        port = await getPort();
       }
-      savePort(port);
       if (adopted) {
         connected = true;
         return;
       }
+      if (!port) port = await getPort();
+      const owner = saved.owner || randomBytes(12).toString('hex');
+      savePort(port, owner);
       const url = `ws://127.0.0.1:${port}`;
       serverUrl = url;
       const childEnv = { ...process.env, ...(env || {}) };
@@ -843,14 +970,20 @@ function createCodexDesktopBackend({
       delete childEnv.CODEX_APP_SERVER_USE_LOCAL_DAEMON;
       delete childEnv.CODEX_APP_SERVER_FORCE_CLI;
       delete childEnv.CODEX_CLI_PATH;
+      if (allowAdopt) childEnv[OWNER_ENV_NAME] = owner;
       const argv = ['app-server', '--listen', url];
       const wrapped = wrapShellCommand(cliPath, argv, { platform, env: childEnv });
       proc = spawn(wrapped ? wrapped.command : cliPath, wrapped ? wrapped.args : argv, {
         env: childEnv,
         stdio: 'ignore',
         windowsHide: true,
+        // 共享服务要挺过桌面核心的退出/重启：独立进程组 + unref，别随父进程组一起被收走。
+        ...(keepServerOnClose ? { detached: true } : {}),
         ...(wrapped ? { windowsVerbatimArguments: true } : {}),
       });
+      if (keepServerOnClose && proc && typeof proc.unref === 'function') {
+        try { proc.unref(); } catch { /* 只影响父进程退出，不影响服务本身 */ }
+      }
       if (proc && typeof proc.on === 'function') {
         proc.on('error', (error) => {
           if (!connected) emitter.emit('error', error);
@@ -1043,8 +1176,14 @@ function createCodexDesktopAdapter({
   autoReconnectCooldownMs = AUTO_RECONNECT_COOLDOWN_MS,
   dataDir = process.env.DSH_DESKTOP_HOME || pathModule.join(os.homedir(), '.dsh-desktop'),
   logger = null,
+  /** 测试注入：本次共享服务是不是真的能握手；默认实测端口与 initialize。 */
+  serverProbe = null,
 } = {}) {
   const sessions = new Map();
+  /** 本方已经 thread/resume 占住的会话：同一 thread 在共享 app-server 上同时只能被一个客户端打开。 */
+  const heldThreads = new Set();
+  /** 只有本方 thread/resume 真的被另一边挡住时才置真；单纯加载会话不算冲突。 */
+  let sessionBlockedByOther = false;
   const prompts = new Map();
   const pendingAcp = new Map();
   const pendingCodexApprovals = new Map();
@@ -1070,6 +1209,7 @@ function createCodexDesktopAdapter({
   let autoReconnectAttempts = 0;
   let autoReconnectNextAt = 0;
   const MAX_RECONNECT_ATTEMPTS = 3;
+  const probeServer = serverProbe || ((url) => probeAppServer(url, WebSocketImpl));
   const approvalTimeout = Number.isFinite(Number(approvalTimeoutMs)) && Number(approvalTimeoutMs) > 0
     ? Math.min(Number(approvalTimeoutMs), DEFAULT_APPROVAL_TIMEOUT_MS)
     : DEFAULT_APPROVAL_TIMEOUT_MS;
@@ -1315,6 +1455,8 @@ function createCodexDesktopAdapter({
       created.on('exit', () => {
         if (closed) return;
         desktopConnected = false;
+        heldThreads.clear();
+        sessionBlockedByOther = false;
         clearPendingInteractions();
         clearPendingApprovals();
         for (const pending of pendingAcp.values()) pending.reject(new Error('Codex 服务已断开'));
@@ -1362,9 +1504,9 @@ function createCodexDesktopAdapter({
   function desktopLaunchNotice() {
     return {
       id: 'codex-desktop-launch',
-      tone: 'warning',
+      tone: 'info',
       title: 'Codex 桌面端还没打开',
-      body: '它现在没在运行。点下面的按钮会打开 Codex 桌面端，并让它连上这次启动的 Codex 服务。',
+      body: '不影响远程使用。想在桌面上也看到，点下面打开就行。',
       action: {
         id: 'launch-codex-desktop',
         label: '打开 Codex 桌面端',
@@ -1398,6 +1540,21 @@ function createCodexDesktopAdapter({
     };
   }
 
+  /** 实测到会话被另一边占着时的提示：给出「先在窗口关掉会话，再重试」的入口。 */
+  function desktopSessionBlockedNotice() {
+    return {
+      id: 'codex-desktop-session-blocked',
+      tone: 'info',
+      title: 'Codex 桌面端会话正被另一边占着',
+      body: '这边打不开这个会话。请先在桌面窗口关掉对应对话，再点下面重试。',
+      action: {
+        id: 'retry-codex-desktop-sessions',
+        label: '重试打开',
+        confirm: null,
+      },
+    };
+  }
+
   function detectDesktopForNotice() {
     try {
       const detected = detector({
@@ -1413,7 +1570,11 @@ function createCodexDesktopAdapter({
     }
   }
 
-  /** 桌面端现在该不该提示启动 / 重启；不知道地址、没安装、standalone 都不提示。 */
+  /**
+   * 桌面端现在该不该提示启动 / 重启；不知道地址、没安装、standalone 都不提示。
+   * 「已接上」必须同时满足：共享服务实测能握手，且窗口确实指向本次地址 ——
+   * 只看环境变量会把「服务死了 / 端口被别的程序占着」误报成正常。
+   */
   async function desktopNotice() {
     if (closed || standalone || !desktopUrl) return null;
     const detected = detectDesktopForNotice();
@@ -1421,7 +1582,9 @@ function createCodexDesktopAdapter({
     if (platform === 'darwin') {
       const main = macMainPattern(detected.appPath);
       if (!(await macProcessRunning(execFile, main))) return desktopLaunchNotice();
-      if (await macAppUsesUrl(execFile, main, desktopUrl)) return null;
+      if (await probeServer(desktopUrl) && await macAppUsesUrl(execFile, main, desktopUrl)) {
+        return sessionBlockedByOther ? desktopSessionBlockedNotice() : null;
+      }
       return desktopRestartNotice();
     }
     if (platform === 'win32') {
@@ -1430,8 +1593,10 @@ function createCodexDesktopAdapter({
         managedDesktop = null;
         return desktopLaunchNotice();
       }
-      if (managedDesktop && managedDesktop.url === desktopUrl
-        && await windowsPidRunning(execFile, managedDesktop.pid)) return null;
+      if (await probeServer(desktopUrl) && managedDesktop && managedDesktop.url === desktopUrl
+        && await windowsPidRunning(execFile, managedDesktop.pid)) {
+        return sessionBlockedByOther ? desktopSessionBlockedNotice() : null;
+      }
       return desktopRestartNotice();
     }
     return null;
@@ -1446,11 +1611,15 @@ function createCodexDesktopAdapter({
   async function runNoticeAction(actionId) {
     if (closed) throw noticeActionError('适配器已关闭，不能执行桌面提示动作', 'NOTICE_UNAVAILABLE');
     const id = text(actionId);
-    if (id !== 'launch-codex-desktop' && id !== 'restart-codex-desktop') {
+    if (id !== 'launch-codex-desktop' && id !== 'restart-codex-desktop' && id !== 'retry-codex-desktop-sessions') {
       throw noticeActionError(`不支持的桌面提示动作: ${id || '（空）'}`, 'UNKNOWN_NOTICE_ACTION');
     }
     if (standalone) {
       throw noticeActionError('Codex CLI 独立会话不会操作桌面端', 'NOTICE_UNAVAILABLE');
+    }
+    if (id === 'retry-codex-desktop-sessions') {
+      sessionBlockedByOther = false;
+      return desktopNotice();
     }
     if (!desktopUrl) {
       throw noticeActionError('Codex 共享服务还没起来，现在不能打开桌面端', 'NOTICE_UNAVAILABLE');
@@ -1498,6 +1667,11 @@ function createCodexDesktopAdapter({
     if (Date.now() < autoReconnectNextAt) return;
     autoReconnectBusy = true;
     try {
+      // 这边服务没起来时重开窗口没用，别和用户抢窗口。
+      if (!(await probeServer(desktopUrl))) {
+        autoReconnectAttempts = 0;
+        return;
+      }
       const notice = await desktopNotice();
       if (!notice || notice.id !== 'codex-desktop-restart') {
         autoReconnectAttempts = 0;
@@ -2343,7 +2517,11 @@ function createCodexDesktopAdapter({
     let resumed = null;
     try {
       resumed = await current.request('thread/resume', { threadId: sessionId, excludeTurns: true });
+      heldThreads.add(sessionId);
     } catch (error) {
+      if (/already open|another app|another client|in use|同时.{0,6}打开/i.test(error && error.message ? error.message : '')) {
+        sessionBlockedByOther = true;
+      }
       if (!sessions.has(sessionId)) throw error;
     }
     try {
@@ -2661,6 +2839,7 @@ function createCodexDesktopAdapter({
       const sessionId = text(params.sessionId);
       if (sessionId) {
         try { await backend.request('thread/unsubscribe', { threadId: sessionId }); } catch { /* 已经卸载就不用再退订 */ }
+        heldThreads.delete(sessionId);
       }
       respond({ ok: true });
       return;
@@ -2721,6 +2900,8 @@ function createCodexDesktopAdapter({
     child.killed = true;
     closed = true;
     managedDesktop = null;
+    heldThreads.clear();
+    sessionBlockedByOther = false;
     cancelReconnect();
     if (autoReconnectTimer) {
       clearInterval(autoReconnectTimer);
@@ -2743,6 +2924,18 @@ function createCodexDesktopAdapter({
   child.close = child.kill;
   child.desktopNotice = desktopNotice;
   child.runNoticeAction = runNoticeAction;
+  /** 桌面控制台手动释放本方占着的会话：Codex 窗口报「已在另一个应用中打开」时给用户一个出口。 */
+  child.releaseHeldThreads = async () => {
+    const current = backendReady ? await backendReady.catch(() => null) : null;
+    const ids = [...heldThreads];
+    if (current) {
+      for (const threadId of ids) {
+        try { await current.request('thread/unsubscribe', { threadId }); } catch { /* 已经释放 */ }
+      }
+    }
+    heldThreads.clear();
+    return ids.length;
+  };
   startAutoReconnect();
 
   return child;

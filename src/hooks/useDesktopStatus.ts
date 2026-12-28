@@ -1,5 +1,6 @@
 // 2026-12-26：桌面外壳状态与登录自启：30 秒轮询 /api/desktop/status，自启改动以接口返回值为准。
 // 2026-12-27：同一条状态里带 Codex 桌面端自动接上开关，改动也以接口返回值为准。
+// 2026-12-28：补手动释放本方 Codex 会话占用的动作。
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import { endpoints } from '../api/endpoints';
@@ -50,5 +51,15 @@ export function useDesktopStatus(intervalMs = 30_000) {
     }
   }, [setData]);
 
-  return { data, error, loading, refresh, saving, updateAutostart, updateCodex };
+  const releaseCodexSessions = useCallback(async (): Promise<number> => {
+    setSaving(true);
+    try {
+      const result = await api.post<{ ok: boolean; released?: number }>(endpoints.desktopCodexRelease, {});
+      return result.released ?? 0;
+    } finally {
+      setSaving(false);
+    }
+  }, []);
+
+  return { data, error, loading, refresh, saving, updateAutostart, updateCodex, releaseCodexSessions };
 }

@@ -1,3 +1,4 @@
+// 2026-12-28：macOS 开发期补设 Dock 应用图标，避免最小化后 Dock 里只剩一块白色默认图标。
 // 2026-12-26：菜单栏托盘常驻、官方单实例插件、--hidden 静默启动；外壳版本与安装包路径经环境变量交给核心。
 // 2026-12-25：常驻薄壳——只管窗口与核心进程生命周期；核心按数据目录指针启动，
 // 换代后子进程自动重拉起并刷新窗口，外壳自身永不更新、不重启。
@@ -474,6 +475,62 @@ fn launched_hidden() -> bool {
     std::env::args().skip(1).any(|arg| arg == "--hidden")
 }
 
+/// 开发期直接跑 target/debug 裸二进制，macOS Dock 有时只显示白色默认图标；
+/// 窗口就绪后按随包 icns 再给 NSApplication 挂一次图标（正式 .app 自带图标，不需要）。
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn apply_dev_dock_icon() {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend(receiver: *mut c_void, selector: *mut c_void, ...) -> *mut c_void;
+    }
+
+    let Some(icon_path) = dev_root().map(|root| root.join("src-tauri/icons/icon.icns")) else {
+        return;
+    };
+    let Ok(icon) = std::fs::read(icon_path) else {
+        return;
+    };
+    unsafe {
+        let data = objc_msgSend(
+            objc_getClass(c"NSData".as_ptr()),
+            sel_registerName(c"dataWithBytes:length:".as_ptr()),
+            icon.as_ptr(),
+            icon.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+        let image = objc_msgSend(
+            objc_getClass(c"NSImage".as_ptr()),
+            sel_registerName(c"alloc".as_ptr()),
+        );
+        let image = objc_msgSend(
+            image,
+            sel_registerName(c"initWithData:".as_ptr()),
+            data,
+        );
+        if image.is_null() {
+            return;
+        }
+        let app = objc_msgSend(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        objc_msgSend(
+            app,
+            sel_registerName(c"setApplicationIconImage:".as_ptr()),
+            image,
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "macos", debug_assertions)))]
+fn apply_dev_dock_icon() {}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -529,6 +586,7 @@ pub fn run() {
                     show_main(app.handle());
                 }
             }
+            apply_dev_dock_icon();
 
             if let Err(error) = build_tray(app) {
                 log_line(&format!("托盘创建失败：{error}"));
@@ -588,6 +646,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("启动 AI-HUB Server 失败");
     app.run(|app_handle, event| match event {
+        tauri::RunEvent::Ready => apply_dev_dock_icon(),
         tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. } => {
             if let Some(window) = app_handle.get_webview_window("main") {
                 save_webview_window_state(&window);
