@@ -63,6 +63,18 @@ test('缺签名或版本对不上：直接拒绝，不生成本地能骗过自�
   )
 })
 
+test('外壳发版要求校验和时，缺 installer.sha256 直接拒绝', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'dsh-manifest-'))
+  writeMeta(root, 'linux-x86_64')
+  assert.throws(
+    () => buildManifest({ artifactsDir: root, version: '0.1.0', baseUrl: 'https://x/', requireInstallerChecksums: true }),
+    /缺少 installer\.sha256/,
+  )
+  writeMeta(root, 'linux-x86_64', { installer: 'AI-HUB-Server-0.1.0-linux-x86_64.AppImage' })
+  const { checksums } = buildManifest({ artifactsDir: root, version: '0.1.0', baseUrl: 'https://x/', requireInstallerChecksums: true })
+  assert.match(checksums, /sha-linux-x86_64 {2}AI-HUB-Server-0\.1\.0-linux-x86_64\.AppImage/)
+})
+
 test('没有 base-url 或没有任何产物：拒绝', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'dsh-manifest-'))
   assert.throws(() => buildManifest({ artifactsDir: root, version: '0.1.0', baseUrl: '' }), /缺少 base-url/)
