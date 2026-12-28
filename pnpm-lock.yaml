@@ -52,8 +52,8 @@ importers:
         specifier: 6.1.2
         version: 6.1.2(vite@8.3.3(@types/node@26.6.4)(jiti@2.7.0)(yaml@2.9.1))
       dsh-mobile-plugin:
-        specifier: 0.5.228
-        version: 0.5.228(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-client-locale@0.4.0-alpha.1(@deepseek-ai/cordis@4.2.1))(@deepseek-ai/dsh-settings@0.4.0-alpha.1(0ca2d68377229aa0f5b52abdb2127aca))(@deepseek-ai/dsh-tools@0.4.0-alpha.1(561922ce80f4cb6fb94eb3d10f8360a3))(@deepseek-ai/schemastery@3.20.2-alpha.3)
+        specifier: 0.5.229
+        version: 0.5.229(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-client-locale@0.4.0-alpha.1(@deepseek-ai/cordis@4.2.1))(@deepseek-ai/dsh-settings@0.4.0-alpha.1(0ca2d68377229aa0f5b52abdb2127aca))(@deepseek-ai/dsh-tools@0.4.0-alpha.1(561922ce80f4cb6fb94eb3d10f8360a3))(@deepseek-ai/schemastery@3.20.2-alpha.3)
       typescript:
         specifier: 6.0.3
         version: 6.0.3
@@ -766,8 +766,8 @@ packages:
     resolution: {integrity: sha512-l4gcSouhcgIKRvyy99RNVOgxXiicE+2jZoNmaNmZ6JXiGajBOJAesk1OBlJuM5k2c+eudGdLxDqXuPCKIj6kpw==}
     engines: {node: '>=6'}
 
-  dsh-mobile-plugin@0.5.228:
-    resolution: {integrity: sha512-3nxlgTeSf1qvIMaY6tGPgCiy420H+o3O1CPtMGCfvPTlwIacaY/QGkDensNNuYcMNCJVYVyg7PVUzGN3mdJjxA==}
+  dsh-mobile-plugin@0.5.229:
+    resolution: {integrity: sha512-82KsyWrHdYOzrCYft37zPDNuIeaPoGgKyqJ8hzOaAVp5F1nbUJ3U4bYGDFO6Rsi00lgn69YyT99oYPCnFqb77Q==}
     engines: {dsh: '>=0.2.0-0 || ^0.3.0-0 || ^0.4.0-alpha.1 || ^0.4.0-0'}
     hasBin: true
     peerDependencies:
@@ -1957,7 +1957,7 @@ snapshots:
     dependencies:
       '@leichtgewicht/ip-codec': 2.0.5
 
-  dsh-mobile-plugin@0.5.228(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-client-locale@0.4.0-alpha.1(@deepseek-ai/cordis@4.2.1))(@deepseek-ai/dsh-settings@0.4.0-alpha.1(0ca2d68377229aa0f5b52abdb2127aca))(@deepseek-ai/dsh-tools@0.4.0-alpha.1(561922ce80f4cb6fb94eb3d10f8360a3))(@deepseek-ai/schemastery@3.20.2-alpha.3):
+  dsh-mobile-plugin@0.5.229(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-client-locale@0.4.0-alpha.1(@deepseek-ai/cordis@4.2.1))(@deepseek-ai/dsh-settings@0.4.0-alpha.1(0ca2d68377229aa0f5b52abdb2127aca))(@deepseek-ai/dsh-tools@0.4.0-alpha.1(561922ce80f4cb6fb94eb3d10f8360a3))(@deepseek-ai/schemastery@3.20.2-alpha.3):
     dependencies:
       '@deepseek-ai/cordis': 4.2.1(@deepseek-ai/cordis-plugin-include@1.2.2-alpha.3)(@deepseek-ai/cordis-plugin-loader@1.2.2-alpha.3(@deepseek-ai/cordis@4.2.1)(node-addon-require-builtin@0.1.10))
       '@deepseek-ai/dsh-client-locale': 0.4.0-alpha.1(@deepseek-ai/cordis@4.2.1)
