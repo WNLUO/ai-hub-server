@@ -1,13 +1,14 @@
 'use strict';
 
 // 2026-12-15：Codex 桌面端安装识别测试。只建临时目录和假文件，不起真实进程、不读真实凭据。
+// 2026-12-28：补 Windows MSIX 的执行别名、CLI 缓存位置与副本准备（主程序 + 辅助程序）守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { detectCodexDesktop } = require('../src/codex-desktop-install.js');
+const { detectCodexDesktop, prepareCodexDesktopCli } = require('../src/codex-desktop-install.js');
 
 function touch(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -64,24 +65,66 @@ test('Windows 识别 LOCALAPPDATA 下的桌面端与 resources/codex.exe', (t) =
   assert.equal(result.found, true);
   assert.equal(result.appPath, app);
   assert.equal(result.cliPath, cli);
+  assert.equal(result.launchPath, app);
+  assert.equal(result.needsCliCopy, false);
   assert.equal(result.appName, 'Codex');
 });
 
-test('Windows 可以扫描 ProgramFiles\\WindowsApps 里的 MSIX 安装', (t) => {
+test('Windows 扫描 ProgramFiles\\WindowsApps 的 MSIX 安装：CLI 走可运行副本，应用走执行别名', (t) => {
   const dir = tempDir(t);
   const root = path.join(dir, 'WindowsApps', 'OpenAI.Codex_26.900.1.0_x64__abc');
   const app = path.join(root, 'app', 'ChatGPT.exe');
   const cli = path.join(root, 'app', 'resources', 'codex.exe');
+  const local = path.join(dir, 'local');
+  const alias = path.join(local, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const dataDir = path.join(dir, 'data');
   touch(app);
   touch(cli);
+  touch(alias);
   const result = detectCodexDesktop({
     platform: 'win32',
-    env: { ProgramFiles: dir },
+    env: { ProgramFiles: dir, LOCALAPPDATA: local },
     homeDir: dir,
+    dataDir,
   });
   assert.equal(result.found, true);
   assert.equal(result.appPath, app);
-  assert.equal(result.cliPath, cli);
+  assert.equal(result.launchPath, alias);
+  assert.equal(result.bundledCliPath, cli);
+  assert.equal(result.needsCliCopy, true);
+  assert.equal(result.cliPath, path.join(dataDir, 'codex-desktop-runtime', 'OpenAI.Codex_26.900.1.0_x64__abc', 'codex.exe'));
+});
+
+test('Windows 准备 CLI 副本：主程序与辅助程序一起复制，已就绪时不重复复制', (t) => {
+  const dir = tempDir(t);
+  const root = path.join(dir, 'WindowsApps', 'OpenAI.Codex_26.900.1.0_x64__abc');
+  const app = path.join(root, 'app', 'ChatGPT.exe');
+  const cli = path.join(root, 'app', 'resources', 'codex.exe');
+  const helper = path.join(root, 'app', 'resources', 'rg.exe');
+  const local = path.join(dir, 'local');
+  const alias = path.join(local, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const dataDir = path.join(dir, 'data');
+  touch(app);
+  touch(cli);
+  touch(helper);
+  fs.writeFileSync(cli, 'codex-binary');
+  fs.writeFileSync(helper, 'rg-binary');
+  touch(alias);
+  const detected = detectCodexDesktop({
+    platform: 'win32',
+    env: { ProgramFiles: dir, LOCALAPPDATA: local },
+    homeDir: dir,
+    dataDir,
+  });
+  const first = prepareCodexDesktopCli(detected);
+  assert.equal(first.ok, true);
+  assert.equal(first.copied, true);
+  assert.equal(first.cliPath, detected.cliPath);
+  assert.equal(fs.readFileSync(first.cliPath, 'utf8'), 'codex-binary');
+  assert.equal(fs.readFileSync(path.join(path.dirname(first.cliPath), 'rg.exe'), 'utf8'), 'rg-binary');
+  const second = prepareCodexDesktopCli(detected);
+  assert.equal(second.ok, true);
+  assert.equal(second.copied, false);
 });
 
 test('不支持的平台明确返回 unsupported-platform', () => {

@@ -15,6 +15,8 @@
 // 避免刚点完「打开 / 重启」又立刻提示「要重启一次」。
 // 2026-12-26：共享 app-server 不随适配器普通 close / 换代被杀；历史每次 resume 重放，
 // 审批加超时，桌面端自己发起的轮次也向 App 推 running/idle。Windows 路径只有单测假体，真机未验。
+// 2026-12-28：Windows 真机确认 WindowsApps 里的内置 CLI 与桌面应用都不能直接 spawn（EPERM）：
+// 启动前把内置 CLI 准备成数据目录副本，桌面应用改走应用执行别名，进程检测仍用真实进程名。
 // 2026-12-26：Windows 上经 npm 装的 codex.cmd 由 windows-shell.js 包 cmd.exe 后启动。
 // 2026-12-27：开关打开后，检测到用户手动打开 Codex 桌面端且连的是别的服务，就带本次地址自动
 // 重开一次；连续三次不成或 30 秒内不重复，免得和用户抢窗口。
@@ -33,7 +35,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn: defaultSpawn, execFile: defaultExecFile } = require('node:child_process');
-const { detectCodexDesktop } = require('../codex-desktop-install.js');
+const { detectCodexDesktop, prepareCodexDesktopCli } = require('../codex-desktop-install.js');
 const { wrapShellCommand } = require('../windows-shell.js');
 
 const NAME = 'codex-desktop-vendor-adapter';
@@ -656,7 +658,7 @@ function windowsPidRunning(execFileFn, pid) {
   });
 }
 
-async function defaultLaunchDesktop({ appPath, url, platform, env, mode = 'restart' }, { spawn, execFile, desktopWaitMs = 800 } = {}) {
+async function defaultLaunchDesktop({ appPath, launchPath, url, platform, env, mode = 'restart' }, { spawn, execFile, desktopWaitMs = 800 } = {}) {
   if (!appPath) throw new Error('没有找到 Codex 桌面端应用');
   const appEnv = { ...process.env, ...(env || {}), CODEX_APP_SERVER_WS_URL: url };
   const restart = mode !== 'launch';
@@ -686,8 +688,12 @@ async function defaultLaunchDesktop({ appPath, url, platform, env, mode = 'resta
     return;
   }
   if (platform === 'win32') {
+    // WindowsApps 里的 MSIX 应用不能直接 spawn（EPERM），要走应用执行别名；
+    // 结束与检测仍按真实进程名（ChatGPT.exe），别把别名名当成进程名。
+    const image = String(appPath || '').split(/[\\/]/).filter(Boolean).pop() || '';
+    const target = text(launchPath) || appPath;
     if (restart) {
-      await execFileQuiet(execFile, 'taskkill', ['/IM', path.basename(appPath), '/T', '/F'], { timeout: 5000 });
+      await execFileQuiet(execFile, 'taskkill', ['/IM', image, '/T', '/F'], { timeout: 5000 });
       const deadline = Date.now() + 6000;
       while (Date.now() < deadline && (await windowsProcessRunning(execFile, appPath))) await sleep(250);
     } else if (await windowsProcessRunning(execFile, appPath)) {
@@ -695,7 +701,7 @@ async function defaultLaunchDesktop({ appPath, url, platform, env, mode = 'resta
     }
     let child;
     try {
-      child = spawn(appPath, [], {
+      child = spawn(target, [], {
         env: appEnv,
         detached: true,
         stdio: 'ignore',
@@ -865,8 +871,8 @@ function createCodexDesktopBackend({
         pending.delete(String(id));
         if (entry.timer) clearTimeout(entry.timer);
         reject(error);
-      }
-    });
+        }
+      });
   }
 
   async function waitPort(port, timeoutMs) {
@@ -1411,6 +1417,7 @@ function createCodexDesktopAdapter({
           fs: fsys,
           pathModule,
           homeDir,
+          dataDir,
         });
         if (!detected.found) {
           const reason = detected.reason === 'unsupported-platform'
@@ -1420,8 +1427,10 @@ function createCodexDesktopAdapter({
               : '没有找到 Codex 桌面端，请先安装 ChatGPT 或 Codex 桌面应用';
           throw new Error(reason);
         }
+        const prepared = prepareCodexDesktopCli(detected, { fs: fsys, pathModule });
+        if (!prepared.ok) throw new Error(prepared.error);
         created = createCodexDesktopBackend({
-          cliPath: detected.cliPath,
+          cliPath: prepared.cliPath,
           appPath: detected.appPath,
           platform,
           dataDir,
@@ -1563,6 +1572,7 @@ function createCodexDesktopAdapter({
         fs: fsys,
         pathModule,
         homeDir,
+        dataDir,
       });
       return detected && detected.found && detected.appPath ? detected : null;
     } catch {
@@ -1633,6 +1643,7 @@ function createCodexDesktopAdapter({
       : (options) => defaultLaunchDesktop(options, { spawn, execFile, desktopWaitMs });
     const launchedPid = await launch({
       appPath: detected.appPath,
+      launchPath: detected.launchPath || detected.appPath,
       cliPath: detected.cliPath,
       url: desktopUrl,
       platform,
@@ -2945,6 +2956,7 @@ module.exports = {
   createCodexDesktopAdapter,
   macMainPattern,
   createCodexDesktopBackend,
+  defaultLaunchDesktop,
   describeCodexDesktopLaunch: (options = {}) => ({
     command: text(options.appPath),
     cli: text(options.cliPath),

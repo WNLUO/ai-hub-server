@@ -2,6 +2,7 @@
 
 // 2026-12-28：桌面核心首查前先拉签名线路清单，国内 GitHub 不通时也能从镜像取 core.json；
 // 静态 HTML 禁缓存，换代刷新窗口不会读到旧界面。
+// 2026-12-28：退出时 dispose 插件宿主，收掉 sidecar / tailcat / cloudflared 子进程，避免孤儿。
 // 2026-12-27：把当前激活的 Agent 身份供给手机心跳（只透传 id/名称/vendor，不暴露启动参数）。
 // 2026-12-12：核心服务有两种形态：--supervisor 是一机多设备的总控，普通启动是一个
 // 设备槽位；设备槽位开手机路由的局域网入口，总控只管本机设备与 Agent 清单。
@@ -2107,6 +2108,11 @@ function createServer({ deps = {}, mode } = {}) {
     }
     streams.clear();
     if (watcher) watcher.close();
+    // 插件宿主里挂着 sidecar / tailcat / cloudflared 子进程；不 dispose 直接退出会留下孤儿
+    // （实测桌面重启后 cloudflared 仍指着旧端口）。异步收口，下面的 close 兜底仍在。
+    if (pluginHost && typeof pluginHost.dispose === 'function') {
+      void Promise.resolve(pluginHost.dispose()).catch(() => {});
+    }
     if (hostUpgrades && hostUpgrades.preview && typeof hostUpgrades.preview.close === 'function') {
       try { hostUpgrades.preview.close(); } catch { /* 退出时不阻塞 */ }
     }

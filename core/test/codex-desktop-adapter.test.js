@@ -6,6 +6,7 @@
 // 2026-12-15：Codex 桌面端 ACP 适配器测试。注入假 Codex 后端，只走 stdio JSON-RPC，
 // 不启动 Codex 进程、不联网、不读真实会话。
 // 2026-12-27：补项目清单与 project/create|update|delete|move 的能力与协议翻译守卫。
+// 2026-12-28：补 Windows 桌面端经应用执行别名重启、结束与检测仍按真实进程名的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -1103,6 +1104,33 @@ test('macOS 重启桌面端按主进程路径判定，不把辅助进程当活�
   assert.equal(macMainPattern('/Applications/ChatGPT.app/'), '/Applications/ChatGPT.app/Contents/MacOS/');
   assert.equal(macMainPattern('/Applications/Codex.app'), '/Applications/Codex.app/Contents/MacOS/');
   assert.doesNotMatch(macMainPattern('/Applications/ChatGPT.app'), /Sparkle|Updater|crashpad/);
+});
+
+test('Windows 重启桌面端走应用执行别名，结束与检测仍按真实进程名', async () => {
+  const { defaultLaunchDesktop } = require('../src/vendor-adapters/codex-desktop.js');
+  const appPath = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.900.1.0_x64__abc\\app\\ChatGPT.exe';
+  const launchPath = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop.exe';
+  const url = 'ws://127.0.0.1:4555';
+  const spawnCalls = [];
+  const execCalls = [];
+  const spawn = (command, args, options) => {
+    spawnCalls.push({ command, args, options });
+    return { pid: 99, unref() {} };
+  };
+  const execFile = (command, args, options, callback) => {
+    execCalls.push({ command, args });
+    const done = typeof options === 'function' ? options : callback;
+    if (typeof done === 'function') process.nextTick(done, null, '', '');
+  };
+  await defaultLaunchDesktop(
+    { appPath, launchPath, url, platform: 'win32', env: {}, mode: 'restart' },
+    { spawn, execFile, desktopWaitMs: 1 },
+  );
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].command, launchPath);
+  assert.equal(spawnCalls[0].options.env.CODEX_APP_SERVER_WS_URL, url);
+  assert.ok(execCalls.some((call) => call.command === 'taskkill' && call.args.includes('ChatGPT.exe')));
+  assert.ok(!execCalls.some((call) => call.args.includes('chatgpt-desktop.exe')));
 });
 
 test('每次 session/resume 都重放厂商历史，已有本地历史文件也不再跳过', async (t) => {

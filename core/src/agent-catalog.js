@@ -12,15 +12,18 @@
 // 2026-12-26：ACP 注册表条目并入列表可见面；修它读真实 binary 平台表和能力分类；
 // 只有真的能按 ACP 启动的本机命令才进列表，Claude 桌面端不再被同步清单的同名条目顶掉。
 // 2026-12-26：注册表分发条目一律标 installed=false；npx/uvx 在 PATH 只说明可按需下载，不代表本机装了这个 Agent。
+// 2026-12-28：Windows 版 Codex 桌面端在激活前准备好可运行的内置 CLI 副本；版本探测统一走
+// windows-shell 包装，`.cmd` 启动器也能读到版本。
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { detectCodexDesktop } = require('./codex-desktop-install.js');
+const { detectCodexDesktop, prepareCodexDesktopCli } = require('./codex-desktop-install.js');
 const { detectCursorDesktop } = require('./vendor-adapters/cursor-desktop-install.js');
 const { discoverClaudeSessions } = require('./vendor-adapters/claude-desktop.js');
 const { createAgentDetector, DETECTION_COMMANDS } = require('./agent-detection.js');
+const { wrapShellCommand } = require('./windows-shell.js');
 // 2026-12-17：本机已装 Agent 清单从 magpie 同步（tools/sync-magpie-agents.mjs），
 // 列表只展示确实装在这台机器上的那些。
 const SYNCED_AGENTS = require(path.join(__dirname, '..', 'data', 'agents.json'));
@@ -427,8 +430,10 @@ function createAgentCatalog({
   arch = process.arch,
   env = process.env,
   detectDesktop = detectCodexDesktop,
+  execFileSync: runFileSync = execFileSync,
 } = {}) {
   if (!text(configPath)) throw new Error('configPath 不能为空');
+  const dataDir = path.dirname(configPath);
   const detector = createAgentDetector({ fs: fsys, pathEnv, platform, homeDir, env });
   // 可用性判断和启动解析走同一张探测表（PATH + 常见安装目录），免得「列表里装了、启动时找不到」。
   const isAvailable = (command) => Boolean(detector.resolveCommand(command));
@@ -444,7 +449,13 @@ function createAgentCatalog({
     let version = '';
     for (const flag of ['--version', '-v']) {
       try {
-        const out = execFileSync(key, [flag], { timeout: 2000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+        const wrapped = wrapShellCommand(key, [flag], { platform, env });
+        const out = runFileSync(wrapped ? wrapped.command : key, wrapped ? wrapped.args : [flag], {
+          timeout: 2000,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          ...(wrapped ? { windowsVerbatimArguments: true } : {}),
+        });
         const match = /(\d+\.\d+(?:[\w.+-]*))/.exec(String(out));
         if (match) { version = match[1]; break; }
       } catch {
@@ -658,6 +669,7 @@ function createAgentCatalog({
       fs: fsys,
       pathModule: path,
       homeDir,
+      dataDir,
     });
   }
 
@@ -821,7 +833,9 @@ function createAgentCatalog({
               : '未找到 Codex 桌面端（需要安装 ChatGPT/Codex 桌面应用）',
           };
         }
-        return { ok: true, command: desktop.cliPath, args: [], vendor: 'codex-desktop' };
+        const prepared = prepareCodexDesktopCli(desktop, { fs: fsys, pathModule: path });
+        if (!prepared.ok) return { ok: false, error: prepared.error };
+        return { ok: true, command: prepared.cliPath, args: [], vendor: 'codex-desktop' };
       }
       if (id === CURSOR_DESKTOP_ID) {
         const detected = cursorDesktopInfo();

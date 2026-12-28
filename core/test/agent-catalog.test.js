@@ -4,6 +4,7 @@
 // 注入的 fetchJson 假体提供，PATH 检测经注入 fs.accessSync 假体判断，不联网、
 // 不执行命令、不碰项目里的其它路径。收尾只删本测试自建的临时目录。
 // 2026-12-26：补 .cmd 厂商识别、注册表别名去重、离线重扫与 Grok Build 产品显示。
+// 2026-12-28：补 Windows .cmd 版本探测经 cmd.exe 包装的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -451,6 +452,27 @@ test('Windows 上 .cmd 的 Claude / Codex 也按厂商适配器标记', async (t
   const agents = catalog.list().agents;
   assert.equal(agents.find((agent) => agent.id === 'claude').vendor, 'claude-code');
   assert.equal(agents.find((agent) => agent.id === 'codex').vendor, 'codex-cli');
+});
+
+test('Windows 上 .cmd 的版本探测经 cmd.exe 包装', async (t) => {
+  const { deps, binDir, executable } = setup(t, { platform: 'win32' });
+  executable.add(path.join(binDir, 'codex.cmd'));
+  const calls = [];
+  const catalog = createAgentCatalog({
+    ...deps,
+    execFileSync(command, args, options) {
+      calls.push({ command, args, options });
+      return 'codex-cli 0.180.0\n';
+    },
+  });
+  await catalog.refresh();
+  const codex = catalog.list().agents.find((agent) => agent.id === 'codex');
+  assert.equal(codex.version, '0.180.0');
+  const call = calls.find((item) => item.args.some((arg) => String(arg).includes('codex.cmd')));
+  assert.ok(call, '版本探测必须真的调用包了 cmd.exe 的那条命令');
+  assert.equal(call.command, 'cmd.exe');
+  assert.ok(call.args.includes('/d'));
+  assert.equal(call.options.windowsVerbatimArguments, true);
 });
 
 test('本机已有同产品时注册表别名条目不再重复列出', async (t) => {
