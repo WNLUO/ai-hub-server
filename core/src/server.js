@@ -1,5 +1,7 @@
 'use strict';
 
+// 2026-12-30：核心服务自动更新常开、不设开关：忽略 auto-update.json 的 service:false 与
+// /api/update/auto 的 enabled，只保留检查间隔配置。
 // 2026-12-28：桌面核心首查前先拉签名线路清单，国内 GitHub 不通时也能从镜像取 core.json；
 // 静态 HTML 禁缓存，换代刷新窗口不会读到旧界面。
 // 2026-12-28：退出时 dispose 插件宿主，收掉 sidecar / tailcat / cloudflared 子进程，避免孤儿。
@@ -32,6 +34,7 @@
 // 2026-12-27：记住上次选的 Agent，设备模式重启自动连回来（桌面端只连共享服务、不碰窗口）；补 /api/agent/status 给界面读连接状态。
 // 2026-12-27：/api/workspaces 读取前先按 Codex 项目清单对齐，桌面面板与手机看到同一份工作区。
 // 2026-12-28：新增本机手动释放 Codex 会话占用的接口，只供桌面控制台用，不开放给手机侧。
+// 2026-12-29：更新检查首查提前并去掉重复触发；检查阶段/耗时可见，手动检查复用在跑的那轮。
 
 const http = require('node:http');
 const net = require('node:net');
@@ -422,12 +425,12 @@ async function fetchUpdateManifest(channel) {
   return entry;
 }
 
-/** 服务自动更新：默认开，只改「内置移动端服务」，与外壳更新是两条线。 */
+/** 服务自动更新：常开、不设开关；只改「内置移动端服务」，与外壳更新是两条线。 */
 function readAutoUpdateConfig() {
   try {
     const data = JSON.parse(fs.readFileSync(path.join(dataHome(), 'auto-update.json'), 'utf8'));
     return {
-      service: data.service !== false,
+      service: true,
       intervalMs: Number(data.intervalMs) > 0 ? Number(data.intervalMs) : 6 * 60 * 60 * 1000,
     };
   } catch {
@@ -436,7 +439,7 @@ function readAutoUpdateConfig() {
 }
 
 function writeAutoUpdateConfig(patch) {
-  const next = { ...readAutoUpdateConfig(), ...patch };
+  const next = { ...readAutoUpdateConfig(), ...patch, service: true };
   fs.mkdirSync(dataHome(), { recursive: true });
   fs.writeFileSync(path.join(dataHome(), 'auto-update.json'), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
   return next;
@@ -1104,6 +1107,7 @@ function createServer({ deps = {}, mode } = {}) {
 
   // 服务自动更新：只换代内置插件包（sidecar / 隧道跟着换），外壳不重启。
   const autoUpdate = { config: readAutoUpdateConfig(), timer: null, running: false, lastCheckedAt: 0, lastResult: null, lastError: null, bundledVersion: bundledPluginVersion };
+  let autoUpdateFlight = null;
   // 无头服务器没有父进程句柄；桌面外壳启动核心时一定带 DSH_DESKTOP_PARENT_PID。
   const headlessMode = process.env.DSH_DESKTOP_PLUGIN_HOST === '1' && !process.env.DSH_DESKTOP_PARENT_PID;
   const headlessUpdater = headlessMode
@@ -1111,7 +1115,9 @@ function createServer({ deps = {}, mode } = {}) {
       resourcesDir: path.resolve(__dirname, '..', '..'),
       dataHome: dataHome(),
       manifestUrls: async () => {
+        autoUpdate.stage = '正在读取下载线路';
         await fetchDesktopLines().catch(() => null);
+        autoUpdate.stage = '正在检查核心清单';
         return coreManifestUrls();
       },
       logger: (text) => process.stderr.write(`${text}\n`),
@@ -1121,7 +1127,13 @@ function createServer({ deps = {}, mode } = {}) {
     ? createCoreUpdater({
       resourcesDir: path.resolve(__dirname, '..', '..'),
       dataHome: dataHome(),
-      manifestUrls: coreManifestUrls,
+      manifestUrls: async () => {
+        autoUpdate.stage = '正在读取下载线路';
+        const urls = await coreManifestUrls();
+        autoUpdate.stage = '正在检查核心清单';
+        return urls;
+      },
+      onStage: (text) => { autoUpdate.stage = text; },
       logger: (text) => process.stderr.write(`${text}\n`),
     })
     : null;
@@ -1138,85 +1150,97 @@ function createServer({ deps = {}, mode } = {}) {
   }
 
   async function runServiceUpdate() {
-    if (autoUpdate.running || !pluginHost) return { ok: false, error: '没有可更新的服务' };
+    // 手动点「检查更新」撞上启动/定时后台检查时，直接复用在跑的那轮结果，不再报「没有可更新的服务」。
+    if (autoUpdateFlight) return autoUpdateFlight;
+    if (!pluginHost) return { ok: false, error: '没有可更新的服务' };
     autoUpdate.running = true;
     autoUpdate.lastError = null;
-    try {
-      // 无头服务器没有桌面外壳的 Tauri updater：先让 core / 内置 Node 跟着版本目录换一代。
-      if (headlessUpdater) {
-        const headlessPlan = await headlessUpdater.check();
-        if (headlessPlan.available) {
-          const swapped = await headlessUpdater.install(headlessPlan);
-          if (!swapped.ok) {
-            autoUpdate.lastError = swapped.error;
-            return { ok: false, error: swapped.error };
+    autoUpdate.stage = '正在读取下载线路';
+    autoUpdate.startedAt = Date.now();
+    autoUpdateFlight = (async () => {
+      try {
+        // 无头服务器没有桌面外壳的 Tauri updater：先让 core / 内置 Node 跟着版本目录换一代。
+        if (headlessUpdater) {
+          const headlessPlan = await headlessUpdater.check();
+          if (headlessPlan.available) {
+            autoUpdate.stage = '正在下载核心包';
+            const swapped = await headlessUpdater.install(headlessPlan);
+            if (!swapped.ok) {
+              autoUpdate.lastError = swapped.error;
+              return { ok: false, error: swapped.error };
+            }
+            autoUpdate.lastResult = { version: swapped.version, restarting: true, at: Date.now() };
+            return { ok: true, ...autoUpdate.lastResult };
           }
-          autoUpdate.lastResult = { version: swapped.version, restarting: true, at: Date.now() };
+        }
+        // 桌面外壳：下载完整核心资源包、切指针后退出子进程，由外壳按新指针拉起；窗口不关。
+        if (coreUpdater) {
+          const plan = await coreUpdater.check();
+          autoUpdate.lastCheckedAt = Date.now();
+          if (plan.ok === false) {
+            autoUpdate.lastError = plan.error;
+            return { ok: false, error: plan.error };
+          }
+          if (plan.available) {
+            const installed = await coreUpdater.install(plan);
+            if (!installed.ok) {
+              autoUpdate.lastError = installed.error;
+              return { ok: false, error: installed.error };
+            }
+            autoUpdate.lastResult = { version: installed.version, restarting: true, at: Date.now() };
+            return { ok: true, ...autoUpdate.lastResult };
+          }
+          autoUpdate.lastResult = { upToDate: true, version: plan.currentVersion, at: autoUpdate.lastCheckedAt };
           return { ok: true, ...autoUpdate.lastResult };
         }
-      }
-      // 桌面外壳：下载完整核心资源包、切指针后退出子进程，由外壳按新指针拉起；窗口不关。
-      if (coreUpdater) {
-        const plan = await coreUpdater.check();
+        const manager = resolveDep('packageManager');
+        autoUpdate.stage = '正在检查插件包';
+        const checked = manager && typeof manager.check === 'function' ? await manager.check() : null;
         autoUpdate.lastCheckedAt = Date.now();
-        if (plan.ok === false) {
-          autoUpdate.lastError = plan.error;
-          return { ok: false, error: plan.error };
+        if (!checked || checked.ok === false) {
+          autoUpdate.lastError = (checked && checked.error) || '检查更新失败';
+          return { ok: false, error: autoUpdate.lastError };
         }
-        if (plan.available) {
-          const installed = await coreUpdater.install(plan);
-          if (!installed.ok) {
-            autoUpdate.lastError = installed.error;
-            return { ok: false, error: installed.error };
-          }
-          autoUpdate.lastResult = { version: installed.version, restarting: true, at: Date.now() };
+        const currentVersion = checked.currentVersion || autoUpdate.bundledVersion();
+        if (!checked.available) {
+          autoUpdate.lastResult = { upToDate: true, version: currentVersion, at: autoUpdate.lastCheckedAt };
           return { ok: true, ...autoUpdate.lastResult };
         }
-        autoUpdate.lastResult = { upToDate: true, version: plan.currentVersion, at: autoUpdate.lastCheckedAt };
-        return { ok: true, ...autoUpdate.lastResult };
-      }
-      const manager = resolveDep('packageManager');
-      const checked = manager && typeof manager.check === 'function' ? await manager.check() : null;
-      autoUpdate.lastCheckedAt = Date.now();
-      if (!checked || checked.ok === false) {
-        autoUpdate.lastError = (checked && checked.error) || '检查更新失败';
-        return { ok: false, error: autoUpdate.lastError };
-      }
-      const currentVersion = checked.currentVersion || autoUpdate.bundledVersion();
-      if (!checked.available) {
-        autoUpdate.lastResult = { upToDate: true, version: currentVersion, at: autoUpdate.lastCheckedAt };
-        return { ok: true, ...autoUpdate.lastResult };
-      }
-      const link = resolveDep('packageLink');
-      if (!link || typeof link.install !== 'function') {
-        autoUpdate.lastError = '包管理器不可用';
-        return { ok: false, error: autoUpdate.lastError };
-      }
-      // 桌面端的一代后端是自己的适配层（不是包里的 generation.cjs），换代时必须显式指定。
-      const entry = process.env.DSH_DESKTOP_ADAPTER || path.join(__dirname, 'dsh-generation.js');
-      const installed = await link.install({ version: checked.latestVersion, ...(entry ? { entry } : {}) });
-      if (!installed || installed.ok === false) {
-        autoUpdate.lastError = (installed && installed.error) || '安装更新失败';
-        return { ok: false, error: autoUpdate.lastError };
-      }
-      // 内置服务换代：插件宿主按新包目录重启一次，外壳不动。失败就保留下次重试。
-      if (installed.packageDir) {
-        process.env.DSH_DESKTOP_PACKAGE = String(installed.packageDir);
-        try {
-          await pluginHost.dispose();
-          await pluginHost.start();
-        } catch (error) {
-          autoUpdate.lastError = '服务已安装，但重载失败：' + (error && error.message ? error.message : error);
+        const link = resolveDep('packageLink');
+        if (!link || typeof link.install !== 'function') {
+          autoUpdate.lastError = '包管理器不可用';
+          return { ok: false, error: autoUpdate.lastError };
         }
+        // 桌面端的一代后端是自己的适配层（不是包里的 generation.cjs），换代时必须显式指定。
+        const entry = process.env.DSH_DESKTOP_ADAPTER || path.join(__dirname, 'dsh-generation.js');
+        const installed = await link.install({ version: checked.latestVersion, ...(entry ? { entry } : {}) });
+        if (!installed || installed.ok === false) {
+          autoUpdate.lastError = (installed && installed.error) || '安装更新失败';
+          return { ok: false, error: autoUpdate.lastError };
+        }
+        // 内置服务换代：插件宿主按新包目录重启一次，外壳不动。失败就保留下次重试。
+        if (installed.packageDir) {
+          process.env.DSH_DESKTOP_PACKAGE = String(installed.packageDir);
+          try {
+            await pluginHost.dispose();
+            await pluginHost.start();
+          } catch (error) {
+            autoUpdate.lastError = '服务已安装，但重载失败：' + (error && error.message ? error.message : error);
+          }
+        }
+        autoUpdate.lastResult = { version: checked.latestVersion, at: Date.now() };
+        return { ok: true, ...autoUpdate.lastResult };
+      } catch (error) {
+        autoUpdate.lastError = error && error.message ? error.message : String(error);
+        return { ok: false, error: autoUpdate.lastError };
+      } finally {
+        autoUpdate.running = false;
+        autoUpdate.stage = '';
+        autoUpdate.startedAt = 0;
+        autoUpdateFlight = null;
       }
-      autoUpdate.lastResult = { version: checked.latestVersion, at: Date.now() };
-      return { ok: true, ...autoUpdate.lastResult };
-    } catch (error) {
-      autoUpdate.lastError = error && error.message ? error.message : String(error);
-      return { ok: false, error: autoUpdate.lastError };
-    } finally {
-      autoUpdate.running = false;
-    }
+    })();
+    return autoUpdateFlight;
   }
 
   function scheduleServiceUpdate() {
@@ -1226,7 +1250,7 @@ function createServer({ deps = {}, mode } = {}) {
     autoUpdate.timer = setInterval(() => { void runServiceUpdate(); }, autoUpdate.config.intervalMs);
     if (typeof autoUpdate.timer.unref === 'function') autoUpdate.timer.unref();
     if (coreUpdater) {
-      const first = setTimeout(() => { void runServiceUpdate(); }, 30_000);
+      const first = setTimeout(() => { void runServiceUpdate(); }, 10_000);
       if (typeof first.unref === 'function') first.unref();
     }
   }
@@ -1359,6 +1383,7 @@ function createServer({ deps = {}, mode } = {}) {
         ok: true,
         ...autoUpdate.config,
         running: autoUpdate.running,
+        ...(autoUpdate.running ? { stage: autoUpdate.stage || '正在检查更新', startedAt: autoUpdate.startedAt } : {}),
         lastCheckedAt: autoUpdate.lastCheckedAt,
         lastResult: autoUpdate.lastResult,
         lastError: autoUpdate.lastError,
@@ -1613,7 +1638,7 @@ function createServer({ deps = {}, mode } = {}) {
     }
     if (pathname === '/api/update/auto') {
       const patch = {};
-      if (body.enabled !== undefined) patch.service = Boolean(body.enabled);
+      // 自动更新常开，不再提供关掉它的开关；保留 enabled 入参兼容旧调用，但不落关停值。
       if (body.intervalMs !== undefined && Number(body.intervalMs) > 0) patch.intervalMs = Number(body.intervalMs);
       autoUpdate.config = writeAutoUpdateConfig(patch);
       scheduleServiceUpdate();
@@ -1850,9 +1875,6 @@ function createServer({ deps = {}, mode } = {}) {
   if (pluginHost && runtime) {
     if (shouldDisablePluginSelfUpdate()) disablePluginSelfUpdate();
     scheduleServiceUpdate();
-    // 首次检查延后一点，别和启动时的绑端口、连隧道抢资源。
-    const kick = setTimeout(() => { void runServiceUpdate(); }, 90 * 1000);
-    if (typeof kick.unref === 'function') kick.unref();
   }
   if (pluginHost) {
     server.on('listening', () => {

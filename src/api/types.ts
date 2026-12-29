@@ -84,6 +84,9 @@ export type UpdateAutoView = {
   service?: boolean;
   intervalMs?: number;
   running?: boolean;
+  /** 检查进行中的阶段说明与开始时间，用于界面展示进度而不是干等。 */
+  stage?: string;
+  startedAt?: number;
   lastCheckedAt?: number | null;
   lastResult?: UpdateLastResult | null;
   lastError?: string | null;

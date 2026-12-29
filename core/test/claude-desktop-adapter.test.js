@@ -1,5 +1,7 @@
 'use strict';
 
+// 2026-12-29：模拟已见过会话后整个 Claude 登记目录掉线，再恢复成可读的空目录。
+// 2026-12-29：登记目录读取失败与真正没有在线会话从实际移动会话镜像走不同回执。
 // 2026-12-26：Claude 桌面端适配器的真实链路测试。经过 AcpClient 的版本协商与能力门控、
 // 经过 createSessionMirror 的历史/实时归约，不再只对着适配器发原始 JSON-RPC。
 // 2026-12-26：上一轮的 turn_duration 标记不污染下一轮。
@@ -147,7 +149,7 @@ async function connectAdapter(env, options = {}) {
   const adapter = createClaudeDesktopAdapter({
     homeDir: HOME,
     fs: env.fsys,
-    discover: () => discoverClaudeSessions({ fs: env.fsys, homeDir: HOME, pidAlive: () => true }),
+    discover: options => discoverClaudeSessions({ ...options, fs: env.fsys, homeDir: HOME, pidAlive: () => true }),
     netConnect: env.netConnect,
     pollMs: 10,
     quietMs: 5000,
@@ -231,6 +233,25 @@ test('收件箱投递：回执成功、拒绝报错、连接关闭不能当成�
     fs: silent.fsys, sessionsDir: SESSIONS_DIR, netConnect: silent.netConnect, receiptTimeoutMs: 30,
   });
   assert.equal(unacknowledged.acknowledged, false);
+});
+
+test('目录或单份登记不可读时清单报错，空目录仍是合法空', async (t) => {
+  const env = makeEnv();
+  const { client } = await connectAdapter(env);
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  assert.deepEqual((await mirror.list()).result.value.items.map(row => row.sessionId), ['sess-1']);
+  env.fsys.set(SESSION_FILE, '{');
+  assert.equal((await mirror.list()).result.ok, false);
+  for (const code of ['EACCES', 'ENOENT']) {
+    env.fsys.readdirSync = () => { throw Object.assign(new Error('登记目录不可用'), { code }); };
+    const unavailable = (await mirror.list()).result;
+    assert.equal(unavailable.ok, false, code);
+    assert.equal(unavailable.error.code, 'host-session-list-degraded');
+    assert.deepEqual(discoverClaudeSessions({ homeDir: HOME, fs: env.fsys }), [], '候选助手探测仍可继续');
+  }
+  env.fsys.readdirSync = () => [];
+  assert.equal((await mirror.list()).result.value.emptyConfirmed, true);
 });
 
 test('ACP v2：AcpClient 能列会话、恢复历史，App 发的消息能收到回复', async () => {

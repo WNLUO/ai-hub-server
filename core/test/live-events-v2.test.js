@@ -1,5 +1,6 @@
 'use strict';
 
+// 断开的客户端重订时独立取得同会话 jobs，不借用历史、其他会话或已退出的进程。
 // 2026-12-13：ACP v2 透传类型的收口守卫。没有 App 帧的类型明确丢弃；压缩事件只在
 // 真的带 compactionId 时折帧；形状风险（草稿与整消息替换、fork seq）在此固定现状。
 // 2026-12-26：fork 不支持时改为明确失败；补 usage_update / background_update 的消费守卫。
@@ -10,7 +11,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { createSessionMirror } = require('../src/dsh-generation.js');
+const { createSessionMirror, createApiProxy } = require('../src/dsh-generation.js');
 const { createHistoryStore } = require('../src/history-store.js');
 
 function v2Acp() {
@@ -203,6 +204,39 @@ test('usage_update 更新投影用量；background_update 折成 App 认的 sess
   const cleared = live.filter((entry) => entry.type === 'session/jobs').at(-1);
   assert.deepEqual(cleared.jobs, []);
   mirror.dispose();
+});
+
+test('重订的会话收到自己当前的任务整帧，未知与已清空分别处理', async (t) => {
+  const acp = v2Acp(), mirror = createSessionMirror(acp);
+  t.after(() => mirror.dispose());
+  const proxy = createApiProxy(mirror, () => [], null, null, null, mirror);
+  const jobs = (id, labels) => emit(acp, id, { sessionUpdate: 'state_update', state: 'idle',
+    background: labels.map(label => ({ type: 'tool_call', toolCallId: label, label })) });
+  async function firstFrame(sessionId, parentSessionId) {
+    const ac = new AbortController();
+    const iter = proxy.events.mux({ payload: { sessionId, parentSessionId } }, ac.signal)[Symbol.asyncIterator]();
+    try {
+      const first = iter.next();
+      await new Promise(resolve => setImmediate(resolve));
+      mirror.publishExternal(sessionId, { type: 'test/live-marker' });
+      return (await first).value.payload;
+    } finally { ac.abort(); await iter.return(); }
+  }
+  jobs('A', ['old']);
+  jobs('B', ['other-session-task']);
+  jobs('A', ['current']);
+  const first = await firstFrame('A');
+  assert.equal(first.type, 'session/jobs');
+  assert.equal(first.sessionId, 'A');
+  assert.deepEqual(first.jobs.map(job => job.label), ['current']);
+  assert.deepEqual((await firstFrame('A')).jobs, first.jobs, '同一任务重订保持原开始时间和身份');
+  assert.equal((await firstFrame('unknown')).event.type, 'test/live-marker');
+  assert.equal((await firstFrame('A', 'other-parent')).event.type, 'test/live-marker');
+  jobs('A', []);
+  assert.deepEqual(await firstFrame('A'), { type: 'session/jobs', sessionId: 'A', jobs: [] });
+  assert.equal((await firstFrame('B')).jobs[0].label, 'other-session-task');
+  acp.emit('exit');
+  assert.equal((await firstFrame('B')).event.type, 'test/live-marker');
 });
 
 test('已有本地历史的 v2 会话：首次 history 会 resume 一次、旧消息只留一份，并补回离线新消息', async (t) => {

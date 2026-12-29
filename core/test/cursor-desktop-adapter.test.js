@@ -1,5 +1,9 @@
 'use strict';
 
+// 两个厂商共用真实 SendMessage 请求层，覆盖写后迟到、明确拒绝、写前错误及单流中断。
+// 首次派单尚未停止也会遇到别轮通知；观察期限后仍要按原投递接回厂商结局。
+// 2026-12-29：用真实会话镜像、ACP 与 Cursor 适配器验证普通聊天和派单的停止回执。
+// 2026-12-29：真实列表解码不能把缺失/截断的 HTTP 正文、损坏的会话行变成成功空清单。
 // 2026-12-26：方向改回 ACP v2，测试必须穿过真实 AcpClient 与 dsh-generation 的会话镜像；
 // 单独把适配器当 JSON-RPC 对端测（旧测试）会再次绕过协议层真正会断的地方。
 // 另补：守护进程套接字的真实候选、半行/重放/缩短的 JSONL、跨会话订阅与 prompt 超时。
@@ -11,7 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { AcpClient } = require('../src/acp-client.js');
-const { createSessionMirror } = require('../src/dsh-generation.js');
+const { createSessionMirror, createApiProxy } = require('../src/dsh-generation.js');
 const { createCursorDesktopAdapter, mapSession, mapInteraction } = require('../src/vendor-adapters/cursor-desktop.js');
 const { parseTranscriptLine, transcriptFile, createTranscriptReader } = require('../src/vendor-adapters/cursor-transcript.js');
 const { encodeFrame, createFrameDecoder, createAgentHostRpc } = require('../src/vendor-adapters/agent-host-rpc.js');
@@ -99,17 +103,18 @@ function textsOf(events) {
   return out;
 }
 
-async function connectAdapter({ rpc, transcriptDirs = [], promptTimeoutMs = 5000 }) {
+async function connectAdapter({ rpc, transcriptDirs = [], promptTimeoutMs = 5000, product = 'grok' }) {
+  const command = '/usr/bin/' + product;
   const detected = {
     found: true,
-    product: 'grok',
+    product,
     socketPath: '/tmp/cursor-adapter-test.sock',
-    cliPath: '/usr/bin/grok',
+    cliPath: command,
     appPath: '',
     socketCandidates: ['/tmp/cursor-adapter-test.sock'],
   };
   const adapter = createCursorDesktopAdapter({
-    command: '/usr/bin/grok',
+    command,
     detector: () => detected,
     rpcFactory: () => rpc,
     transcriptDirs,
@@ -117,7 +122,7 @@ async function connectAdapter({ rpc, transcriptDirs = [], promptTimeoutMs = 5000
     tailIntervalMs: 20,
   });
   const client = new AcpClient();
-  await client.connect({ command: '/usr/bin/grok', args: [], createProcess: () => adapter });
+  await client.connect({ command, args: [], createProcess: () => adapter });
   return { adapter, client };
 }
 
@@ -157,6 +162,55 @@ test('会话行、交互行与记录行映射，用户正文剥掉 user_query �
     role: 'user', text: '继续',
   });
   assert.equal(parseTranscriptLine('not json'), null);
+});
+
+test('ListSessions 从 ConnectRPC 到移动镜像区分坏回包与 protobuf 的合法空对象', async (t) => {
+  let raw = '{"sessions":[{"sessionId":"kept"}]}';
+  const session = new EventEmitter();
+  session.request = () => {
+    const req = new EventEmitter();
+    req.end = () => {
+      req.emit('response', { ':status': 200 });
+      req.emit('data', Buffer.from(raw));
+      req.emit('end');
+    };
+    return req;
+  };
+  const transport = createAgentHostRpc({ connect: () => session });
+  const rpc = createFakeRpc();
+  const call = rpc.call;
+  rpc.call = (method, params) => method === 'ListSessions' ? transport.call(method, params) : call(method, params);
+  const { client } = await connectAdapter({ rpc });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); transport.close(); });
+  assert.deepEqual((await mirror.list()).result.value.items.map(row => row.sessionId), ['kept']);
+  for (raw of ['', '{', '[]', '{"sessions":null}', '{"sessions":[{}]}', '{"sessions":[],"nextPageToken":"more"}']) {
+    assert.equal((await mirror.list()).result.ok, false, raw);
+  }
+  raw = '{}';
+  assert.equal((await mirror.list()).result.value.emptyConfirmed, true);
+});
+
+test('定向中断只接受完整的 ConnectRPC 成功回包，空消息按协议是 JSON 对象', async (t) => {
+  const session = new EventEmitter();
+  let raw = '{}', status = 200;
+  session.request = () => {
+    const request = new EventEmitter();
+    request.end = () => {
+      request.emit('response', { ':status': status });
+      request.emit('data', Buffer.from(raw));
+      request.emit('end');
+    };
+    return request;
+  };
+  const transport = createAgentHostRpc({ connect: () => session });
+  t.after(() => transport.close());
+  const interrupt = () => transport.call('InterruptTurn', { sessionId: 'session', turnId: 'original' });
+  for (raw of ['', '{', 'null', 'true', '[]', '{"ok":false}', '{"accepted":false}']) await assert.rejects(interrupt());
+  raw = '{}'; status = 204;
+  await assert.rejects(interrupt());
+  status = 200;
+  assert.deepEqual(await interrupt(), {});
 });
 
 test('daemon 流断开会自动重新订阅', async () => {
@@ -241,6 +295,120 @@ test('ACP v2 端到端：真实 AcpClient + 会话镜像看得到厂商历史并
   }
 });
 
+test('派单取消在 Cursor 派发点比对原投递；新轮已写时旧取消回执不能替它收尾', async (t) => {
+  const rpc = createFakeRpc();
+  const call = rpc.call;
+  const interrupted = [];
+  let acknowledge, confirmFirstSend, confirmSecondSend;
+  const firstReceipt = new Promise((resolve) => { confirmFirstSend = resolve; });
+  const secondReceipt = new Promise((resolve) => { confirmSecondSend = resolve; });
+  const receipt = new Promise((resolve) => { acknowledge = resolve; });
+  rpc.call = async (method, params) => {
+    if (method === 'SendMessage') {
+      const sendReceipt = rpc.turns.length ? secondReceipt : firstReceipt;
+      const sent = await call(method, params);
+      await sendReceipt;
+      return sent;
+    }
+    if (method !== 'InterruptTurn') return call(method, params);
+    interrupted.push(params);
+    return receipt;
+  };
+  const { client } = await connectAdapter({ rpc });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  let runningUpdates = 0;
+  client.on('update', ({ update }) => { if (update.sessionUpdate === 'state_update' && update.state === 'running') runningUpdates++; });
+  const sessions = createApiProxy(mirror).sessions;
+  assert.ok(Object.hasOwn(sessions, 'cancelTurn'));
+  const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+  const prompt = (requestId) => mirror.prompt({ sessionId, requestId, content: [{ type: 'text', text: '同一段正文' }] });
+  const cancel = (turn, requestId) => sessions.cancelTurn({ rpcId: 'mobile', method: 'session.cancelTurn', payload: { sessionId, turn, requestId } });
+  const finish = (turnId, finished = {}) => rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { turnId, finished } });
+
+  const first = prompt('mobile:A');
+  await waitFor(() => rpc.turns.length === 1);
+  rpc.emitter.emit('WatchSessions', { updated: { session: { sessionId, runningTurnId: 'other-desktop-turn' } } });
+  finish('other-desktop-turn', { reason: 'failed' });
+  assert.equal(client.isBusy(sessionId), true, '本次发送尚无回执，外轮的结束不能解除本轮占用');
+  assert.ok(!(await mirror.history({ sessionId })).result.value.events.some(event => event.type === 'turn/end'));
+  assert.equal((await cancel(1, 'mobile:A')).result.ok, false, '全局监控不能替代该次 SendMessage 回执');
+  assert.deepEqual(interrupted, []);
+  confirmFirstSend();
+  await waitFor(() => runningUpdates === 1);
+  assert.equal((await cancel(1, 'mobile:B')).result.ok, false);
+  const stopping = cancel(1, 'mobile:A');
+  assert.deepEqual(interrupted, [{ sessionId, turnId: 't1' }]);
+  finish('t1');
+  await first;
+  const second = prompt('mobile:B');
+  await waitFor(() => rpc.turns.length === 2);
+  rpc.emitter.emit('WatchSessions', { updated: { session: { sessionId, runningTurnId: 't1' } } });
+  finish('t1');
+  assert.equal(client.isBusy(sessionId), true, '第二发已写，旧监控和旧终态仍不能收第二轮');
+  confirmSecondSend();
+  await waitFor(() => runningUpdates === 2);
+  finish('');
+  assert.equal(client.isBusy(sessionId), true, '迟到的无轮号结束不能替新轮收口');
+  // 手机对原轮的读仍是 running，但请求到达时电脑已经换了轮。轮号和投递号分别变异。
+  assert.equal((await cancel(1, 'mobile:A')).result.ok, false);
+  assert.equal((await cancel(1, 'mobile:B')).result.ok, false);
+  assert.equal((await cancel(2, 'mobile:A')).result.ok, false);
+  acknowledge({});
+  assert.equal((await stopping).result.value.accepted, true);
+  assert.deepEqual(interrupted, [{ sessionId, turnId: 't1' }]);
+  const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter((event) => event.type === 'turn/end');
+  assert.deepEqual((await ends()).map((event) => event.data.turn), [1]);
+  assert.equal(client.isBusy(sessionId), true);
+  finish('t2');
+  await second;
+  assert.deepEqual((await ends()).map((event) => [event.data.turn, event.data.reason.kind]), [[1, 'unconfirmed'], [2, 'completed']]);
+  for (const [number, reason, expected] of [[3, 'interrupted', 'aborted'], [4, 'completed', 'completed'], [5, 'max_tokens', 'max-tokens']]) {
+    const requestId = `mobile:${number}`;
+    const sending = prompt(requestId);
+    await waitFor(() => runningUpdates === number);
+    assert.equal((await cancel(number, requestId)).result.value.accepted, true);
+    assert.equal((await ends()).length, number - 1, '收到中断回执还不能结算原轮');
+    finish(`t${number}`, { reason });
+    await sending;
+    assert.equal((await ends()).at(-1).data.reason.kind, expected);
+  }
+});
+
+test('普通聊天停止等待原轮编号和生命周期；中断回包丢失不撤掉正在执行的轮次', async (t) => {
+  const rpc = createFakeRpc();
+  const originalCall = rpc.call;
+  let acknowledgeSend;
+  const hold = new Promise(resolve => { acknowledgeSend = resolve; });
+  const interrupts = [];
+  rpc.call = async (method, params) => {
+    if (method === 'InterruptTurn') {
+      interrupts.push(params);
+      throw new Error('reply lost');
+    }
+    const result = await originalCall(method, params);
+    if (method === 'SendMessage') await hold;
+    return result;
+  };
+  const { client } = await connectAdapter({ rpc });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+  const sending = mirror.prompt({ sessionId, content: [{ type: 'text', text: '原轮' }] });
+  await waitFor(() => rpc.turns.length === 1);
+  rpc.emitter.emit('WatchSessions', { updated: { session: { sessionId, runningTurnId: 'other' } } });
+  await mirror.cancel({ sessionId });
+  assert.deepEqual(interrupts, []);
+  acknowledgeSend();
+  await waitFor(() => interrupts.length === 1);
+  assert.deepEqual(interrupts, [{ sessionId, turnId: rpc.turns[0].turnId }]);
+  const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+  assert.deepEqual(await ends(), []);
+  rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { turnId: rpc.turns[0].turnId, finished: {} } });
+  await sending;
+  assert.deepEqual((await ends()).map(event => event.data.reason.kind), ['unconfirmed']);
+});
+
 test('ACP v2 session/new 走 CreateSession，并出现在会话列表里', async () => {
   const rpc = createFakeRpc();
   const { client } = await connectAdapter({ rpc });
@@ -293,20 +461,139 @@ test('打开另一条会话不会关掉前一条的订阅，发消息不挂死',
   }
 });
 
-test('prompt 等不到生命周期事件时按超时收尾，不会永久挂起', async () => {
+test('观察超时只结束请求等待，原投递仍能接回迟到的真实失败', async () => {
   const rpc = createFakeRpc();
   const { client } = await connectAdapter({ rpc, promptTimeoutMs: 80 });
   const mirror = createSessionMirror(client);
   try {
     const created = await mirror.create({ cwd: '/tmp/timeout' });
     const sessionId = created.result.value.sessionId;
-    await assert.rejects(
-      mirror.prompt({ sessionId, content: [{ type: 'text', text: '等不到完成' }] }),
-      /ACP 轮次失败/,
-    );
+    let observerError;
+    const waiting = mirror.prompt({ sessionId, requestId: 'mobile:long', content: [{ type: 'text', text: '长任务' }] })
+      .catch(error => { observerError = error; });
+    await waitFor(() => observerError);
+    await waiting;
+    assert.equal(observerError.code, 'prompt-observation-timeout');
+    const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+    assert.deepEqual(await ends(), []);
+    assert.equal(client.isBusy(sessionId), true);
+    const finish = (turnId, finished) => rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { turnId, finished } });
+    finish('other', { reason: 'completed' });
+    assert.equal(client.isBusy(sessionId), true);
+    finish(rpc.turns[0].turnId, { reason: 'failed', error: { message: '真实的厂商错误' } });
+    await waitFor(() => !client.isBusy(sessionId));
+    assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind, event.data.reason.error.message]),
+      [[1, 'error', '真实的厂商错误']]);
+    assert.equal(rpc.turns.length, 1);
   } finally {
     mirror.dispose();
     client.close();
+  }
+});
+
+for (const product of ['cursor', 'grok']) {
+  test(product + ' 已写 SendMessage 超时保留原 HTTP/2 流，迟到回执只归原轮', async t => {
+    const connection = new EventEmitter();
+    const writes = [];
+    let cancellations = 0;
+    connection.request = headers => {
+      assert.match(headers[':path'], /\/SendMessage$/);
+      const stream = new EventEmitter();
+      stream.end = raw => {
+        const body = JSON.parse(raw);
+        if (body.text === '未写') throw new Error('请求未写出');
+        writes.push({ stream, body });
+      };
+      stream.close = () => { cancellations += 1; };
+      return stream;
+    };
+    const transport = createAgentHostRpc({ connect: () => connection, timeoutMs: 30 });
+    const rpc = createFakeRpc();
+    const call = rpc.call;
+    rpc.call = (method, ...args) => method === 'SendMessage' ? transport.call(method, ...args) : call(method, ...args);
+    const { client } = await connectAdapter({ rpc, product });
+    const mirror = createSessionMirror(client);
+    t.after(() => { mirror.dispose(); client.close(); transport.close(); });
+    const { sessionId } = (await mirror.create({ cwd: '/tmp/receipt' })).result.value;
+    const updates = [];
+    mirror.subscribe((id, event) => { if (id === sessionId && event.type === 'session/summary') updates.push(event.summary); });
+    const send = label => mirror.prompt({ sessionId, requestId: 'mobile:' + label, content: [{ type: 'text', text: label }] })
+      .then(value => ({ value }), error => ({ error }));
+    const reply = (stream, status, body) => {
+      stream.emit('response', { ':status': status });
+      stream.emit('data', Buffer.from(JSON.stringify(body)));
+      stream.emit('end');
+      stream.emit('close');
+    };
+    const finish = turnId => rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { turnId, finished: {} } });
+    const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+
+    const original = send('原单');
+    await waitFor(() => updates.some(row => row.unconfirmedPromptTurn === 1));
+    assert.equal(writes.length, 1);
+    assert.equal(cancellations, 0);
+    assert.equal((await mirror.list()).result.value.items.find(row => row.sessionId === sessionId).unconfirmedPromptTurn, 1);
+    assert.equal(await client.cancelPromptIfCurrent(sessionId, 'mobile:原单'), false);
+    finish('other');
+    finish('original');
+    assert.equal(client.isBusy(sessionId), true);
+    assert.deepEqual(await ends(), []);
+    reply(writes[0].stream, 200, { turnId: 'original' });
+    await waitFor(() => !client.isBusy(sessionId));
+    assert.equal((await original).value.result.ok, true);
+    assert.ok(updates.some(row => row.unconfirmedPromptTurn === null));
+    assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]), [[1, 'completed']]);
+
+    const rejection = send('明确拒绝');
+    await waitFor(() => updates.some(row => row.unconfirmedPromptTurn === 2));
+    reply(writes[1].stream, 400, { code: 'invalid_argument', message: '厂商拒绝本发' });
+    assert.match((await rejection).error.message, /错误码 -32603/);
+    assert.equal((await ends())[1].data.reason.error.message, '厂商拒绝本发');
+    assert.match((await send('未写')).error.message, /错误码 -32603/);
+    const endedTurns = [[1, 'completed'], [2, 'error'], [3, 'error']];
+    assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]), endedTurns);
+
+    void send('单流断开');
+    await waitFor(() => writes.length === 3);
+    writes[2].stream.emit('error', new Error('原请求流断开，订阅仍在线'));
+    await waitFor(() => updates.some(row => row.unconfirmedPromptTurn === 4));
+    finish('other');
+    assert.equal(client.isBusy(sessionId), true);
+    assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]), endedTurns);
+    assert.deepEqual(writes.map(row => row.body.text), ['原单', '明确拒绝', '单流断开']);
+    assert.equal(cancellations, 0);
+    client.close();
+    assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]),
+      [...endedTurns, [4, 'unconfirmed']]);
+  });
+}
+
+test('原轮提前结束等自己的发送回执；无投递号的旧客户端仍能识别会话级结束', async t => {
+  for (const legacy of [false, true]) {
+    const rpc = createFakeRpc();
+    const call = rpc.call;
+    let acknowledge;
+    const receipt = new Promise(resolve => { acknowledge = resolve; });
+    rpc.call = async (method, params) => {
+      const value = await call(method, params);
+      if (method !== 'SendMessage') return value;
+      await receipt;
+      return legacy ? {} : value;
+    };
+    const { client } = await connectAdapter({ rpc });
+    const mirror = createSessionMirror(client);
+    t.after(() => { mirror.dispose(); client.close(); });
+    const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+    const sending = mirror.prompt({ sessionId, ...(legacy ? {} : { requestId: 'mobile:early' }), content: [{ type: 'text', text: '短任务' }] });
+    await waitFor(() => rpc.turns.length === 1);
+    if (!legacy) rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { turnId: 'elsewhere', finished: { reason: 'failed' } } });
+    rpc.emitter.emit('WatchSessionTurnLifecycle', { lifecycle: { ...(legacy ? {} : { turnId: rpc.turns[0].turnId }), finished: {} } });
+    assert.equal(client.isBusy(sessionId), true);
+    acknowledge();
+    assert.equal((await sending).result.ok, true);
+    const history = (await mirror.history({ sessionId })).result.value.events;
+    assert.deepEqual(history.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['completed']);
+    assert.equal(rpc.turns.length, 1);
   }
 });
 

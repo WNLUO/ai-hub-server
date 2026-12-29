@@ -1,11 +1,15 @@
 'use strict';
 
+// 2026-12-29：项目根消失不能把已列过的会话变成确认空；未落盘的新建行也不能证明读全。
+// 2026-12-29：旧派单请求不能杀掉同会话新一轮的厂商进程，匹配原投递时可以停止。
+// 2026-12-29：第 101 条会话仍在成员清单；子目录不可读时报失败，恢复后真空可确认。
 // 2026-12-13：Claude Code 厂商适配器的无头测试。spawn 是假体，不发网络、不启真 CLI、不上设备；
 // 用真实 JsonRpcPeer 串起适配器，验证事件形状、续聊、取消、凭据不落日志与并发保护。
 // 2026-12-26：补真实 AcpClient 门控、模型保留、流式标记、磁盘列表/回放、超时、图片、版本与 Windows 启动。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { JsonRpcPeer } = require('../src/jsonrpc.js');
 const { AcpClient } = require('../src/acp-client.js');
@@ -147,6 +151,30 @@ test('cancel 杀掉假进程并以 cancelled 结束轮次', async () => {
   assert.equal(h.updates.at(-1).update.stopReason, 'cancelled');
 });
 
+test('定向停止只结束匹配投递的那一个进程', async () => {
+  const h = harness();
+  const { sessionId } = await h.send('session/new');
+  const send = (idempotencyKey) => h.send('session/prompt', { sessionId, idempotencyKey, prompt: [{ type: 'text', text: '相同任务' }] });
+  const first = send('mobile:A');
+  const original = h.spawns[0].vendor;
+  original.kill = () => false;
+  assert.equal(h.adapter.cancelPromptIfCurrent(sessionId, 'mobile:A'), false);
+  original.kill = () => true;
+  assert.equal(h.adapter.cancelPromptIfCurrent(sessionId, 'mobile:A'), true);
+  assert.equal(h.updates.at(-1).update.state, 'running');
+  original.emit('close', null, 'SIGTERM');
+  assert.deepEqual(await first, { stopReason: 'cancelled' });
+  const second = send('mobile:B');
+  const updateCount = h.updates.length;
+  h.spawns[0].vendor.emitEvent({ type: 'result', subtype: 'success', result: '原进程的迟到收尾' });
+  assert.equal(h.updates.length, updateCount);
+  assert.equal(h.adapter.cancelPromptIfCurrent(sessionId, 'mobile:A'), false);
+  assert.equal(h.spawns[1].vendor.killed, false);
+  assert.equal(h.adapter.cancelPromptIfCurrent(sessionId, 'mobile:B'), true);
+  assert.deepEqual(await second, { stopReason: 'cancelled' });
+  assert.equal(h.spawns[1].vendor.killed, true);
+});
+
 test('厂商 stderr 的凭据不进适配器日志，诊断描述也不含 env 值', async () => {
   const logged = [];
   const h = harness({ env: { ANTHROPIC_API_KEY: 'sk-adapter-secret' } });
@@ -222,6 +250,44 @@ test('同一轮流式消息之后的非流式 assistant 正文不会被吞掉', 
   const texts = h.updates.filter((item) => item.update.sessionUpdate === 'agent_message_chunk')
     .map((item) => item.update.content.text);
   assert.deepEqual(texts, ['A', 'B']);
+});
+
+test('清单保留超过百条的会话身份，读取一个项目失败不能报告部分成功', async () => {
+  const ids = Array.from({ length: 101 }, (_, n) => `11111111-1111-1111-1111-${String(n).padStart(12, '0')}`);
+  let files = ids.map(id => `${id}.jsonl`);
+  let opened = 0;
+  let rootMissing = false;
+  const fsys = {
+    readdirSync(dir) {
+      if (rootMissing) throw Object.assign(new Error('项目根暂失'), { code: 'ENOENT' });
+      if (path.basename(dir) === 'projects') return ['repo'];
+      if (files instanceof Error) throw files;
+      return files;
+    },
+    statSync: file => ({ isDirectory: () => file.endsWith('repo'), size: 0, mtimeMs: 1 }),
+    openSync() { opened += 1; return 1; },
+    closeSync() {},
+  };
+  const h = harness({ homeDir: '/fake', fs: fsys });
+  const listed = await h.send('session/list');
+  assert.deepEqual(listed.sessions.map(row => row.sessionId), ids);
+  assert.equal(opened, 100);
+  files = Object.assign(new Error('不可读'), { code: 'EACCES' });
+  await assert.rejects(h.send('session/list'), /会话清单/);
+  rootMissing = true;
+  await assert.rejects(h.send('session/list'), /会话清单/);
+  rootMissing = false;
+  files = [];
+  assert.deepEqual((await h.send('session/list')).sessions, []);
+});
+
+test('Claude Code 刚建会话尚未生成项目根时只报告部分清单', async () => {
+  const fsys = { readdirSync() { throw Object.assign(new Error('目录尚不存在'), { code: 'ENOENT' }); } };
+  const h = harness({ homeDir: '/fake', fs: fsys });
+  const created = await h.send('session/new');
+  const listed = await h.send('session/list');
+  assert.deepEqual(listed.sessions.map(row => row.sessionId), [created.sessionId]);
+  assert.equal(listed.partial, true);
 });
 
 test('磁盘会话列表带标题与 cwd，load 与 prompt 校验会话存在', async () => {

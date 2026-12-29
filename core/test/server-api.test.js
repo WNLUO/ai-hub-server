@@ -13,6 +13,7 @@
 // 2026-12-27：补 Codex 桌面端自动接上开关的状态读取与写入守卫。
 // 2026-12-27：补「记住上次选的 Agent / 重启自动连 / 没配对不白起」与 Agent 连接状态接口的守卫。
 // 2026-12-27：补 /api/workspaces 读取前按 Codex 项目清单对齐的守卫。
+// 2026-12-30：核心服务自动更新常开、不设关停开关的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -172,6 +173,30 @@ test('Codex 桌面端自动接上开关：状态里能读、接口能写', async
 
   const bad = await call(base, 'POST', '/api/desktop/codex-desktop', { autoReconnect: 'yes' });
   assert.equal(bad.status, 400);
+});
+
+test('核心服务自动更新常开：旧配置文件与关停请求都不能把它关掉', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-core-auto-update-'));
+  const previous = process.env.DSH_DESKTOP_HOME;
+  process.env.DSH_DESKTOP_HOME = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_DESKTOP_HOME;
+    else process.env.DSH_DESKTOP_HOME = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(dir, 'auto-update.json'), JSON.stringify({ service: false, intervalMs: 3600000 }), 'utf8');
+  const { base } = await startServer(t, { deps: makeDeps() });
+
+  const before = await call(base, 'GET', '/api/update/auto');
+  assert.equal(before.status, 200);
+  assert.equal(before.json.service, true, '配置文件里的 service:false 不再生效');
+  assert.equal(before.json.intervalMs, 3600000, '检查间隔仍照旧读取');
+
+  const off = await call(base, 'POST', '/api/update/auto', { enabled: false });
+  assert.equal(off.status, 200);
+  assert.equal(off.json.service, true, '关停请求不能再关掉核心自动更新');
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'auto-update.json'), 'utf8'));
+  assert.equal(saved.service, true, '落盘也不能留关停值');
 });
 
 test('activate 与预设增删把 POST 参数原样传给 deps', async (t) => {

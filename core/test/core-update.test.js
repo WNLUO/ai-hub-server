@@ -4,6 +4,7 @@
 // 全程用临时目录与本地 HTTP，不碰用户数据目录、不触发真实进程重启。
 // 2026-12-26：补指针写失败清理半成品目录、指针落地后重启失败不回滚新版本。
 // 2026-12-28：清单请求带时间戳绕缓存，测试服务按路径而非整条查询串取文件。
+// 2026-12-29：补清单并发探测、按版本择优与阶段上报的守卫。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -221,4 +222,65 @@ test('指针已切换后重启失败不回滚新版本', async (t) => {
   assert.equal(result.restarting, false);
   assert.equal(updater.pointer().version, '0.5.223');
   assert.ok(fs.existsSync(path.join(updater.pointer().dir, 'core', 'src', 'server.js')));
+});
+
+test('清单并发探测并按版本择优，死线路和旧缓存不拖慢也不把用户留旧版', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'core-update-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const bundled = makeResourceRoot(path.join(tmp, 'bundled'), '0.5.222');
+  const seen = [];
+  const manifest = (version) => ({
+    ok: true,
+    json: async () => ({ version, platforms: { 'darwin-arm64': { url: 'http://unused/core.tar.gz', sha256: 'a'.repeat(64) } } }),
+  });
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (url.includes('/dead/')) throw new Error('连接超时');
+    if (url.includes('/old/')) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return manifest('0.5.223');
+    }
+    return manifest('0.5.225');
+  };
+  const stages = [];
+  const updater = createCoreUpdater({
+    dataHome: path.join(tmp, 'home'),
+    resourcesDir: bundled,
+    manifestUrls: () => ['http://dead/core.json', 'http://new/core.json', 'http://old/core.json'],
+    fetchImpl,
+    target: 'darwin-arm64',
+    onStage: (text) => stages.push(text),
+  });
+
+  const started = Date.now();
+  const plan = await updater.check();
+  const elapsed = Date.now() - started;
+  assert.equal(plan.ok, true);
+  assert.equal(plan.available, true);
+  assert.equal(plan.latestVersion, '0.5.225', '应选中版本更高的清单，而不是先返回的旧缓存');
+  assert.equal(seen.length, 3, '所有候选清单都并发发出，不等死线路结束才发下一条');
+  assert.ok(elapsed < 1000, `并发探测不应串行累加超时，实际 ${elapsed}ms`);
+  assert.deepEqual(stages, ['正在检查核心清单']);
+});
+
+test('核心包下载阶段上报给界面', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'core-update-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const bundled = makeResourceRoot(path.join(tmp, 'bundled'), '0.5.222');
+  const stages = [];
+  const updater = createCoreUpdater({
+    dataHome: path.join(tmp, 'home'),
+    resourcesDir: bundled,
+    manifestUrls: () => ['http://unused/core.json'],
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({ version: '0.5.223', platforms: { 'darwin-arm64': { url: 'http://unused/core.tar.gz', sha256: 'a'.repeat(64) } } }),
+    }),
+    target: 'darwin-arm64',
+    onStage: (text) => stages.push(text),
+  });
+  const plan = await updater.check();
+  const result = await updater.install(plan);
+  assert.equal(result.ok, false);
+  assert.deepEqual(stages, ['正在检查核心清单', '正在下载核心包']);
 });

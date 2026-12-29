@@ -1,5 +1,9 @@
 'use strict';
 
+// 已写出的 SendMessage 等自己的回执；回执迟到期间只向手机报告待确认。
+// 派单从本次 SendMessage 的回执认领厂商轮；等待方超时后仍保留订阅，供原轮真正结束时写入历史。
+// 2026-12-29：普通停止与派单停止均等待厂商原轮的结束事件，单独的中断回执只确认请求。
+// 2026-12-29：会话清单接受 protobuf 的合法空对象，但拒绝损坏的数组、缺页或无法识别的行。
 // 2026-12-24：Cursor / Grok Build 桌面端适配器。它把厂商共用的本机 agent-host 守护进程
 // 当成共享会话后端（对位 Codex 桌面端的共享 app-server），对外伪装成 ACP stdio Agent。
 // 会话发现、投递、轮次生命周期与审批走守护进程的 ConnectRPC；消息正文从守护进程落盘的
@@ -29,6 +33,20 @@ const APPROVAL_OPTIONS = Object.freeze([
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function turnFinish(lifecycle, stopRequested) {
+  const finished = lifecycle.finished;
+  const reason = finished?.reason ?? finished?.stopReason ?? lifecycle.reason ?? lifecycle.stopReason;
+  const raw = text(typeof reason === 'object' ? reason?.kind : reason).toLowerCase().replace(/-/g, '_');
+  if (['cancelled', 'canceled', 'interrupted', 'aborted'].includes(raw)) return { stopReason: 'cancelled' };
+  if (finished?.error || raw === 'failed' || raw === 'error') {
+    return { stopReason: 'error', ...(finished?.error ? { error: finished.error } : {}) };
+  }
+  if (raw === 'max_tokens' || raw === 'max_output_tokens') return { stopReason: 'max_tokens' };
+  if (['completed', 'success', 'end_turn'].includes(raw)) return { stopReason: 'end_turn' };
+  // 普通轮的旧协议用空 finished 表示自然收尾。停过这一轮后，仅有结束事实无法区分成功与中断。
+  return { stopReason: stopRequested || reason != null ? 'unconfirmed' : 'end_turn' };
 }
 
 function mapSession(row) {
@@ -79,6 +97,7 @@ function createCursorDesktopAdapter({
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.killed = false;
+  child.promptObservationTimeoutMs = promptTimeoutMs;
 
   const clientInstanceId = `dsh-${randomUUID()}`;
   let rpc = null;
@@ -89,6 +108,7 @@ function createCursorDesktopAdapter({
   const pendingAcp = new Map();
   const interactions = new Map();
   const activePrompts = new Map();
+  const targetedSessions = new Set();
   const tailTimers = new Map();
   const lateTimers = new Set();
   const sessionWatches = new Map();
@@ -166,6 +186,7 @@ function createCursorDesktopAdapter({
   }
 
   function stopSessionWatches(sessionId) {
+    targetedSessions.delete(sessionId);
     const watches = sessionWatches.get(sessionId);
     if (!watches) return;
     sessionWatches.delete(sessionId);
@@ -192,7 +213,7 @@ function createCursorDesktopAdapter({
         const sessionId = text(row?.sessionId);
         if (!sessionId) continue;
         const prompt = activePrompts.get(sessionId);
-        if (prompt && !prompt.turnId) {
+        if (prompt && !prompt.requestId && !prompt.turnId) {
           const running = text(row.runningTurnId);
           if (running) prompt.turnId = running;
         }
@@ -220,13 +241,16 @@ function createCursorDesktopAdapter({
         const prompt = activePrompts.get(sessionId);
         if (!prompt) return;
         const finishedId = text(life.turnId);
-        if (!prompt.turnId) {
-          // 订阅早于 SendMessage 回包时，先记下完成事实，等拿到本轮的 turnId 再决定。
-          prompt.pendingFinished = finishedId;
+        const legacy = !prompt.requestId && !prompt.receiptPending && !targetedSessions.has(sessionId);
+        if (!finishedId && !legacy) return;
+        if (!prompt.acknowledged) {
+          // 全局订阅看到的可能是同会话的其它投递。先收事件，等本发回执再配对。
+          prompt.pendingFinished.set(finishedId, life);
           return;
         }
-        if (finishedId && finishedId !== prompt.turnId) return;
-        finishPrompt(sessionId, { stopReason: 'end_turn' });
+        const expected = prompt.confirmedTurnId || (legacy ? prompt.turnId : '');
+        if ((!expected && !legacy) || (expected && finishedId && finishedId !== expected)) return;
+        finishPrompt(sessionId, turnFinish(life, prompt.stopRequested));
       }, options));
       handles.push(rpc.watch('WatchSessionInteractions', { sessionId }, (event) => {
         const item = mapInteraction(event);
@@ -281,7 +305,6 @@ function createCursorDesktopAdapter({
     const prompt = activePrompts.get(sessionId);
     if (!prompt) return;
     activePrompts.delete(sessionId);
-    if (prompt.timer) clearTimeout(prompt.timer);
     stopTail(sessionId);
     flushTranscript(sessionId);
     emitUpdate(sessionId, {
@@ -341,80 +364,96 @@ function createCursorDesktopAdapter({
     }
     const messageId = `dsh-${randomUUID()}`;
     const prompt = {
+      requestId: params.idempotencyKey,
       turnId: '',
+      confirmedTurnId: '',
       messageId,
-      pendingFinished: null,
-      cancelled: false,
+      pendingFinished: new Map(),
+      stopRequested: false,
+      dispatched: false,
+      interrupt: null,
       acknowledged: false,
-      timer: null,
     };
     activePrompts.set(sessionId, prompt);
-    prompt.timer = setTimeout(() => {
-      if (activePrompts.get(sessionId) !== prompt) return;
-      finishPrompt(sessionId, {
-        stopReason: 'error',
-        error: { code: -32000, message: '等待 Cursor / Grok 轮次结束超时' },
-      });
-    }, promptTimeoutMs);
-    if (typeof prompt.timer.unref === 'function') prompt.timer.unref();
     let current;
     try { current = await ensureBackend(); } catch (error) {
       if (activePrompts.get(sessionId) === prompt) activePrompts.delete(sessionId);
-      if (prompt.timer) clearTimeout(prompt.timer);
       respond(undefined, { code: -32603, message: text(error.message) || 'Cursor 共享服务未就绪' });
       return;
     }
     if (activePrompts.get(sessionId) !== prompt) {
-      // 等共享服务期间已经被取消或超时；完成帧已发，补 ack 让这一轮正常收口。
+      // 等共享服务期间已取消，完成帧已发，补 ack 让这一轮正常收口。
       respond({ messageId });
       return;
     }
     subscribe(sessionId);
+    const markReceiptPending = () => {
+      if (activePrompts.get(sessionId) !== prompt || prompt.receiptPending) return;
+      prompt.receiptPending = true;
+      emitUpdate(sessionId, { sessionUpdate: 'prompt_receipt_update', pending: true });
+    };
     try {
-      const sent = await current.call('SendMessage', { sessionId, text: promptText });
-      prompt.turnId = text(sent?.turnId);
-      respond({ messageId });
+      prompt.dispatched = true;
+      const sent = await current.call('SendMessage', { sessionId, text: promptText }, markReceiptPending);
+      prompt.confirmedTurnId = text(sent?.turnId);
+      if (prompt.confirmedTurnId) prompt.turnId = prompt.confirmedTurnId;
       prompt.acknowledged = true;
-      if (prompt.cancelled && prompt.turnId) {
-        void rpc?.call('InterruptTurn', { sessionId, turnId: prompt.turnId }).catch(() => {});
-      }
-      if (activePrompts.get(sessionId) !== prompt) {
-        // 极快的轮次可能在 SendMessage 回包前就完成了：完成帧已收，不能再发 running。
-        return;
+      respond({ messageId });
+      if (activePrompts.get(sessionId) !== prompt) return;
+      if (prompt.receiptPending && prompt.confirmedTurnId) {
+        emitUpdate(sessionId, { sessionUpdate: 'prompt_receipt_update', pending: false });
       }
       emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'running' });
       startTail(sessionId);
-      if (prompt.pendingFinished !== null) {
-        const finishedId = prompt.pendingFinished;
-        prompt.pendingFinished = null;
-        if (!prompt.turnId || !finishedId || prompt.turnId === finishedId) {
-          finishPrompt(sessionId, { stopReason: 'end_turn' });
+      let finished = prompt.confirmedTurnId ? prompt.pendingFinished.get(prompt.confirmedTurnId) : undefined;
+      // 无投递号的旧客户端仍可接会话级 finished。存在多个候选且无法区分时继续观察。
+      if (!finished && !prompt.requestId && !prompt.receiptPending && !targetedSessions.has(sessionId)) {
+        finished = prompt.pendingFinished.get(prompt.turnId);
+        if (!finished && prompt.pendingFinished.size === 1) {
+          finished = prompt.turnId ? prompt.pendingFinished.get('') : prompt.pendingFinished.values().next().value;
         }
       }
+      if (finished) finishPrompt(sessionId, turnFinish(finished, prompt.stopRequested));
+      else if (prompt.stopRequested) void interruptVendor(sessionId, prompt).catch(() => {});
+      prompt.pendingFinished.clear();
     } catch (error) {
-      if (activePrompts.get(sessionId) === prompt) activePrompts.delete(sessionId);
-      if (prompt.timer) clearTimeout(prompt.timer);
-      stopTail(sessionId);
+      if (activePrompts.get(sessionId) !== prompt) return;
+      if (error.code === 'prompt-receipt-unknown') {
+        markReceiptPending();
+        return;
+      }
+      const message = text(error.message) || 'Cursor 投递消息失败';
+      if (prompt.receiptPending) finishPrompt(sessionId, { stopReason: 'error', error: { message } });
+      else {
+        activePrompts.delete(sessionId);
+        stopTail(sessionId);
+      }
       if (!prompt.acknowledged) {
-        respond(undefined, { code: -32603, message: text(error.message) || 'Cursor 投递消息失败' });
+        respond(undefined, { code: -32603, message });
       }
     }
+  }
+
+  function interruptVendor(sessionId, prompt) {
+    if (!rpc || !prompt.confirmedTurnId || activePrompts.get(sessionId) !== prompt) return Promise.resolve(false);
+    if (prompt.interrupt) return prompt.interrupt;
+    targetedSessions.add(sessionId);
+    prompt.stopRequested = true;
+    const task = rpc.call('InterruptTurn', { sessionId, turnId: prompt.confirmedTurnId }).then(() => true);
+    prompt.interrupt = task;
+    const clear = () => { if (prompt.interrupt === task) prompt.interrupt = null; };
+    void task.then(clear, clear);
+    return task;
   }
 
   function cancelPrompt(sessionId) {
     const prompt = activePrompts.get(sessionId);
     if (!prompt) return;
-    activePrompts.delete(sessionId);
-    if (prompt.timer) clearTimeout(prompt.timer);
-    stopTail(sessionId);
-    const turnId = prompt.turnId;
-    if (turnId) {
-      void rpc?.call('InterruptTurn', { sessionId, turnId }).catch(() => {});
-    }
-    if (!turnId) prompt.cancelled = true;
-    flushTranscript(sessionId);
-    emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' });
-    scheduleLateFlush(sessionId);
+    if (!prompt.dispatched) { finishPrompt(sessionId, { stopReason: 'cancelled' }); return; }
+    targetedSessions.add(sessionId);
+    prompt.stopRequested = true;
+    // 若 SendMessage 回包还在路上，收到原轮编号再发。无法取得回执时继续订阅这轮。
+    void interruptVendor(sessionId, prompt).catch(() => {});
   }
 
   function handleMessage(message) {
@@ -479,9 +518,14 @@ function createCursorDesktopAdapter({
 
     if (method === 'session/list') {
       ensureBackend().then((current) => current.call('ListSessions', { all_workspaces: true }))
-        .then((result) => respond({
-          sessions: (Array.isArray(result.sessions) ? result.sessions : []).map(mapSession).filter(Boolean),
-        }))
+        .then((result) => {
+          // ProtoJSON 会省略值为空的 repeated 字段，一份合法的 {} 就是零条。
+          const rows = result && Object.keys(result).length === 0 ? [] : result?.sessions;
+          if (!Array.isArray(rows) || result.hasMore === true || result.nextPageToken) throw new Error('Cursor 会话清单不完整');
+          const sessions = rows.map(mapSession);
+          if (sessions.some(row => !row)) throw new Error('Cursor 会话清单缺少会话身份');
+          respond({ sessions });
+        })
         .catch((error) => respond(undefined, { code: -32603, message: text(error.message) || 'Cursor 会话列表失败' }));
       return;
     }
@@ -565,15 +609,18 @@ function createCursorDesktopAdapter({
     lateTimers.clear();
     for (const entry of pendingAcp.values()) entry.reject(new Error('适配器已关闭'));
     pendingAcp.clear();
-    for (const prompt of activePrompts.values()) {
-      if (prompt.timer) clearTimeout(prompt.timer);
-    }
     activePrompts.clear();
+    targetedSessions.clear();
     if (rpc) { try { rpc.close(); } catch { /* 已经关闭 */ } rpc = null; }
     child.emit('exit', null, signal);
     return true;
   };
   child.close = child.kill;
+  child.cancelPromptIfCurrent = async (sessionId, requestId) => {
+    const prompt = activePrompts.get(sessionId);
+    if (!rpc || !requestId || prompt?.requestId !== requestId || !prompt.confirmedTurnId) return false;
+    return interruptVendor(sessionId, prompt);
+  };
 
   return child;
 }

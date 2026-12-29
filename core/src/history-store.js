@@ -1,5 +1,6 @@
 'use strict';
 
+// 投递回查单独标明完整日志、缺文件和受限日志，普通历史仍可展示可读行。
 // 2026-12-12：桌面端会话历史的本机落盘。一条事件一行 JSONL，文件名只由 sessionId
 // 的哈希决定，绝不让 sessionId 参与路径拼接；事件原样保存，不改 data 的层级。
 // 2026-12-26：默认不再裁剪历史（maxEvents 只留给测试/受限场景）；append 不再每条
@@ -84,12 +85,23 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
     return path.join(dir, encodeSessionFile(sessionId));
   }
 
-  function parseFile(file) {
+  // 只在 ACP 确认新建时落源头标记。旧读者忽略这行，旧版本裁剪日志时会连同它一起移除。
+  const originLine = sessionId => JSON.stringify({ type: 'delivery-origin-v1', sessionId });
+  function markDeliveryOrigin(sessionId) {
+    if (limit) return;
+    try { fs.writeFileSync(fileOf(sessionId), originLine(sessionId) + '\n', { flag: 'wx' }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+
+  function parseFile(file, evidence) {
     let text;
     try {
       text = fs.readFileSync(file, 'utf8');
     } catch (error) {
-      if (error.code === 'ENOENT') return [];
+      if (error.code === 'ENOENT') {
+        if (evidence) evidence.missing = true;
+        return [];
+      }
       throw error;
     }
     const events = [];
@@ -98,9 +110,16 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
       if (!trimmed) continue;
       try {
         const value = JSON.parse(trimmed);
-        if (isEvent(value)) events.push(value);
+        if (evidence && value?.type === 'delivery-origin-v1' && value.sessionId === evidence.sessionId
+          && !events.length && !evidence.origin && evidence.complete) evidence.origin = true;
+        else if (isEvent(value)) {
+          if (evidence && (!Number.isSafeInteger(value.seq) || value.seq < 0 || typeof value.type !== 'string'
+            || (events.length && value.seq <= events.at(-1).seq))) evidence.complete = false;
+          events.push(value);
+        }
+        else if (evidence) evidence.complete = false;
       } catch {
-        // 坏行跳过，不影响后面的事件
+        if (evidence) evidence.complete = false;
       }
     }
     events.sort((a, b) => a.seq - b.seq);
@@ -126,8 +145,9 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
     return event;
   }
 
-  function read(sessionId, { maxMessages = 50, beforeSeq } = {}) {
-    const events = parseFile(fileOf(sessionId));
+  function read(sessionId, { maxMessages = 50, beforeSeq, deliveryProbe } = {}) {
+    const evidence = deliveryProbe ? { sessionId, complete: limit === null, missing: false, origin: false } : null;
+    const events = parseFile(fileOf(sessionId), evidence);
     const size = Number.isFinite(maxMessages) && maxMessages > 0 ? Math.floor(maxMessages) : 50;
     let candidates = events;
     if (beforeSeq !== undefined && beforeSeq !== null && Number.isFinite(Number(beforeSeq))) {
@@ -140,12 +160,15 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
       sessionId,
       events: window,
       hasMore: candidates.length > window.length,
+      ...(evidence ? { deliveryLog: evidence.complete && !evidence.missing ? 'complete' : 'incomplete',
+        deliveryOrigin: evidence.origin } : {}),
     };
   }
 
   /** v2 整消息替换：原地改写同一 seq，避免多落一条事件把助手气泡变成两条。 */
   function replace(sessionId, seq, event) {
-    const events = parseFile(fileOf(sessionId));
+    const evidence = { sessionId, complete: limit === null, origin: false };
+    const events = parseFile(fileOf(sessionId), evidence);
     let found = false;
     const next = events.map((item) => {
       if (item.seq !== seq) return item;
@@ -153,7 +176,10 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
       return { ...event, seq, time: event && event.time ? event.time : item.time };
     });
     if (!found) return false;
-    atomicWrite(fileOf(sessionId), `${next.map((item) => JSON.stringify(item)).join('\n')}\n`);
+    const lines = next.map(item => JSON.stringify(item));
+    if (evidence.origin && evidence.complete) lines.unshift(originLine(sessionId));
+    if (!limit && !evidence.complete) lines.unshift(JSON.stringify({ type: 'delivery-gap-v1' }));
+    atomicWrite(fileOf(sessionId), lines.join('\n') + '\n');
     return true;
   }
 
@@ -182,7 +208,7 @@ function createHistoryStore({ dir, maxEvents = null } = {}) {
     // 全程同步写盘，没有持有文件描述符或定时器
   }
 
-  return { append, read, replace, clear, list, close, maxSeq, bumpSeq };
+  return { append, read, replace, clear, list, close, maxSeq, bumpSeq, markDeliveryOrigin };
 }
 
 module.exports = { createHistoryStore, encodeSessionFile };

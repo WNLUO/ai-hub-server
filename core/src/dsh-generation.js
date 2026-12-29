@@ -1,5 +1,14 @@
 'use strict';
 
+// 厂商插入回执逾期时，清单和实时摘要都标出仍待确认的本地轮次。
+// 项目暂不可读时标出本地快照；档案写回执只归实际应答的 Agent。
+// 已被厂商接收的投递即使观察超时也保留运行事实，迟到的原轮生命周期再写结局。
+// 会话流重订时补发本代 ACP 已给出的 jobs 整帧，显式的空清单也可收掉旧任务。
+// 桌面投递回查锚定本代日志水位，只有原会话的完整持久历史能证明缺失。
+// 内存会话与磁盘会话使用相同的排他历史游标。
+// 2026-12-29：停止在分派前比对原轮，厂商只确认本轮已结束时保留未知原因。
+// 2026-12-29：工作区对齐只采本次会话回包所带的完整项目，缺项时保留登记与待补删记录。
+// 2026-12-29：会话清单只在 ACP 全部页读取成功后生效，暂不可读保留手机清单和原生归档集合。
 // 2026-12-27：手机状态依赖表补当前 Agent 身份（来自桌面 core，供模型菜单隐藏非 DSH 的团队开关）。
 // 2026-12-12：桌面端的第一代 DSH 后端适配。业务代码来自装好的移动端插件包，
 // 适配本身住在桌面端；这一层负责把插件的路由注册到稳定路由表，并造出它认识
@@ -29,10 +38,12 @@
 
 const os = require('node:os');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const { createHistoryStore } = require('./history-store.js');
 const { createWorkspaceRegistry } = require('./desktop-workspace-registry.js');
 const { createProjectSync } = require('./desktop-project-sync.js');
+const { projectsFromSessionPage } = require('./desktop-project-list.js');
 const { createModelCatalog } = require('./desktop-model-catalog.js');
 const {
   createDesktopImageStore,
@@ -72,6 +83,34 @@ function stopScheduleExecutor(schedule) {
 const ok = (value) => ({ result: { ok: true, value } });
 const fail = (code, message) => ({ result: { ok: false, error: { code, message } } });
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** ACP session/list 可以带 nextCursor；单页失败或缺少会话身份时，整份都不能用来判断谁已删除。 */
+async function readAcpSessionList(acp, options = {}) {
+  const sessions = [];
+  const cursors = new Set();
+  const ids = new Set();
+  let cursor;
+  for (;;) {
+    if (acp.connected === false) throw new Error('助手未连接');
+    const page = await acp.listSessions(cursor ? { ...options, cursor } : options);
+    if (acp.connected === false || !Array.isArray(page?.sessions)
+      || page.stale === true || page.partial === true || page.complete === false) {
+      throw new Error('会话清单不完整');
+    }
+    for (const row of page.sessions) {
+      if (typeof row?.sessionId !== 'string' || !row.sessionId.trim() || ids.has(row.sessionId)) throw new Error('会话清单身份无效');
+      ids.add(row.sessionId);
+      sessions.push(row);
+    }
+    cursor = page.nextCursor;
+    if (cursor == null || cursor === '') {
+      if (page.hasMore === true) throw new Error('会话清单缺少下一页');
+      return { sessions, projects: projectsFromSessionPage(page, cursors.size > 0) };
+    }
+    if (typeof cursor !== 'string' || cursors.has(cursor)) throw new Error('会话清单游标无效');
+    cursors.add(cursor);
+  }
+}
 
 /** callSessions 把业务参数放在 payload 里，外面那层只是 rpcId / method。 */
 function payloadOf(args) {
@@ -142,7 +181,7 @@ function codePointIndexAt(text, unitIndex) {
 }
 
 /**
- * ACP 的 stopReason 折成移动端事件契约里的四种结局。
+ * ACP 的 stopReason 折成移动端事件契约中的结局，另保留厂商未说明原因的结束事件。
  *
  * 插件与 App 只认 `completed` / `aborted` / `error` / `max-tokens`（见
  * dsh-mobile-plugin/lib/mobile/turn-lifecycle.js 的名单）。把 ACP 原词 `end_turn` /
@@ -151,6 +190,7 @@ function codePointIndexAt(text, unitIndex) {
  */
 function turnReasonKind(value) {
   const raw = typeof value === 'string' ? value.toLowerCase().replace(/_/g, '-') : '';
+  if (raw === 'unconfirmed') return 'unconfirmed';
   if (!raw) return 'completed';
   if (raw === 'max-tokens' || raw === 'max-token' || raw === 'max-output-tokens') return 'max-tokens';
   if (raw === 'cancel' || raw === 'cancelled' || raw === 'canceled' || raw === 'abort' || raw === 'aborted' || raw === 'interrupted') return 'aborted';
@@ -243,20 +283,16 @@ function workspaceIdOf(cwd, registry) {
  * 支持项目清单的宿主（Codex 桌面端）走整份对齐；其余宿主仍按根追加登记，
  * 多目录项目只认第一条根，不能把同一项目的第二条根登记成另一个工作区。
  */
-async function syncAcpProjects(acp, registry, { refresh = true } = {}) {
+function syncAcpProjects(acp, registry, listedProjects) {
   if (!acp || !registry) return;
-  let projects = typeof acp.projects === 'function' ? acp.projects() : [];
-  if (refresh && typeof acp.listSessions === 'function') {
-    try { await acp.listSessions(); } catch { /* 取不到不影响已有工作区 */ }
-    projects = typeof acp.projects === 'function' ? acp.projects() : [];
-  }
   const projectAware = typeof acp.can === 'function' && acp.can('project/list')
     && typeof registry.reconcileProjects === 'function';
-  if (projectAware && Array.isArray(projects)) {
-    registry.reconcileProjects(projects);
+  if (projectAware) {
+    if (listedProjects) registry.reconcileProjects(listedProjects);
     return;
   }
   if (typeof registry.register !== 'function') return;
+  const projects = listedProjects ?? (typeof acp.projects === 'function' ? acp.projects() : []);
   for (const project of Array.isArray(projects) ? projects : []) {
     if (!project || typeof project !== 'object') continue;
     const name = typeof project.name === 'string' ? project.name : '';
@@ -313,6 +349,7 @@ function filePathsIn(value, roots) {
  * 落盘历史负责跨重启恢复序号与轮号；本进程只留正在攒的那一轮草稿。
  */
 function createSessionMirror(acp, store = null, catalog = null, imageStore = null, registry = null, interactionBroker = null, nativeArchived = null) {
+  const deliverySource = randomUUID();
   const events = new Map();
   const meta = new Map();
   const titles = new Map();
@@ -339,7 +376,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const pendingPromptTexts = new Map();
   const usageUpdatedDuringTurn = new Set();
   const contextWindowOverrides = new Map();
-  const backgroundStarted = new Map();
+  const backgroundJobs = new Map();
   const runningTurns = new Set();
   const promptTails = new Map();
   const promptActive = new Set();
@@ -424,6 +461,8 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     }
   }
 
+  // 旧安装可能已裁剪过早期历史；没有源头标记时，最多只为本次接管以后的日志作证。
+  const deliveryStartSeq = seq;
   const touch = (sessionId, running) => {
     const current = meta.get(sessionId) || {};
     meta.set(sessionId, { ...current, updatedAt: Date.now(), running: running === true });
@@ -515,6 +554,16 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     });
   };
 
+  const setUnconfirmedPromptTurn = (sessionId, turn) => {
+    const current = meta.get(sessionId);
+    if (!current || (current.unconfirmedPromptTurn ?? null) === turn) return;
+    meta.set(sessionId, { ...current, unconfirmedPromptTurn: turn });
+    publish(sessionId, {
+      type: 'session/summary', sessionId,
+      summary: { sessionId, running: current.running === true, unconfirmedPromptTurn: turn },
+    });
+  };
+
   const endTurn = (sessionId, stopReason, error) => {
     settleAssistant(sessionId);
     pendingPromptTexts.delete(sessionId);
@@ -528,6 +577,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         reason: { kind: turnReasonKind(stopReason), ...(error ? { error } : {}) },
       },
     });
+    setUnconfirmedPromptTurn(sessionId, null);
   };
 
   const isSessionRunning = (sessionId) => runningTurns.has(sessionId)
@@ -568,21 +618,19 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
    */
   const publishBackgroundJobs = (sessionId, background) => {
     if (!Array.isArray(background)) return;
-    const prior = backgroundStarted.get(sessionId) || new Map();
+    const prior = backgroundJobs.get(sessionId);
     const next = new Map();
-    const jobs = [];
     for (const [index, item] of background.entries()) {
       if (!isObject(item)) continue;
       const type = typeof item.type === 'string' && item.type ? item.type : 'background';
       const ref = item.toolCallId ?? item.terminalId ?? item.sessionId ?? item.id ?? String(index);
       const id = `${type}:${String(ref)}`;
       if (next.has(id)) continue;
-      const startedAt = prior.get(id) || Date.now();
-      next.set(id, startedAt);
+      const startedAt = prior?.get(id)?.startedAt ?? Date.now();
       const title = typeof item.title === 'string' && item.title
         ? item.title
         : (typeof item.label === 'string' && item.label ? item.label : `${type} ${String(ref)}`);
-      jobs.push({
+      next.set(id, {
         id,
         kind: type,
         label: title.trim() || type,
@@ -590,9 +638,8 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         startedAt,
       });
     }
-    if (next.size) backgroundStarted.set(sessionId, next);
-    else backgroundStarted.delete(sessionId);
-    publish(sessionId, { type: 'session/jobs', sessionId, jobs });
+    backgroundJobs.set(sessionId, next);
+    publish(sessionId, { type: 'session/jobs', sessionId, jobs: [...next.values()] });
   };
 
   /** 历史回放里的 tool_call_update 常与本地已落盘的 tool/result 一模一样；同状态同内容不重复记。 */
@@ -679,6 +726,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const onUpdate = ({ sessionId, update } = {}) => {
     if (!sessionId || !update || typeof update !== 'object') return;
     if (!events.has(sessionId)) events.set(sessionId, []);
+    if (update.sessionUpdate === 'prompt_receipt_update') {
+      if (isSessionRunning(sessionId)) setUnconfirmedPromptTurn(sessionId, update.pending ? turns.get(sessionId) : null);
+      return;
+    }
     if (update.sessionUpdate === 'state_update') {
       const state = String(update.state || '');
       if (state === 'running') {
@@ -922,8 +973,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
   /** ACP 进程退出/连接断开：给仍在跑的轮次补错误收尾，并放行排队的发送。 */
   const connectionLost = (reason = 'Agent 进程已退出，轮次已取消') => {
+    backgroundJobs.clear();
     for (const sessionId of new Set([...runningTurns, ...activeAssistant.keys()])) {
-      endTurn(sessionId, 'error', { message: reason });
+      if (meta.get(sessionId)?.unconfirmedPromptTurn) endTurn(sessionId, 'unconfirmed');
+      else endTurn(sessionId, 'error', { message: reason });
     }
     for (const [sessionId, current] of meta) {
       if (current && current.running === true) touch(sessionId, false);
@@ -1094,8 +1147,8 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
   const refreshKnownSessions = async () => {
     if (typeof acp.listSessions !== 'function') return false;
     try {
-      const result = await acp.listSessions();
-      for (const row of Array.isArray(result?.sessions) ? result.sessions : []) {
+      const { sessions } = await readAcpSessionList(acp);
+      for (const row of sessions) {
         const id = String(row?.sessionId || '');
         if (id) knownSessions.add(id);
         if (id && typeof row?.cwd === 'string' && row.cwd) sessionCwds.set(id, row.cwd);
@@ -1245,19 +1298,21 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       try {
         result = await acp.prompt(sessionId, acpBlocks, requestId ? { idempotencyKey: requestId } : {});
       } catch (error) {
-        pendingPromptTexts.delete(sessionId);
-        if (error && error.code === 'session-busy') {
-          if (isSessionRunning(sessionId)) endTurn(sessionId, 'error', { message: '该会话已有进行中的轮次' });
-          return fail('session-busy', '该会话已有进行中的轮次，请等它结束或先停止');
+        if (error?.code === 'prompt-observation-timeout') throw error;
+        const busy = error?.code === 'session-busy';
+        if (turns.get(sessionId) === turn) {
+          pendingPromptTexts.delete(sessionId);
+          if (isSessionRunning(sessionId)) {
+            if (meta.get(sessionId)?.unconfirmedPromptTurn === turn && acp.connected === false) endTurn(sessionId, 'unconfirmed');
+            else endTurn(sessionId, 'error', { message: busy ? '该会话已有进行中的轮次' : String(error?.message || error || '') });
+          }
         }
-        if (isSessionRunning(sessionId)) {
-          endTurn(sessionId, 'error', { message: String(error?.message || error || '') });
-        }
+        if (busy) return fail('session-busy', '该会话已有进行中的轮次，请等它结束或先停止');
         throw error;
       }
       if (!usageUpdatedDuringTurn.has(sessionId)) addUsage(sessionId, result?.usage);
       usageUpdatedDuringTurn.delete(sessionId);
-      if (!isV2() && result?.stopReason !== undefined && result?.stopReason !== null
+      if (!isV2() && turns.get(sessionId) === turn && result?.stopReason !== undefined && result?.stopReason !== null
         && isSessionRunning(sessionId)) {
         endTurn(sessionId, result.stopReason);
       }
@@ -1269,28 +1324,20 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
   const api = {
     async list() {
-      // 还没选 Agent / ACP 断线时，会话列表按空返回：手机那头的工作区仍然能出来，
-      // 不能因为一台设备暂时没有 Agent 就把整张列表打成 500。
-      let result;
+      let sessions;
       // 原生归档的宿主（Codex 桌面端）要把归档线程一起列出来：App 的归档视图靠
       // 「宿主清单 + 归档集合」过滤，只给未归档的那份，归档页就什么都看不到。
       // 桌面窗口自己的列表不经过这里（server.js 直接问 ACP），不受影响。
-      let includeArchived = false;
       try {
-        includeArchived = typeof acp.can === 'function' && acp.connected === true && acp.can('session/archive');
+        const includeArchived = typeof acp.can === 'function' && acp.connected === true && acp.can('session/archive');
+        const listed = await readAcpSessionList(acp, includeArchived ? { includeArchived: true } : {});
+        sessions = listed.sessions;
+        syncAcpProjects(acp, registry, listed.projects);
       } catch {
-        includeArchived = false;
-      }
-      try {
-        result = await acp.listSessions(includeArchived ? { includeArchived: true } : {});
-        await syncAcpProjects(acp, registry, { refresh: false });
-      } catch {
-        return ok({ items: [] });
+        return fail('host-session-list-degraded', '暂时无法读取这台电脑上的完整会话清单。');
       }
       knownSessionsReady = true;
-      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
-      // 宿主自己那份归档集合：每份成功清单整份重建。清单读失败走上面的空列表，
-      // 那份不能把上次的账清掉（否则归档行会瞬间回到正常列表）。
+      // 整份读成功后再替换，断线或后一页读失败时保留上次的归档集合。
       if (nativeArchived instanceof Set) {
         nativeArchived.clear();
         for (const item of sessions) {
@@ -1331,6 +1378,7 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
           cwd,
           workspaceId: String(item.workspaceId || workspaceIdOf(cwd, registry) || ''),
           running,
+          ...(current.unconfirmedPromptTurn ? { unconfirmedPromptTurn: current.unconfirmedPromptTurn } : {}),
           blank,
           lastMessage,
           updatedAt,
@@ -1350,9 +1398,10 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       } catch { /* 登记读失败就先只报宿主那份 */ }
       return ok({
         items,
+        complete: true,
+        emptyConfirmed: items.length === 0,
         ...(snapshot ? {
           revision: snapshot.revision,
-          emptyConfirmed: snapshot.emptyConfirmed === true,
           generatedAt: snapshot.generatedAt,
           pinnedSessionIds: registry && typeof registry.pinnedSessionIds === 'function' ? registry.pinnedSessionIds() : [],
         } : {}),
@@ -1361,18 +1410,36 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
     },
 
     async history(args) {
-      const { sessionId, maxMessages = 50, beforeSeq } = payloadOf(args);
+      const { sessionId, maxMessages = 50, beforeSeq, throughSeq, deliveryProbe, parentSessionId } = payloadOf(args);
       const id = String(sessionId || '');
       if (!id) return ok({ events: [], hasMore: false });
+      // 本适配器没有子代理续话接口，普通会话的同号事件也不能认作子代理投递。
+      if (deliveryProbe === true && parentSessionId) return fail('delivery-unknown', '此宿主未提供子代理投递历史');
       await ensureHistoryLoaded(id);
       if (store) {
+        if (deliveryProbe === true) {
+          const cursor = throughSeq ?? seq;
+          if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > seq) return fail('delivery-unknown', '历史水位已变化');
+          const cut = Math.min(beforeSeq ?? Infinity, cursor + 1);
+          const page = store.read(id, { maxMessages, beforeSeq: cut, deliveryProbe: true });
+          const complete = page.deliveryLog === 'complete';
+          const known = loadedSessions.has(id) || (!isV2() && page.deliveryLog === 'complete');
+          const deliveryPage = complete && known && acp.connected !== false
+            && !promptActive.has(id) && !promptTails.has(id)
+            ? { kind: 'session-log-page-v1', source: deliverySource, sessionId: id, parentSessionId: '', beforeSeq: beforeSeq ?? null,
+              availableAfter: page.deliveryOrigin ? -1 : deliveryStartSeq }
+            : undefined;
+          return ok({ events: page.events, hasMore: page.hasMore, cursor, deliveryPage });
+        }
         const result = store.read(id, { maxMessages, beforeSeq });
         return ok({ events: result.events, hasMore: result.hasMore });
       }
       const all = events.get(id) || [];
       const size = Number.isFinite(maxMessages) && maxMessages > 0 ? maxMessages : 50;
-      const window = all.slice(-size);
-      return ok({ events: window, hasMore: window.length < all.length });
+      const older = beforeSeq != null && Number.isFinite(Number(beforeSeq))
+        ? all.filter((event) => event.seq < Number(beforeSeq)) : all;
+      const window = older.slice(-size);
+      return ok({ events: window, hasMore: window.length < older.length });
     },
 
     async prompt(args) {
@@ -1561,7 +1628,9 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
 
     async cancel(args) {
       const { sessionId } = payloadOf(args);
+      const turn = turns.get(sessionId);
       await acp.cancel(sessionId);
+      if (turns.get(sessionId) !== turn) return ok({});
       // v2 的 idle state_update 才是收尾点，这里再写一条会重复轮次边界。
       if (isV2()) settleAssistant(sessionId);
       else if (isSessionRunning(sessionId)) endTurn(sessionId, 'cancelled');
@@ -1589,6 +1658,9 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       }
       const created = await acp.newSession({ cwd: target, ...(fastMode === true ? { fastMode: true } : {}) });
       const sessionId = String(created?.sessionId || '');
+      if (sessionId && store?.markDeliveryOrigin) {
+        try { store.markDeliveryOrigin(sessionId); } catch { /* 无法记住源头时，投递回查保持未知 */ }
+      }
       if (isV2()) resetV2EventState(sessionId);
       events.set(sessionId, []);
       meta.set(sessionId, { updatedAt: Date.now(), running: false, lastMessage: '' });
@@ -1807,15 +1879,31 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
         acp.off('exit', onMirrorExit);
       }
       eventListeners.clear();
+      backgroundJobs.clear();
       pendingApprovals.clear();
       approvalSummaries.clear();
       for (const sessionId of v2Sessions) disposeV2EventState(sessionId);
       v2Sessions.clear();
     },
   };
-  // 这两个是桌面端内部接口，不给手机的网关会话白名单新增动词：属性不可枚举，
-  // 但 events.mux 直接按属性名取得到。
+  // 桌面内部接口按属性名调用，不列入通用网关的会话动词。
   Object.defineProperties(api, {
+    // 仅移动 stop 处理器通过已有权限门访问，不加入通用网关的动词表。
+    cancelTurn: {
+      configurable: true,
+      value: async (args) => {
+        const { sessionId, turn, requestId } = payloadOf(args);
+        if (typeof sessionId !== 'string' || !sessionId || !Number.isSafeInteger(turn) || turn <= 0
+          || typeof requestId !== 'string' || !requestId || turns.get(sessionId) !== turn || !runningTurns.has(sessionId)) {
+          return fail('stop-unconfirmed', '派单的原轮已不在执行');
+        }
+        // 适配器在实际取消点再比投递号。回执只确认请求，轮次收尾由该轮自己的事件落盘。
+        if (typeof acp.cancelPromptIfCurrent !== 'function' || await acp.cancelPromptIfCurrent(sessionId, requestId) !== true) {
+          return fail('stop-unconfirmed', '无法确认原投递仍可停止，请打开目标会话核对');
+        }
+        return ok({ accepted: true });
+      },
+    },
     connectionLost: {
       enumerable: false,
       value: connectionLost,
@@ -1857,11 +1945,13 @@ function createSessionMirror(acp, store = null, catalog = null, imageStore = nul
       value: (sessionId) => {
         const active = activeAssistant.get(sessionId);
         const current = meta.get(sessionId) || {};
+        const jobs = backgroundJobs.get(sessionId);
         return {
           turn: active ? active.turn : (turns.get(sessionId) || 0),
           step: active ? active.step : 0,
           running: current.running === true || Boolean(active),
           streaming: Boolean(active),
+          ...(jobs ? { jobs: [...jobs.values()] } : {}),
         };
       },
     },
@@ -1938,23 +2028,23 @@ async function* muxFrames(args, signal, source, interactionBroker = null) {
   const sessionId = typeof payload.sessionId === 'string' && payload.sessionId ? payload.sessionId : '';
   const subscribe = source && typeof source.subscribe === 'function' ? source.subscribe.bind(source) : null;
   if (sessionId) {
-    // 中途进会话：先补一份本轮事实让 turn 号有着落；正文与草稿由 history 回放负责，不重放。
-    const snap = source && typeof source.snapshot === 'function' ? source.snapshot(sessionId) : null;
-    const opening = [];
-    if (snap && (snap.running || snap.streaming) && snap.turn > 0) {
-      opening.push({
-        payload: {
-          type: 'session/event',
-          sessionId,
-          event: { type: 'turn/start', time: Date.now(), data: { turn: snap.turn } },
-        },
-      });
-    }
-    if (interactionBroker && typeof interactionBroker.pendingFrames === 'function') {
-      for (const frame of interactionBroker.pendingFrames(sessionId)) {
-        opening.push({ payload: { type: 'session/event', sessionId, event: frame } });
+    // eventFrames 先订阅再取快照。首次读、断线和本地溢出重订都从当前业务状态开始。
+    const opening = () => {
+      const snap = source && typeof source.snapshot === 'function' ? source.snapshot(sessionId) : null;
+      const frames = [];
+      if (snap && (snap.running || snap.streaming) && snap.turn > 0) {
+        frames.push({ payload: { type: 'session/event', sessionId, event: { type: 'turn/start', time: Date.now(), data: { turn: snap.turn } } } });
       }
-    }
+      if (!payload.parentSessionId && Array.isArray(snap?.jobs)) {
+        frames.push({ payload: { type: 'session/jobs', sessionId, jobs: snap.jobs } });
+      }
+      if (interactionBroker && typeof interactionBroker.pendingFrames === 'function') {
+        for (const frame of interactionBroker.pendingFrames(sessionId)) {
+          frames.push({ payload: { type: 'session/event', sessionId, event: frame } });
+        }
+      }
+      return frames;
+    };
     yield* eventFrames({
       signal,
       // 镜像订阅回调是 (sessionId, entry) 两个参数；这里只把 entry 交给帧转换。
@@ -1964,9 +2054,9 @@ async function* muxFrames(args, signal, source, interactionBroker = null) {
         if (!entry || typeof entry !== 'object') return null;
         if ((entry.sessionId || sessionId) !== sessionId) return null;
         // 后台任务走 App 已有的整帧类型，不能包成 session/event（那条路不认 jobs）。
-        if (entry.type === 'session/jobs') return { payload: entry };
+        if (entry.type === 'session/jobs') return !payload.parentSessionId && entry.sessionId === sessionId ? { payload: entry } : null;
         // tool/call 只为老插件留着；App 不认它，正文里的 tool-call 块才是唯一一张卡。
-        if (entry.type === 'tool/call') return null;
+        if (entry.type === 'tool/call' || entry.type === 'session/summary') return null;
         return { payload: { type: 'session/event', sessionId, event: entry } };
       },
     });
@@ -2072,6 +2162,22 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
     for (const id of nativeArchivedNow()) ids.add(id);
     return { ...envelope, result: { ...envelope.result, value: { ...value, archivedSessionIds: [...ids] } } };
   };
+  const readWorkspace = async (request, read) => {
+    const source = sessionArchive?.source?.();
+    let stale = source === '';
+    try {
+      if (typeof syncWorkspace === 'function') await syncWorkspace();
+    } catch {
+      stale = true;
+    }
+    const reply = await read();
+    if (reply?.result?.ok !== true) return reply;
+    const mobile = request?.rpcId === 'mobile' && request.method === 'workspace.list';
+    if (!stale && source === sessionArchive?.source?.()) return mobile ? ok({ ...reply.result.value, complete: true }) : reply;
+    // 老插件只看 ok 和 items，不识别 stale。手机 RPC 直接报读失败，本机消费者仍能显示登记。
+    if (mobile) return fail('host-workspace-list-degraded', '暂时无法读取完整的桌面工作区清单');
+    return ok({ ...reply.result.value, stale: true, emptyConfirmed: false });
+  };
   /**
    * 有原生归档的 Agent（Codex 桌面端）先把动作落到它自己那份，再写本地登记。
    *
@@ -2093,10 +2199,6 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
     } catch (error) {
       if (archived) return { ok: false, error: String(error && error.message ? error.message : error) };
       return { ok: true, failed: true };
-    }
-    if (nativeArchived instanceof Set) {
-      if (archived) nativeArchived.add(sessionId);
-      else nativeArchived.delete(sessionId);
     }
     return { ok: true };
   };
@@ -2153,10 +2255,7 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
       }
       if (namespace === 'workspace') {
         const base = {
-          list: async () => {
-            if (typeof syncWorkspace === 'function') {
-              try { await syncWorkspace(); } catch { /* 同步失败仍回已有登记 */ }
-            }
+          list: (request) => readWorkspace(request, () => {
             const snapshot = workspace && typeof workspace.list === 'function' ? workspace.list() : null;
             return ok({
               items: snapshot && Array.isArray(snapshot.items)
@@ -2165,7 +2264,7 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
               archivedSessionIds: archivedIdsNow(),
               pinnedSessionIds: workspace && typeof workspace.pinnedSessionIds === 'function' ? workspace.pinnedSessionIds() : [],
             });
-          },
+          }),
           // 只读三件：清单、按 id 查、归档/置顶会话 id，都取自已实例化的工作区登记。
           byId: async (args) => {
             const workspaceId = String(payloadOf(args).workspaceId || '');
@@ -2188,24 +2287,25 @@ function createApiProxy(sessions, roots, catalog = null, workspace = null, works
               const fn = workspaceBridge[method];
               if (typeof fn === 'function') {
                 const callBridge = bridged('workspace', method, fn.bind(workspaceBridge));
-                if (method === 'list') {
-                  // bridge 盖掉了 base.list 里的同步：列清单前先补一次 ACP 项目根登记，
-                  // 同步失败只记过、仍回已有登记，不让整个工作区列表跟着挂掉。
-                  return async (...args) => {
-                    if (typeof syncWorkspace === 'function') {
-                      try { await syncWorkspace(); } catch { /* 同步失败仍回已有登记 */ }
-                    }
-                    return withArchivedIds(callBridge(...args));
-                  };
+                 if (method === 'list') {
+                  return (...args) => readWorkspace(args[0], async () => withArchivedIds(await callBridge(...args)));
                 }
                 if (method === 'archiveSession' || method === 'unarchiveSession') {
                   // 手机按归档/取消归档：先过 Agent 自己那份（Codex 的 thread/archive），
                   // 再写桌面端本地登记。顺序反了会出现「本地已归档、宿主没归档」的半截状态。
                   return async (...args) => {
                     const sessionId = String(payloadOf(args[0]).sessionId || '').trim();
-                    const native = await applyNativeArchive(sessionId, method === 'archiveSession');
+                    const source = sessionArchive?.source?.();
+                    if (source === '') return fail('agent-not-connected', '桌面 Agent 尚未连接');
+                    const archived = method === 'archiveSession';
+                    const native = await applyNativeArchive(sessionId, archived);
                     if (!native.ok) return fail('workspace-archive-failed', `桌面端归档失败：${native.error}`);
-                    return withArchivedIds(callBridge(...args));
+                    if (source !== sessionArchive?.source?.()) return fail('workspace-archive-failed', '归档期间桌面 Agent 已切换');
+                    if (nativeArchived instanceof Set && !native.failed && !native.skipped) {
+                      if (archived) nativeArchived.add(sessionId);
+                      else nativeArchived.delete(sessionId);
+                    }
+                    return withArchivedIds(await callBridge(...args));
                   };
                 }
                 return callBridge;
@@ -2349,7 +2449,12 @@ async function create({ dir, pkg, shell, id }) {
    * 只写本地登记，行为与改动前一致）。
    */
   const nativeArchived = new Set();
+  const archiveSource = typeof services.currentAgentInfo === 'function' ? () => {
+    const id = services.currentAgentInfo()?.id;
+    return typeof id === 'string' && id.trim() ? `desktop:${id.trim()}` : '';
+  } : undefined;
   const sessionArchive = acp ? {
+    source: archiveSource,
     supported: () => {
       try {
         return acp.connected === true && typeof acp.can === 'function' && acp.can('session/archive') === true;
@@ -2374,7 +2479,7 @@ async function create({ dir, pkg, shell, id }) {
   try {
     const { createWorkspaceBridge } = require('./workspace-bridge.js');
     if (typeof createWorkspaceBridge === 'function') {
-      workspaceBridge = createWorkspaceBridge({ registry, projects: projectSync });
+      workspaceBridge = createWorkspaceBridge({ registry, projects: projectSync, archiveSource });
     }
   } catch {
     // 模块还没落盘，保留只读能力即可，不能调到 undefined。

@@ -5,6 +5,8 @@
 // 2026-12-28：需求变更（用户定）：未打开只是中性提醒、文案简短，按新口径更新断言。
 // 2026-12-28：审计补守卫：「env 对但服务不可用」「多个主进程」「服务没起来时不自动重开窗口」。
 // 2026-12-28：正常加载会话不误报冲突；只在实测到「另一边占着会话」错误时提示，释放改为手动动作。
+// 2026-12-30：Windows 执行别名 PID 与真实 ChatGPT.exe PID 不同、tasklist 探测失败的回归守卫；
+// 自动重开改为每次确认接上后最多一次，不再无限重试。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -117,9 +119,10 @@ function createDesktopHarness(t, {
   serverProbe = null,
   serverUp = true,
   resumeError = null,
+  tasklistFails = false,
 } = {}) {
   const dir = tempDir(t);
-  const state = { running, url, pid: 7777, pids: ['4242'], envByPid: {}, serverUp };
+  const state = { running, url, pid: 7777, aliasPid: 4321, pids: ['4242'], winPids: [], envByPid: {}, serverUp };
   const appPath = platform === 'win32' ? 'C:\\OpenAI\\Codex\\ChatGPT.exe' : APP_PATH;
   const cliPath = platform === 'win32' ? 'C:\\OpenAI\\Codex\\resources\\codex.exe' : CLI_PATH;
   const execCalls = [];
@@ -141,7 +144,13 @@ function createDesktopHarness(t, {
         const pid = Number(filter.slice('PID eq '.length).trim());
         stdout = state.running && pid === state.pid ? `ChatGPT.exe ${pid} Console 1 10,000 K\n` : '';
       } else {
-        stdout = state.running ? `ChatGPT.exe ${state.pid} Console 1 10,000 K\n` : 'INFO: No tasks are running which match the specified criteria.\n';
+        if (tasklistFails) return process.nextTick(callback, new Error('tasklist 探测失败'), '', '');
+        const pids = state.running ? (state.winPids.length ? state.winPids : [state.pid]) : [];
+        stdout = args.includes('/FO')
+          ? pids.map((pid) => `"ChatGPT.exe","${pid}","Console","1","10,000 K"\n`).join('')
+          : (pids.length
+            ? pids.map((pid) => `ChatGPT.exe ${pid} Console 1 10,000 K\n`).join('')
+            : 'INFO: No tasks are running which match the specified criteria.\n');
       }
     }
     if (typeof callback === 'function') process.nextTick(callback, null, stdout, '');
@@ -153,7 +162,8 @@ function createDesktopHarness(t, {
     const proc = new EventEmitter();
     proc.unref = () => {};
     proc.kill = () => {};
-    proc.pid = state.pid;
+    // Windows 应用执行别名是中转启动器，PID 与真正起来的 ChatGPT.exe 不同。
+    proc.pid = platform === 'win32' ? state.aliasPid : state.pid;
     if (command === '/usr/bin/open') {
       // open --env 把地址交给新窗口；之后的 ps 就能读到同一个地址。
       state.running = true;
@@ -570,7 +580,7 @@ test('自动接上开关打开后，手动打开的 Codex 会被带本次地址�
   assert.equal(opened(), 1, '接上之后不再重复重开');
 });
 
-test('自动重开连续三次不成就不再反复折腾', async (t) => {
+test('自动重开一次没接上就收手，不再反复杀窗口', async (t) => {
   let attempts = 0;
   const harness = createDesktopHarness(t, {
     running: true,
@@ -581,7 +591,42 @@ test('自动重开连续三次不成就不再反复折腾', async (t) => {
     launchDesktop: async () => { attempts += 1; },
   });
   await connectPeer(harness.peer, harness.backend);
-  await waitFor(() => attempts >= 3, 2000);
+  await waitFor(() => attempts >= 1, 2000);
   await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(attempts, 3);
+  assert.equal(attempts, 1, '重开后没确认接上，不能再反复重开');
+});
+
+test('Windows 执行别名 PID 退出后仍认真实 ChatGPT.exe 为已接上，不反复重开', async (t) => {
+  const harness = createDesktopHarness(t, {
+    platform: 'win32',
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => true,
+    autoReconnectIntervalMs: 10,
+    autoReconnectCooldownMs: 5,
+  });
+  await connectPeer(harness.peer, harness.backend);
+  const kills = () => harness.execCalls.filter((call) => call.command === 'taskkill').length;
+  await waitFor(() => kills() >= 1, 2000);
+  assert.equal(harness.state.url, APP_URL);
+  assert.equal(await harness.adapter.desktopNotice(), null, '真实窗口已带本次地址起来，不能判成还要重启');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(kills(), 1, '只重开一次，别被别名 PID 骗着一直重开');
+  assert.equal(harness.state.running, true);
+});
+
+test('Windows tasklist 探测失败按状态未知，不提示重启也不自动重开', async (t) => {
+  const harness = createDesktopHarness(t, {
+    platform: 'win32',
+    running: true,
+    url: 'ws://127.0.0.1:9999',
+    autoReconnect: () => true,
+    autoReconnectIntervalMs: 10,
+    tasklistFails: true,
+  });
+  await connectPeer(harness.peer, harness.backend);
+  assert.equal(await harness.adapter.desktopNotice(), null);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(harness.execCalls.filter((call) => call.command === 'taskkill').length, 0);
+  assert.equal(harness.spawnCalls.length, 0);
 });

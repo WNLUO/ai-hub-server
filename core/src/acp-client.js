@@ -1,5 +1,7 @@
 'use strict';
 
+// 适配器的观察期限只结束调用者的等待，实际占用与 idle 仍跟厂商生命周期。
+// 2026-12-29：派单定向停止只交给握有原投递执行句柄的适配器，通用 ACP 只支持按会话取消。
 // 2026-12-13：connect 接受可选 createProcess，用于把非 ACP 厂商 CLI 的适配器（假子进程）
 // 接到同一条 JsonRpcPeer 链路上；不传时仍走原来的 spawn，协议客户端一行不改。
 // 2026-12-13：ACP 薄客户端接入统一 AgentRuntime。initialize 回包结构化保存，
@@ -19,6 +21,7 @@
 // capabilities.session.archive 走同一套能力闸；未声明时抛错，由上层退回只写本地登记。
 // 2026-12-27：未连接时的错误补上 code=agent-not-connected，界面与手机据此区分「Agent 没启动」和别的故障。
 // 2026-12-27：补 project/list|create|update|delete|move，Codex 桌面端的工作区就是它自己的项目清单。
+// 2026-12-29：项目清单翻到末页并校验身份后才替换缓存，断线或坏页保留上次结果。
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
@@ -27,6 +30,7 @@ const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { JsonRpcPeer } = require('./jsonrpc.js');
 const { disposeV2EventState } = require('./acp-v2-events.js');
+const { projectsFromSessionPage, readProjectPages } = require('./desktop-project-list.js');
 
 const CLIENT_INFO = { name: 'dsh-desktop', version: '0.1.0' };
 
@@ -868,8 +872,9 @@ class AcpClient extends EventEmitter {
           modes: result.modes ?? null,
         };
       }
-      if (isObject(result) && Array.isArray(result.projects)) {
-        this.#catalogProjects = result.projects
+      const projects = this.can('project/list') ? projectsFromSessionPage(result, Boolean(params?.cursor)) : result?.projects;
+      if (Array.isArray(projects)) {
+        this.#catalogProjects = projects
           .filter((project) => isObject(project))
           .map((project) => ({
             ...project,
@@ -893,16 +898,10 @@ class AcpClient extends EventEmitter {
    */
   async listProjects() {
     if (!this.can('project/list')) return null;
-    const result = await this.#request('project/list', {});
-    const rows = Array.isArray(result)
-      ? result
-      : (isObject(result) && Array.isArray(result.projects) ? result.projects : []);
-    this.#catalogProjects = rows
-      .filter((project) => isObject(project))
-      .map((project) => ({
-        ...project,
-        paths: Array.isArray(project.paths) ? [...project.paths] : [],
-      }));
+    this.#catalogProjects = await readProjectPages(
+      cursor => this.#request('project/list', cursor ? { cursor } : {}),
+      page => Array.isArray(page) ? page : page?.projects,
+    );
     return this.projects();
   }
 
@@ -983,15 +982,22 @@ class AcpClient extends EventEmitter {
       return Promise.reject(error);
     }
     const ack = this.#request('session/prompt', params, { timeoutMs: 0 });
+    const observationMs = this.child?.promptObservationTimeoutMs;
     return (async () => {
       try {
         const result = await ack;
         waiter.messageId = result?.messageId ?? null;
-        return await waiter.promise;
       } catch (error) {
         this.#discardTurn(id, waiter);
         throw error;
       }
+      if (!(Number.isFinite(observationMs) && observationMs > 0)) return waiter.promise;
+      // 已收到本发的插入回执。等不到结束帧也保留 busy 和订阅，迟到的 idle 才能释放这轮。
+      const timer = setTimeout(() => {
+        waiter.reject(Object.assign(new Error('等待原轮结束超时，仍在核对'), { code: 'prompt-observation-timeout' }));
+      }, observationMs);
+      timer.unref?.();
+      try { return await waiter.promise; } finally { clearTimeout(timer); }
     })();
   }
 
@@ -1002,6 +1008,12 @@ class AcpClient extends EventEmitter {
 
   cancel(sessionId) {
     return this.#notify('session/cancel', { sessionId });
+  }
+
+  /** 同步进入当前适配器；普通 stdio Agent 没有按投递停止的能力。 */
+  cancelPromptIfCurrent(sessionId, requestId) {
+    if (!this.connected || !requestId || typeof this.child?.cancelPromptIfCurrent !== 'function') return false;
+    return this.child.cancelPromptIfCurrent(sessionId, requestId);
   }
 
   #assertV2(feature) {

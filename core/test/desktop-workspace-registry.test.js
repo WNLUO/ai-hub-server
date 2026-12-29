@@ -1,5 +1,6 @@
 'use strict';
 
+// 归档来源随本机旧编号落盘；两家 Agent 的同号记录各自撤销。
 // 2026-12-23：用途——桌面端工作区登记守卫，覆盖原子原地更新与顺序/会话归属落盘。
 // 2026-12-16：补目录名末尾带空格的登记读回用例。
 // 2026-12-12：桌面端工作区登记的单测，只用临时目录，t.after 只删自己建的目录。
@@ -11,6 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createWorkspaceRegistry } = require('../src/desktop-workspace-registry.js');
+const { createWorkspaceBridge } = require('../src/workspace-bridge.js');
 
 function tempDir(t, label) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-workspace-${label}-`));
@@ -132,6 +134,33 @@ test('归档/置顶参与 revision，不混进 items，且落盘后仍在', (t) 
   const reopened = createWorkspaceRegistry({ configPath });
   assert.deepEqual(reopened.archivedSessionIds(), ['s1']);
   assert.deepEqual(reopened.pinnedSessionIds(), []);
+});
+
+test('同一份桌面登记重开后，归档与撤销只对实际 Agent 生效', (t) => {
+  const configPath = path.join(tempDir(t, 'archive-owners'), 'workspaces.json');
+  let source = 'desktop:a';
+  const open = () => {
+    const registry = createWorkspaceRegistry({ configPath });
+    const bridge = createWorkspaceBridge({ registry, archiveSource: () => source });
+    return { registry, bridge };
+  };
+  let { registry, bridge } = open();
+  // 旧档只有共享编号，不能在重开时认作任何 Agent 的回执。
+  registry.archiveSession('unknown');
+  assert.equal(bridge.archiveSession({ sessionId: 'same' }).result.ok, true);
+  ({ registry, bridge } = open());
+  assert.deepEqual(registry.archivedSessionIdsFor('desktop:a'), ['same']);
+  assert.deepEqual(registry.archivedSessionIdsFor('desktop:b'), []);
+  source = 'desktop:b';
+  bridge.archiveSession({ sessionId: 'same' });
+  bridge.unarchiveSession({ sessionId: 'same' });
+  ({ registry, bridge } = open());
+  assert.deepEqual(registry.archivedSessionIds(), ['unknown', 'same']);
+  assert.deepEqual(registry.archivedSessionIdsFor('desktop:a'), ['same']);
+  assert.deepEqual(registry.archivedSessionIdsFor('desktop:b'), []);
+  source = 'desktop:a';
+  bridge.unarchiveSession({ sessionId: 'same' });
+  assert.deepEqual(open().registry.archivedSessionIds(), ['unknown']);
 });
 
 test('注销后 roots 不再包含该路径，另一个实例也同步', (t) => {

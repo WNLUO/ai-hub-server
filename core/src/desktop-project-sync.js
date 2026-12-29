@@ -1,10 +1,12 @@
 'use strict';
 
+// 2026-12-29：首次项目读与补删后的复读均校验完整性，断线时保留登记和待补删记录。
 // 2026-12-27：桌面工作区与 Codex 桌面端项目清单的双向同步。
 // 之前只把 ACP 报上来的项目根追加登记，Codex 里删掉/改名/换顺序后 App 一直留着旧列表；
 // 现在读清单以项目为准对齐本地登记，手机侧新增/改名/删除/排序也先落到 Codex 项目。
 
 const path = require('node:path');
+const { isCompleteProjectList } = require('./desktop-project-list.js');
 
 const PROJECT_LIST_TIMEOUT_MS = 5000;
 const PROJECT_DELETE_TIMEOUT_MS = 3500;
@@ -47,11 +49,10 @@ function createProjectSync({ acp, registry } = {}) {
     && typeof acp.listProjects === 'function');
 
   const list = async () => {
-    if (!supported()) return null;
+    if (!supported()) throw new Error('项目清单暂不可读');
     const rows = await withDeadline(acp.listProjects(), PROJECT_LIST_TIMEOUT_MS);
-    return (Array.isArray(rows) ? rows : [])
-      .map(normalizeProject)
-      .filter(Boolean);
+    if (!supported() || !isCompleteProjectList(rows)) throw new Error('项目清单不完整');
+    return rows.map(normalizeProject);
   };
 
   const find = (projects, target) => {

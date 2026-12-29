@@ -1,6 +1,7 @@
 // 2026-12-26：版本与更新卡：核心/外壳版本与立即检查更新；去掉上次检查信息和稳定版/测试版渠道概念。
 // 2026-12-26：核心状态读不到时把错误和重试摆出来，不再只显示一个破折号。
-import { useState } from 'react';
+// 2026-12-29：检查中显示当前阶段与已等待秒数；后台正在检查时手点复用同一轮结果，不再被挡回去。
+import { useEffect, useState } from 'react';
 import { Button } from '@appica/ui-react/button';
 import { useToastManager } from '@appica/ui-react/toast';
 import { useDesktopStatus } from '../hooks/useDesktopStatus';
@@ -32,16 +33,30 @@ export function VersionCard() {
   const auto = update.auto.data;
   const lastError = auto?.lastError || '';
   const running = auto?.running === true;
+  const stage = auto?.stage || '';
+  const startedAt = auto?.startedAt || 0;
+  const busy = checking || running;
+  const [elapsed, setElapsed] = useState(0);
+
+  useEffect(() => {
+    if (!busy) { setElapsed(0); return; }
+    const tick = () => setElapsed(startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0);
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy, startedAt]);
+
+  useEffect(() => {
+    if (!busy) return;
+    const timer = window.setInterval(() => { void update.auto.refresh(); }, 2000);
+    return () => window.clearInterval(timer);
+  }, [busy, update.auto.refresh]);
 
   async function checkNow() {
     if (checking) return;
-    // 后台自动检查可能持续几分钟；这时手点一下不能装作没反应，也不能一直把按钮禁死。
-    if (running) {
-      toast.add({ title: '后台正在检查更新', description: '等它结束再试一次' });
-      return;
-    }
     setChecking(true);
     try {
+      // 后台检查正在跑时后端直接复用那一轮，不会重复请求也不会报「没有可更新的服务」。
       const result = await update.check();
       if (result.upToDate === true) {
         toast.add({ title: '已是最新', description: '当前使用的就是最新版本' });
@@ -96,7 +111,12 @@ export function VersionCard() {
             </div>
           ) : null}
           {lastError ? <p className="text-xs text-error">上次检查失败：{lastError}</p> : null}
-          {running ? <p className="text-xs text-muted-foreground">后台正在检查更新…</p> : null}
+          {busy ? (
+            <p className="text-xs text-muted-foreground">
+              {stage || '正在检查更新'}（已用 {elapsed} 秒）
+              {running && !checking ? ' · 后台自动检查中' : ''}
+            </p>
+          ) : null}
           {update.auto.error ? (
             <div className="flex flex-wrap items-center gap-2 text-xs text-error">
               <span className="min-w-0">读取更新状态失败：{update.auto.error}</span>

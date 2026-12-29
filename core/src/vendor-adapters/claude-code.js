@@ -1,5 +1,8 @@
 'use strict';
 
+// 2026-12-29：项目存储根暂失不能证明磁盘会话为空，首次落盘前的本机新建行只能作部分清单。
+// 2026-12-29：派单停止核对投递号后只结束该次 Claude Code 子进程。
+// 2026-12-29：清单枚举所有会话身份，仅近期行补读元数据；枚举失败时不报告删除。
 // 2026-12-13：非 ACP 厂商 CLI 适配器。Claude Code 的 headless stream-json 是逐行 JSON 事件，
 // 这里归一成 AcpClient/JsonRpcPeer 已在消费的 session/update 与 JSON-RPC 回包；对外伪装成
 // stdio 子进程，调用方只需替换 spawn 工厂，不必改协议客户端。厂商 stderr 原文可能带凭据，
@@ -127,6 +130,7 @@ function createClaudeCodeAdapter({
   const turns = new Map();
   const metaCache = new Map();
   const replayed = new Set();
+  let projectsRootSeen = false;
   // 模型目录：宿主只声明它是「可选的模型项」，具体能选哪些由渠道决定。这里只摆当前
   // 配置的那个模型（我���通过 ANTHROPIC_MODEL 指定，Claude CLI 也认 --model）。
   const configuredModel = text(process.env.ANTHROPIC_MODEL) || 'default';
@@ -169,42 +173,35 @@ function createClaudeCodeAdapter({
   }
 
   /** 盘上的 Claude 会话：适配器本身无状态，重启后内存表是空的，列表得从 ~/.claude 里读。 */
-  function diskSessions(limit = 100) {
-    try {
-      const base = path.join(homeDir, '.claude', 'projects');
-      const rows = [];
-      for (const dirName of fsys.readdirSync(base)) {
-        const full = path.join(base, dirName);
-        let dirStat;
-        try {
-          dirStat = fsys.statSync(full);
-        } catch { continue; }
-        if (dirStat.isDirectory && !dirStat.isDirectory()) continue;
-        let files = [];
-        try { files = fsys.readdirSync(full); } catch { continue; }
-        for (const fileName of files) {
-          if (typeof fileName !== 'string' || !fileName.endsWith('.jsonl')) continue;
-          const sessionId = fileName.slice(0, -'.jsonl'.length);
-          if (!UUID_PATTERN.test(sessionId)) continue;
-          const file = path.join(full, fileName);
-          let mtime = 0;
-          let size = 0;
-          try {
-            const stat = fsys.statSync(file);
-            mtime = stat.mtimeMs;
-            size = Number(stat.size) || 0;
-          } catch { continue; }
-          rows.push({ sessionId, title: '', cwd: '', mtime, file, size });
-        }
-      }
-      rows.sort((a, b) => b.mtime - a.mtime);
-      return rows.slice(0, limit).map((row) => {
-        const meta = metaOf(row.file, row.size, row.mtime);
-        return { sessionId: row.sessionId, title: meta.title, cwd: meta.cwd, mtime: row.mtime };
-      });
-    } catch {
-      return [];
+  function diskSessions() {
+    const base = path.join(homeDir, '.claude', 'projects');
+    let dirs;
+    try { dirs = fsys.readdirSync(base); } catch (error) {
+      // 首次发消息前 CLI 可能尚未创建 projects。只把本机刚建的行交给调用方作部分清单。
+      if (error.code === 'ENOENT' && !projectsRootSeen && [...sessions.values()].some(session => session.awaitingList)) return null;
+      throw error;
     }
+    projectsRootSeen = true;
+    const rows = [];
+    for (const dirName of dirs) {
+      const dir = path.join(base, dirName);
+      const dirStat = fsys.statSync(dir);
+      if (dirStat.isDirectory && !dirStat.isDirectory()) continue;
+      for (const name of fsys.readdirSync(dir)) {
+        if (typeof name !== 'string' || !name.endsWith('.jsonl')) continue;
+        const sessionId = name.slice(0, -'.jsonl'.length);
+        if (!UUID_PATTERN.test(sessionId)) continue;
+        const file = path.join(dir, name);
+        const stat = fsys.statSync(file);
+        rows.push({ sessionId, file, mtime: stat.mtimeMs, size: Number(stat.size) || 0 });
+      }
+    }
+    rows.sort((a, b) => b.mtime - a.mtime);
+    return rows.map((row, index) => {
+      // 沿用每次最多读 100 个日志头的预算。旧行仍报身份，曾经读过的标题/目录取已有缓存。
+      const meta = index < 100 ? metaOf(row.file, row.size, row.mtime) : metaCache.get(row.file);
+      return { sessionId: row.sessionId, title: meta?.title || '', cwd: meta?.cwd || '' };
+    });
   }
 
   function sessionFileOnDisk(sessionId) {
@@ -263,17 +260,17 @@ function createClaudeCodeAdapter({
   function listSessions() {
     const seen = new Set();
     const out = [];
-    for (const row of diskSessions()) {
+    const disk = diskSessions();
+    for (const row of disk || []) {
       if (seen.has(row.sessionId)) continue;
       seen.add(row.sessionId);
       out.push({ sessionId: row.sessionId, title: row.title, cwd: row.cwd });
     }
-    for (const sessionId of sessions.keys()) {
-      if (seen.has(sessionId)) continue;
-      seen.add(sessionId);
-      out.push({ sessionId, title: '', cwd: workdir });
+    for (const [sessionId, session] of sessions) {
+      if (seen.has(sessionId)) session.awaitingList = false;
+      else if (session.awaitingList) out.push({ sessionId, title: '', cwd: workdir });
     }
-    return out;
+    return disk ? { sessions: out } : { sessions: out, partial: true };
   }
 
   function configOptionsFor(model) {
@@ -321,7 +318,7 @@ function createClaudeCodeAdapter({
   }
 
   function onVendorEvent(event, turn) {
-    if (!isObject(event)) return;
+    if (turn.settled || !isObject(event)) return;
     if (event.type === 'system' && event.subtype === 'init') {
       const version = text(event.claude_code_version || event.version);
       if (version && !versionAtLeast(version, MIN_CLAUDE_CODE_VERSION)) finish(turn, 'error');
@@ -449,6 +446,7 @@ function createClaudeCodeAdapter({
     }
     turn.vendor = vendor;
     const touch = () => {
+      if (turn.settled) return;
       if (turn.idleTimer) clearTimeout(turn.idleTimer);
       if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
         turn.idleTimer = setTimeout(() => finish(turn, 'error'), idleTimeoutMs);
@@ -474,7 +472,10 @@ function createClaudeCodeAdapter({
     });
     // 厂商 stderr 可能含 token/OAuth 文本：不读、不转发、不进诊断附件。
     vendor.on('error', () => finish(turn, 'error'));
-    vendor.on('close', (code) => finish(turn, code === 0 ? undefined : 'error'));
+    vendor.on('close', (code, signal) => {
+      if (turn.stopRequested && signal === 'SIGTERM') finish(turn, 'cancelled');
+      else finish(turn, code === 0 ? undefined : 'error');
+    });
   }
 
   function handlePrompt(message, respond) {
@@ -503,6 +504,7 @@ function createClaudeCodeAdapter({
     if (!sessions.has(sessionId)) sessions.set(sessionId, { created: false, model: configuredModel });
     const turn = {
       sessionId,
+      requestId: message.params.idempotencyKey,
       reply: respond,
       settled: false,
       emittedText: false,
@@ -510,6 +512,7 @@ function createClaudeCodeAdapter({
       currentMessageId: '',
       messageSeq: 0,
       stopReason: null,
+      stopRequested: false,
       vendor: null,
       idleTimer: null,
     };
@@ -554,7 +557,7 @@ function createClaudeCodeAdapter({
       }
       case 'session/new': {
         const sessionId = randomUUID();
-        sessions.set(sessionId, { created: true, model: configuredModel });
+        sessions.set(sessionId, { created: true, awaitingList: true, model: configuredModel });
         respond({ sessionId, configOptions: configOptionsFor(configuredModel) });
         return;
       }
@@ -577,7 +580,9 @@ function createClaudeCodeAdapter({
         return;
       }
       case 'session/list': {
-        respond({ sessions: listSessions() });
+        try { respond(listSessions()); } catch {
+          respond(null, { code: -32603, message: '暂时无法读取完整的 Claude Code 会话清单' });
+        }
         return;
       }
       case 'session/load':
@@ -638,6 +643,21 @@ function createClaudeCodeAdapter({
     return true;
   };
   child.close = child.kill;
+  child.cancelPromptIfCurrent = (sessionId, requestId) => {
+    const turn = turns.get(sessionId);
+    if (!requestId || turn?.requestId !== requestId || typeof turn.vendor?.kill !== 'function') return false;
+    if (turn.stopRequested) return true;
+    // kill 成功仅表示发出了信号。由这个进程自己的 close/result 确认结果。
+    turn.stopRequested = true;
+    try {
+      if (turn.vendor.kill() === true) return true;
+    } catch (error) {
+      turn.stopRequested = false;
+      throw error;
+    }
+    turn.stopRequested = false;
+    return false;
+  };
 
   return child;
 }

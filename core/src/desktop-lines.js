@@ -2,6 +2,7 @@
  * 2026-12-23：桌面端共用的下载线路清单读取与验签。
  * 与手机 App 的线路清单同一份签名文件、同一把公钥；多线路只多在这里派生基址，
  * 不把签名和下载地址绑死，外壳与核心各自按清单顺序回退。
+ * 2026-12-29：清单源本就并发，超时收紧到 4 秒，避免一条慢源拖住整个更新检查。
  */
 'use strict';
 
@@ -16,7 +17,7 @@ const LINES_SOURCES = Object.freeze([
   'https://ai-hub-app-download-us-1.uxu.me/lines.json',
   'https://ai-hub-app-download-jp-1.uxu.me/lines.json',
 ]);
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 4000;
 const SPKI_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAePLlleE3RPPbOUqjDj6627h/60ezWyLZsK3K3cT1JQ=\n-----END PUBLIC KEY-----\n';
 
 function canonical(raw) {

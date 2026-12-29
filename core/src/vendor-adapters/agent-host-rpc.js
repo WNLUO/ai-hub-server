@@ -1,5 +1,7 @@
 'use strict';
 
+// SendMessage 已写出时保留原 HTTP/2 流，等待超时或断流只表示回执未确认。
+// 2026-12-29：会话清单和定向停止只接受完整的成功回包，保留 protobuf 的合法空对象。
 // 2026-12-24：Cursor / Grok Build 本机共享守护进程的 ConnectRPC 客户端。
 // 守护进程监听 unix 套接字，走 h2c（明文 HTTP/2）上的 Connect 协议：
 // 普通调用是 application/json 的单次 POST，流式调用是 application/connect+json 的
@@ -46,9 +48,16 @@ function createFrameDecoder(onEvent, { onEnd } = {}) {
   };
 }
 
-function parseResult(raw, status) {
+function parseResult(raw, status, method) {
   let data = null;
   try { data = raw ? JSON.parse(raw) : null; } catch { /* 非 JSON 响应下面按错误报 */ }
+  if (method === 'SendMessage') {
+    // 网关超时和装载失败没有说明厂商拒绝本发，不能借它们给本地用户事件补失败结局。
+    if (status === 408 || status >= 500 || data?.code === 'deadline_exceeded' || data?.code === 'unavailable') {
+      throw Object.assign(new Error('Agent Host 投递结果暂不可读'), { code: 'prompt-receipt-unknown' });
+    }
+    if (data?.ok === false || data?.accepted === false) throw new Error(data.message || 'Agent Host 未接受投递');
+  }
   if (data && typeof data === 'object' && typeof data.code === 'string' && typeof data.message === 'string') {
     const error = new Error(data.message);
     error.code = data.code;
@@ -58,6 +67,17 @@ function parseResult(raw, status) {
     const error = new Error(data?.message || `Agent Host 调用失败（HTTP ${status}）`);
     error.code = `http_${status}`;
     throw error;
+  }
+  if (method === 'SendMessage' && (status !== 200 || !data || typeof data !== 'object' || Array.isArray(data))) {
+    throw Object.assign(new Error('Agent Host 投递回执不完整'), { code: 'prompt-receipt-unknown' });
+  }
+  if (method === 'ListSessions' || method === 'InterruptTurn') {
+    if (status !== 200 || !data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error(method === 'ListSessions' ? 'Agent Host 会话清单响应不完整' : 'Agent Host 停止响应不完整');
+    }
+    if (method === 'InterruptTurn' && (data.accepted === false || data.ok === false)) {
+      throw new Error('Agent Host 未接受本轮停止请求');
+    }
   }
   return data || {};
 }
@@ -108,7 +128,7 @@ function createAgentHostRpc({
     };
   }
 
-  function call(method, params = {}) {
+  function call(method, params = {}, onReceiptPending) {
     return new Promise((resolve, reject) => {
       let current;
       try { current = open(); } catch (error) { reject(error); return; }
@@ -117,6 +137,7 @@ function createAgentHostRpc({
       const chunks = [];
       let status = 0;
       let settled = false;
+      let written = false;
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
@@ -124,6 +145,10 @@ function createAgentHostRpc({
         fn(value);
       };
       const timer = setTimeout(() => {
+        if (onReceiptPending && written) {
+          onReceiptPending();
+          return;
+        }
         try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { /* 已经结束 */ }
         const error = new Error(`Agent Host ${method} 超时`);
         error.code = 'timeout';
@@ -132,15 +157,24 @@ function createAgentHostRpc({
       if (typeof timer.unref === 'function') timer.unref();
       req.on('response', (h) => { status = Number(h[':status'] || 0); });
       req.on('data', (chunk) => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
-      req.on('error', (error) => finish(reject, error));
+      const lost = (error) => {
+        if (written && onReceiptPending) {
+          finish(reject, Object.assign(new Error('Agent Host 投递回执未收到'), { code: 'prompt-receipt-unknown' }));
+        } else finish(reject, error);
+      };
+      req.on('error', lost);
+      if (onReceiptPending) req.on('close', () => lost(new Error('Agent Host 请求已关闭')));
       req.on('end', () => {
         try {
-          finish(resolve, parseResult(Buffer.concat(chunks).toString('utf8'), status));
+          finish(resolve, parseResult(Buffer.concat(chunks).toString('utf8'), status, method));
         } catch (error) {
           finish(reject, error);
         }
       });
-      try { req.end(JSON.stringify(params)); } catch (error) { finish(reject, error); }
+      try {
+        req.end(JSON.stringify(params));
+        written = true;
+      } catch (error) { finish(reject, error); }
     });
   }
 

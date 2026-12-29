@@ -1,5 +1,11 @@
 'use strict';
 
+// turn/start 写出后保留同一个 RPC，回执迟到时仍按它给出的厂商轮号归账。
+// 共享连接中断后只读原厂商轮号，原进程退出或该轮明确结束才写入执行结局。
+// 普通派单也从原 turn/start 回执认领结束；提前到达的厂商通知等到回执后再归轮。
+// 2026-12-29：派单停止只用本次 turn/start 回执的真实轮号，迟到的旧轮结束不关闭新轮。
+// 2026-12-29：项目清单读完全部游标才给工作区对账，项目读取失败仍可返回独立的线程清单。
+// 2026-12-29：移动清单须读完正常和归档两册，已被宿主列过的线程缺席时不再拿缓存补回。
 // 2026-12-15：Codex 桌面端适配器。桌面端本身没有 ACP：它启动后连一个共享的 Codex app-server
 // （由本适配器负责启动），自己的会话也落在那个服务里。这里对外伪装成 ACP v2 stdio Agent，
 // 把 session/* 翻成 thread/* / turn/*；同一套共享服务让 App 和桌面窗口看到同一批会话。
@@ -26,6 +32,9 @@
 // 2026-12-28：审计修「已接上」误判：验服务实测可用、只接管带本方标记的服务、遍历全部主进程、共享服务 detached 保活。
 // 2026-12-28：会话冲突只在实测到「另一边占着会话」错误时提示；本方占用提供手动释放入口，不误报。
 // 2026-12-28：未打开的提示降为中性提醒（info）并缩短正文：不影响远程，只是想在桌面上也看时可点开。
+// 2026-12-30：修 Windows 反复自动重开——应用执行别名只是中转启动器，它的 PID 会立刻退出，
+// 不能再当真实窗口进程号；改按 tasklist 里的真实 ChatGPT.exe PID 认，探测失败按未知不动窗口，
+// 自动重开在每次确认接上后最多一次，接不上就收手。
 
 const { EventEmitter } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
@@ -36,6 +45,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn: defaultSpawn, execFile: defaultExecFile } = require('node:child_process');
 const { detectCodexDesktop, prepareCodexDesktopCli } = require('../codex-desktop-install.js');
+const { readProjectPages } = require('../desktop-project-list.js');
 const { wrapShellCommand } = require('../windows-shell.js');
 
 const NAME = 'codex-desktop-vendor-adapter';
@@ -48,7 +58,7 @@ const APPROVAL_OPTIONS = Object.freeze([
 ]);
 const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000;
-const AUTO_RECONNECT_MAX_ATTEMPTS = 3;
+const MAX_RECONNECT_ATTEMPTS = 3;
 const AUTO_RECONNECT_COOLDOWN_MS = 30 * 1000;
 const DEFAULT_AUTO_RECONNECT_INTERVAL_MS = 5000;
 const MAX_FILE_CHANGE_CACHE = 200;
@@ -627,35 +637,49 @@ async function macAppUsesUrl(execFile, pattern, url) {
   }
 }
 
-/** Windows 用 tasklist 判断桌面端在不在跑：过滤器无匹配时输出的是提示行，不是进程名。 */
-function windowsProcessRunning(execFileFn, appPath) {
+/**
+ * Windows 用 tasklist 读真实桌面进程（ChatGPT.exe）的 PID 列表。
+ * 失败/超时返回 null 表示状态未知，明确没有匹配才返回空数组——
+ * 绝不能把「读不到」当成「没在跑」，否则一次探测抖动就会误判成要重开窗口。
+ */
+function windowsProcessPids(execFileFn, appPath) {
   // Windows 路径在 macOS 测试里也按两种分隔符取末段，不能只依赖 path.basename。
   const exe = String(appPath || '').split(/[\\/]/).filter(Boolean).pop() || '';
-  if (!exe) return Promise.resolve(false);
+  if (!exe) return Promise.resolve(null);
   return new Promise((resolve) => {
     try {
-      execFileFn('tasklist', ['/FI', `IMAGENAME eq ${exe}`, '/NH'], { timeout: 2000, windowsHide: true }, (error, stdout) => {
-        resolve(!error && String(stdout || '').toLowerCase().includes(exe.toLowerCase()));
+      execFileFn('tasklist', ['/FI', `IMAGENAME eq ${exe}`, '/NH', '/FO', 'CSV'], { timeout: 5000, windowsHide: true }, (error, stdout) => {
+        if (error) return resolve(null);
+        const pids = [];
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          const match = /^\s*"[^"]*","(\d+)"/.exec(line);
+          if (match) pids.push(Number(match[1]));
+        }
+        resolve(pids);
       });
     } catch {
-      resolve(false);
+      resolve(null);
     }
   });
 }
 
-/** Windows 上确认我们带地址拉起的那个进程还在，没被用户换成别的实例。 */
-function windowsPidRunning(execFileFn, pid) {
-  const value = Number(pid);
-  if (!Number.isFinite(value) || value <= 0) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    try {
-      execFileFn('tasklist', ['/FI', `PID eq ${value}`, '/NH'], { timeout: 2000, windowsHide: true }, (error, stdout) => {
-        resolve(!error && String(stdout || '').includes(String(value)));
-      });
-    } catch {
-      resolve(false);
-    }
-  });
+/** 我们带地址拉起的进程还在不在：任一 PID 仍在真实进程表里就算还在，单个辅助进程退出不算被换掉。 */
+function windowsManagedRunning(currentPids, managed) {
+  const expected = managed && Array.isArray(managed.pids) ? managed.pids
+    : (managed && Number(managed.pid) > 0 ? [Number(managed.pid)] : []);
+  return expected.some((pid) => currentPids.includes(pid));
+}
+
+/** 应用执行别名只是中转启动器、会立刻退出；要等真正的 ChatGPT.exe 起来再记它的 PID。 */
+async function waitForWindowsDesktopPids(execFileFn, appPath, timeoutMs) {
+  const deadline = Date.now() + Math.max(timeoutMs, 1000);
+  while (Date.now() < deadline) {
+    const pids = await windowsProcessPids(execFileFn, appPath);
+    if (pids === null) return null;
+    if (pids.length) return pids;
+    await sleep(250);
+  }
+  return [];
 }
 
 async function defaultLaunchDesktop({ appPath, launchPath, url, platform, env, mode = 'restart' }, { spawn, execFile, desktopWaitMs = 800 } = {}) {
@@ -693,11 +717,19 @@ async function defaultLaunchDesktop({ appPath, launchPath, url, platform, env, m
     const image = String(appPath || '').split(/[\\/]/).filter(Boolean).pop() || '';
     const target = text(launchPath) || appPath;
     if (restart) {
+      // 连进程表都读不到时先别动手，免得杀了旧窗口却没把握拉起新的。
+      if (await windowsProcessPids(execFile, appPath) === null) return null;
       await execFileQuiet(execFile, 'taskkill', ['/IM', image, '/T', '/F'], { timeout: 5000 });
       const deadline = Date.now() + 6000;
-      while (Date.now() < deadline && (await windowsProcessRunning(execFile, appPath))) await sleep(250);
-    } else if (await windowsProcessRunning(execFile, appPath)) {
-      return;
+      let live = await windowsProcessPids(execFile, appPath);
+      while (Date.now() < deadline && live !== null && live.length) {
+        await sleep(250);
+        live = await windowsProcessPids(execFile, appPath);
+      }
+      if (live === null || live.length) return null;
+    } else {
+      const live = await windowsProcessPids(execFile, appPath);
+      if (live === null || live.length) return null;
     }
     let child;
     try {
@@ -710,8 +742,8 @@ async function defaultLaunchDesktop({ appPath, launchPath, url, platform, env, m
       throw new Error(`启动 Codex 桌面端失败: ${error.message}`);
     }
     if (child && typeof child.unref === 'function') child.unref();
-    await sleep(desktopWaitMs);
-    return child && child.pid ? child.pid : null;
+    const pids = await waitForWindowsDesktopPids(execFile, appPath, Math.max(desktopWaitMs, 6000));
+    return pids && pids.length ? { pids } : null;
   }
   throw new Error('Codex 桌面端目前只支持 macOS 和 Windows');
 }
@@ -726,6 +758,7 @@ function createCodexDesktopBackend({
   WebSocketImpl = globalThis.WebSocket,
   getPort = () => findFreePort(),
   startupTimeoutMs = 20000,
+  requestTimeoutMs = 60000,
   logger = null,
   /** 测试注入：判断端口能不能用、查占用者；默认走本机探测。 */
   isPortFree = null,
@@ -820,6 +853,7 @@ function createCodexDesktopBackend({
       if (entry.timer) clearTimeout(entry.timer);
       if (message.error) {
         const error = new Error(text(message.error.message) || 'Codex 服务请求失败');
+        error.vendorRejected = true;
         if (message.error.code !== undefined) error.code = message.error.code;
         entry.reject(error);
       } else {
@@ -849,16 +883,20 @@ function createCodexDesktopBackend({
     emitter.emit('notification', { method: message.method, params: message.params });
   }
 
-  function request(method, params, timeoutMs = 60000) {
+  function request(method, params, timeoutMs = requestTimeoutMs, onReceiptPending) {
     return new Promise((resolve, reject) => {
-      if (!socket) {
-        reject(new Error('Codex 服务未连接'));
+      if (!socket || (typeof socket.readyState === 'number' && socket.readyState !== 1)) {
+        reject(Object.assign(new Error('Codex 服务未连接'), { requestNotWritten: true }));
         return;
       }
       const id = nextId++;
       const entry = { resolve, reject, timer: null };
       if (timeoutMs > 0) {
         entry.timer = setTimeout(() => {
+          if (onReceiptPending) {
+            onReceiptPending();
+            return;
+          }
           pending.delete(String(id));
           reject(new Error(`${method} 超时`));
         }, timeoutMs);
@@ -870,9 +908,9 @@ function createCodexDesktopBackend({
       } catch (error) {
         pending.delete(String(id));
         if (entry.timer) clearTimeout(entry.timer);
-        reject(error);
-        }
-      });
+        reject(Object.assign(error, { requestNotWritten: true }));
+      }
+    });
   }
 
   async function waitPort(port, timeoutMs) {
@@ -902,7 +940,7 @@ function createCodexDesktopBackend({
     const onClose = () => {
       if (closed) return;
       connected = false;
-      emitter.emit('exit', { code: null, signal: null });
+      emitter.emit('exit', { source: 'socket', code: null, signal: null });
     };
     if (typeof target.addEventListener === 'function') target.addEventListener('close', onClose);
     else if (typeof target.on === 'function') target.on('close', onClose);
@@ -1003,7 +1041,7 @@ function createCodexDesktopBackend({
             entry.reject(new Error('Codex 服务已退出'));
           }
           pending.clear();
-          emitter.emit('exit', { code, signal });
+          emitter.emit('exit', { source: 'process', code, signal });
         });
       }
       await waitPort(port, startupTimeoutMs);
@@ -1173,6 +1211,8 @@ function createCodexDesktopAdapter({
   desktopWaitMs = 800,
   /** 手机没回审批时的兜底时限；与交互请求一致，默认 5 分钟。 */
   approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
+  /** 断线后原轮仍在跑或暂时查不到时的只读复核间隔。 */
+  turnRecoveryIntervalMs = 5000,
   /** true = 独立会话（Codex CLI）：只起自己的 app-server，不碰桌面窗口。 */
   standalone = false,
   /** true / 返回布尔值的 getter：手动打开 Codex 时自动带本次地址重开；未给就不轮询。 */
@@ -1191,6 +1231,9 @@ function createCodexDesktopAdapter({
   /** 只有本方 thread/resume 真的被另一边挡住时才置真；单纯加载会话不算冲突。 */
   let sessionBlockedByOther = false;
   const prompts = new Map();
+  // 留到下一次 started：同一轮迟到的正文可以补上，外轮的正文和重复的结束不能冒领。
+  const vendorTurns = new Map();
+  const targetedSessions = new Set();
   const pendingAcp = new Map();
   const pendingCodexApprovals = new Map();
   const pendingCodexInteractions = new Map();
@@ -1212,9 +1255,8 @@ function createCodexDesktopAdapter({
   let reconnectAttempts = 0;
   let autoReconnectTimer = null;
   let autoReconnectBusy = false;
-  let autoReconnectAttempts = 0;
+  let autoReconnectArmed = true;
   let autoReconnectNextAt = 0;
-  const MAX_RECONNECT_ATTEMPTS = 3;
   const probeServer = serverProbe || ((url) => probeAppServer(url, WebSocketImpl));
   const approvalTimeout = Number.isFinite(Number(approvalTimeoutMs)) && Number(approvalTimeoutMs) > 0
     ? Math.min(Number(approvalTimeoutMs), DEFAULT_APPROVAL_TIMEOUT_MS)
@@ -1370,13 +1412,14 @@ function createCodexDesktopAdapter({
 
   function scheduleReconnect() {
     if (closed || reconnectTimer) return;
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    const recovering = [...prompts.values()].some(prompt => prompt.recovering && prompt.confirmedTurnId);
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS && !recovering) {
       if (logger && typeof logger.warn === 'function') {
         logger.warn('Codex 服务多次重连失败，等下一次请求再试');
       }
       return;
     }
-    const delay = Math.min(15000, 500 * (2 ** reconnectAttempts));
+    const delay = Math.min(15000, 500 * (2 ** Math.min(5, reconnectAttempts)));
     reconnectAttempts += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -1451,8 +1494,12 @@ function createCodexDesktopAdapter({
       // 这正是用户点了才执行的那条路径 —— 不能等 connect 成功才有提示。
       desktopUrl = text(created.url) || desktopUrl;
       let ready = false;
-      created.on('notification', onNotification);
+      let attached = true;
+      created.on('notification', notice => {
+        if (attached && !closed && backend === created) onNotification(notice);
+      });
       created.on('request', (request) => {
+        if (!attached || closed || backend !== created) return;
         handleServerRequest(request).catch((error) => {
           try {
             request.respond(undefined, { code: -32603, message: text(error?.message) || '处理 Codex 请求失败' });
@@ -1461,8 +1508,13 @@ function createCodexDesktopAdapter({
           }
         });
       });
-      created.on('exit', () => {
-        if (closed) return;
+      created.on('exit', (info) => {
+        if (!attached || closed || backend !== created) return;
+        attached = false;
+        // 老后台没有 source；有退出码或信号才是实际进程退出。共享 socket 单独消失时服务可继续执行。
+        const disconnected = !standalone && info?.source !== 'process' && info?.code == null && !info?.signal;
+        backend = null;
+        backendReady = null;
         desktopConnected = false;
         heldThreads.clear();
         sessionBlockedByOther = false;
@@ -1472,35 +1524,45 @@ function createCodexDesktopAdapter({
         pendingAcp.clear();
         fileChangePaths.clear();
         for (const [sessionId, prompt] of prompts) {
+          clearTurnRecovery(prompt);
+          if (disconnected || prompt.recovering && prompt.owner !== created) {
+            prompt.recovering = true;
+            if (prompt.confirmedTurnId === null) markReceiptPending(sessionId, prompt);
+            prompt.following?.clear();
+            prompt.early.length = 0;
+            continue;
+          }
           if (!prompt.settled) {
             prompt.settled = true;
-            emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message: 'Codex 服务已断开，正在重连' } });
+            const message = 'Codex 服务已退出';
+            if (prompt.confirmedTurnId === null) prompt.reply(undefined, { code: -32603, message });
+            emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message } });
           }
+          prompts.delete(sessionId);
         }
-        prompts.clear();
+        vendorTurns.clear();
+        for (const sessionId of targetedSessions) if (!prompts.has(sessionId)) targetedSessions.delete(sessionId);
         modelCatalog = null;
         try { if (typeof created.close === 'function') void created.close(); } catch { /* 已经断开 */ }
-        if (backend === created) {
-          backend = null;
-          backendReady = null;
-        }
         // 只在连上过之后自动重连；首次启动失败交给调用方决定是否再试。
         if (ready) scheduleReconnect();
       });
       try {
         if (typeof created.connect === 'function') await created.connect();
       } catch (error) {
-        desktopConnected = false;
         if (backend === created) {
+          desktopConnected = false;
           backend = null;
           backendReady = null;
         }
         throw error;
       }
+      if (!attached || closed || backend !== created) throw new Error('Codex 连接已更换');
       desktopConnected = true;
       desktopUrl = text(created.url) || desktopUrl;
       reconnectAttempts = 0;
       ready = true;
+      for (const [sessionId, prompt] of prompts) void recoverTurn(sessionId, prompt, created);
       return created;
     })();
     backendReady = promise;
@@ -1598,13 +1660,16 @@ function createCodexDesktopAdapter({
       return desktopRestartNotice();
     }
     if (platform === 'win32') {
-      // Windows 读不到桌面端的启动环境变量：在跑就按需要重启处理。
-      if (!(await windowsProcessRunning(execFile, detected.appPath))) {
+      // Windows 读不到桌面端的启动环境变量：只认我们带地址拉起的那批真实进程号，
+      // 应用执行别名的 PID 会立刻退出，不能用它判定；探测失败按未知，不提示更不重开。
+      const pids = await windowsProcessPids(execFile, detected.appPath);
+      if (pids === null) return null;
+      if (!pids.length) {
         managedDesktop = null;
         return desktopLaunchNotice();
       }
       if (await probeServer(desktopUrl) && managedDesktop && managedDesktop.url === desktopUrl
-        && await windowsPidRunning(execFile, managedDesktop.pid)) {
+        && windowsManagedRunning(pids, managedDesktop)) {
         return sessionBlockedByOther ? desktopSessionBlockedNotice() : null;
       }
       return desktopRestartNotice();
@@ -1641,7 +1706,7 @@ function createCodexDesktopAdapter({
     const launch = typeof launchDesktop === 'function'
       ? launchDesktop
       : (options) => defaultLaunchDesktop(options, { spawn, execFile, desktopWaitMs });
-    const launchedPid = await launch({
+    const launched = await launch({
       appPath: detected.appPath,
       launchPath: detected.launchPath || detected.appPath,
       cliPath: detected.cliPath,
@@ -1650,9 +1715,13 @@ function createCodexDesktopAdapter({
       env: { ...process.env, ...(env || {}) },
       mode: id === 'launch-codex-desktop' ? 'launch' : 'restart',
     });
-    managedDesktop = platform === 'win32' && Number(launchedPid) > 0
-      ? { url: desktopUrl, pid: Number(launchedPid) }
-      : null;
+    if (platform === 'win32') {
+      // 兼容测试注入的「返回单个 PID」写法；真实启动返回应用执行别名拉起的 ChatGPT.exe 进程号组。
+      const pids = typeof launched === 'object' && launched && Array.isArray(launched.pids)
+        ? launched.pids.filter((pid) => Number(pid) > 0).map(Number)
+        : (Number(launched) > 0 ? [Number(launched)] : []);
+      managedDesktop = pids.length ? { url: desktopUrl, pids } : null;
+    }
     // 桌面端现在才连得上：补一次连接，别让下一次会话列表自己去撞 20 秒超时。
     // 连不上也不在这里报错 —— 提示的是「点了会发生什么」，不是「一次连成」。
     void ensureBackend().catch(() => {});
@@ -1670,7 +1739,7 @@ function createCodexDesktopAdapter({
 
   /**
    * 开关打开时，用户自己打开 Codex 桌面端后自动带本次地址重开一次，不用再回 App 点按钮。
-   * 只重开对方窗口；连续失败三次、或距上次不足冷却时间就收手，避免和用户抢窗口。
+   * 每次确认接上后只自动重开一次；没接上就收手，不让异常状态反复杀用户窗口。
    */
   async function maybeAutoReconnect() {
     if (closed || standalone || autoReconnectBusy) return;
@@ -1679,17 +1748,14 @@ function createCodexDesktopAdapter({
     autoReconnectBusy = true;
     try {
       // 这边服务没起来时重开窗口没用，别和用户抢窗口。
-      if (!(await probeServer(desktopUrl))) {
-        autoReconnectAttempts = 0;
-        return;
-      }
+      if (!(await probeServer(desktopUrl))) return;
       const notice = await desktopNotice();
-      if (!notice || notice.id !== 'codex-desktop-restart') {
-        autoReconnectAttempts = 0;
+      if (!notice) {
+        autoReconnectArmed = true;
         return;
       }
-      if (autoReconnectAttempts >= AUTO_RECONNECT_MAX_ATTEMPTS) return;
-      autoReconnectAttempts += 1;
+      if (notice.id !== 'codex-desktop-restart' || !autoReconnectArmed) return;
+      autoReconnectArmed = false;
       const cooldown = Number(autoReconnectCooldownMs);
       autoReconnectNextAt = Date.now()
         + (Number.isFinite(cooldown) && cooldown >= 0 ? cooldown : AUTO_RECONNECT_COOLDOWN_MS);
@@ -1841,6 +1907,8 @@ function createCodexDesktopAdapter({
    * 同一会话的并发 resume 共用一次在途回放，失败后下次 resume 还能重试。
    */
   async function replayHistory(threadId) {
+    const current = backend;
+    if (!current || prompts.get(threadId)?.recovering) return;
     if (replaying.has(threadId)) return replaying.get(threadId);
     const job = (async () => {
       const turns = [];
@@ -1848,7 +1916,7 @@ function createCodexDesktopAdapter({
       for (let page = 0; page < 20; page += 1) {
         let result;
         try {
-          result = await backend.request('thread/turns/list', {
+          result = await current.request('thread/turns/list', {
             threadId,
             limit: 200,
             itemsView: 'full',
@@ -1858,6 +1926,7 @@ function createCodexDesktopAdapter({
         } catch {
           return;
         }
+        if (closed || backend !== current || prompts.get(threadId)?.recovering) return;
         const rows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.turns) ? result.turns : []);
         turns.push(...rows);
         cursor = text(result?.nextCursor);
@@ -1904,12 +1973,110 @@ function createCodexDesktopAdapter({
     });
   }
 
+  function knownTurnEnd(status) {
+    if (status === 'failed' || status === 'error') return 'error';
+    if (['interrupted', 'cancelled', 'canceled'].includes(status)) return 'cancelled';
+    if (['completed', 'end_turn', 'success'].includes(status)) return 'end_turn';
+    return null;
+  }
+
+  function clearTurnRecovery(prompt) {
+    if (prompt.recoveryTimer) clearTimeout(prompt.recoveryTimer);
+    delete prompt.recoveryTimer;
+    delete prompt.recoveryRead;
+  }
+
+  async function recoverTurn(sessionId, prompt, current) {
+    if (!current || closed || backend !== current || !desktopConnected || !prompt.recovering || !prompt.confirmedTurnId
+      || prompts.get(sessionId) !== prompt || prompt.recoveryRead?.peer === current) return;
+    clearTurnRecovery(prompt);
+    const read = { peer: current };
+    prompt.recoveryRead = read;
+    const owns = () => !closed && desktopConnected && backend === current && prompt.recoveryRead === read
+      && prompts.get(sessionId) === prompt;
+    try {
+      // thread/read 是只读的；resume 会占线程，turn/start 会再派一次，均不适合找回原轮。
+      const reply = await current.request('thread/read', { threadId: sessionId, includeTurns: true });
+      if (!owns()) return;
+      const thread = reply?.thread || reply;
+      if (thread?.id !== sessionId || !Array.isArray(thread.turns)) return;
+      const exact = thread.turns.filter(row => row?.id === prompt.confirmedTurnId);
+      if (exact.length !== 1) return;
+      const turn = exact[0];
+      if (turn.status === 'inProgress') {
+        prompt.owner = current;
+        return;
+      }
+      if (!knownTurnEnd(turn.status) || !Array.isArray(turn.items)
+        || !turn.items.every(item => isObject(item) && text(item.id) && text(item.type)
+          && (item.type !== 'agentMessage' || typeof item.text === 'string'))) return;
+      // 缺口中的完整消息先按原有 item id 补齐，再走正常的结束/失败/停止路径。
+      prompt.recovering = false;
+      for (const item of turn.items) {
+        if (!owns()) return;
+        onNotification({ method: 'item/completed', params: { threadId: sessionId, turnId: turn.id, item } });
+      }
+      if (owns()) onNotification({ method: 'turn/completed', params: { threadId: sessionId, turn } });
+    } catch {
+      if (owns()) prompt.recovering = true;
+    } finally {
+      if (owns()) {
+        delete prompt.recoveryRead;
+        if (prompt.recovering) {
+          prompt.recoveryTimer = setTimeout(() => { void recoverTurn(sessionId, prompt, current); }, turnRecoveryIntervalMs);
+          prompt.recoveryTimer.unref?.();
+        }
+      }
+    }
+  }
+
+  function sendPendingCancel(sessionId, prompt) {
+    if (!prompt?.cancelPending || !prompt.messageId || prompts.get(sessionId) !== prompt) return;
+    if (prompt.recovering && (!desktopConnected || prompt.owner !== backend || !prompt.confirmedTurnId)) return;
+    prompt.cancelPending = false;
+    if (prompt.confirmedTurnId) targetedSessions.add(sessionId);
+    void backend?.request('turn/interrupt', { threadId: sessionId, turnId: prompt.messageId }).catch(() => {});
+  }
+
   function onNotification({ method, params }) {
     if (closed || !isObject(params)) return;
     const sessionId = text(params.threadId);
     if (!sessionId) return;
     if (method === 'item/started' || method === 'item/updated' || method === 'item/completed') {
       rememberFileChange(params.item);
+    }
+    const lifecycle = method === 'turn/started' || method === 'turn/completed';
+    const itemUpdate = method === 'item/agentMessage/delta' || method === 'item/completed';
+    const prompt = prompts.get(sessionId);
+    const latest = vendorTurns.get(sessionId);
+    if (!prompt && itemUpdate && latest) {
+      const owner = text(params.turnId);
+      if ((!owner && latest.bound) || (owner && latest.id && owner !== latest.id)) return;
+    }
+    if (prompt && (lifecycle || itemUpdate)) {
+      const owner = text(lifecycle ? params.turn?.id : params.turnId);
+      if (prompt.recovering && (!prompt.confirmedTurnId || !owner || owner === prompt.confirmedTurnId)) {
+        // 重连通知只告诉我们该复查了；单独的结束帧可能没有断线期间的原轮正文。
+        if (owner && method === 'turn/completed') void recoverTurn(sessionId, prompt, backend);
+        return;
+      }
+      if (prompt.confirmedTurnId === null) {
+        // 这些帧共用会话订阅。本发的回执回来前，连正文也不能先交给当前轮。
+        prompt.early.push({ method, params, owner });
+        return;
+      }
+      const legacy = !prompt.requestId && !prompt.receiptPending && !targetedSessions.has(sessionId);
+      const expected = prompt.confirmedTurnId || (legacy ? latest?.id : '');
+      if ((!owner || !expected) && !legacy) return;
+      if (owner && expected && owner !== expected) {
+        if (method === 'turn/started' && !prompt.priorTurns?.has(owner)) {
+          if (!prompt.following) prompt.following = new Map();
+          if (!prompt.following.has(owner)) prompt.following.set(owner, []);
+        }
+        // 下一轮的 started 有时早于本轮的 completed，先留住属于它的正文和结束事实。
+        prompt.following?.get(owner)?.push({ method, params });
+        return;
+      }
     }
     if (method === 'thread/name/updated') {
       const row = sessions.get(sessionId);
@@ -1935,8 +2102,11 @@ function createCodexDesktopAdapter({
       return;
     }
     if (method === 'turn/started') {
-      const prompt = prompts.get(sessionId);
-      if (prompt && !prompt.messageId) prompt.messageId = text(params.turn?.id);
+      const turnId = text(params.turn?.id);
+      if (!prompt && turnId && latest?.ended && latest.id === turnId) return;
+      vendorTurns.set(sessionId, { id: turnId, ended: false, bound: Boolean(prompt?.requestId) });
+      if (prompt && !prompt.requestId && !prompt.messageId) prompt.messageId = turnId;
+      if (prompt && !prompt.early.length) sendPendingCancel(sessionId, prompt);
       // 桌面窗口里发起的轮次也要让 App 看到“正在跑”，不能只在本地有 prompt 时才推。
       emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'running' });
       return;
@@ -1975,16 +2145,22 @@ function createCodexDesktopAdapter({
       return;
     }
     if (method === 'turn/completed') {
-      const prompt = prompts.get(sessionId);
       const turn = params.turn || {};
+      const turnId = text(turn.id);
+      if (!prompt) {
+        if (latest?.ended || (targetedSessions.has(sessionId) && (!turnId || !latest?.id))) return;
+        if (turnId && latest?.id && turnId !== latest.id) return;
+      }
+      const endedId = turnId || latest?.id;
+      if (endedId) vendorTurns.set(sessionId, { id: endedId, ended: true, bound: Boolean(prompt?.requestId) });
+      else vendorTurns.delete(sessionId);
       const raw = text(turn.status);
-      const failed = raw === 'failed' || raw === 'error';
-      const cancelled = raw === 'interrupted' || raw === 'cancelled' || raw === 'canceled';
-      const stopReason = failed ? 'error' : cancelled ? 'cancelled' : 'end_turn';
-      const error = failed
+      const stopReason = turn.error ? 'error' : (knownTurnEnd(raw) ?? (!raw && !prompt?.stopRequested ? 'end_turn' : 'unconfirmed'));
+      const error = stopReason === 'error'
         ? { message: text(turn.error?.message) || 'Codex 轮次失败' }
         : undefined;
       if (prompt) {
+        clearTurnRecovery(prompt);
         prompt.settled = true;
         prompts.delete(sessionId);
       }
@@ -1995,6 +2171,11 @@ function createCodexDesktopAdapter({
         stopReason,
         ...(error ? { error } : {}),
       });
+      if (prompt?.following) {
+        for (const notices of prompt.following.values()) {
+          for (const notice of notices) onNotification(notice);
+        }
+      }
       return;
     }
     if (method === 'serverRequest/resolved') {
@@ -2329,6 +2510,41 @@ function createCodexDesktopAdapter({
     } catch { /* 目录不存在或读不到时不影响发图 */ }
   }
 
+  function markReceiptPending(sessionId, prompt) {
+    if (prompts.get(sessionId) !== prompt || prompt.receiptPending) return;
+    prompt.receiptPending = true;
+    emitUpdate(sessionId, { sessionUpdate: 'prompt_receipt_update', pending: true });
+  }
+
+  function releasePromptNotices(sessionId, prompt) {
+    const legacy = !prompt.requestId && !prompt.receiptPending && !targetedSessions.has(sessionId);
+    const observed = new Set(prompt.early.map(notice => notice.owner).filter(Boolean));
+    let expected = prompt.confirmedTurnId;
+    if (!expected && legacy && observed.size === 1) expected = observed.values().next().value;
+    observed.delete(expected);
+    const acceptAnonymous = legacy && !observed.size;
+    const previous = vendorTurns.get(sessionId);
+    prompt.priorTurns = new Set(previous?.ended && previous.id !== expected ? [previous.id] : []);
+    vendorTurns.set(sessionId, { id: expected || '', ended: false, bound: Boolean(prompt.requestId) });
+    let sawOwn = false;
+    for (const notice of prompt.early) {
+      if (notice.owner && notice.owner === expected) {
+        sawOwn = true;
+        onNotification(notice);
+      } else if (!notice.owner) {
+        if (acceptAnonymous) onNotification(notice);
+      } else if (!sawOwn) {
+        prompt.priorTurns.add(notice.owner);
+      } else if (!prompt.priorTurns.has(notice.owner) && (notice.method === 'turn/started'
+          || prompt.following?.has(notice.owner) || vendorTurns.get(sessionId)?.id === notice.owner)) {
+        // 回执特别晚时，后继轮可能也已开始；它的正文等自己的 started 之后才交付。
+        onNotification(notice);
+      }
+    }
+    prompt.early.length = 0;
+    sendPendingCancel(sessionId, prompt);
+  }
+
   async function handlePrompt(sessionId, params, respond) {
     const blocks = Array.isArray(params.prompt) ? params.prompt : [];
     const input = [];
@@ -2350,7 +2566,7 @@ function createCodexDesktopAdapter({
       return;
     }
     const current = await ensureBackend();
-    const entry = { reply: respond, messageId: null, settled: false };
+    const entry = { owner: current, reply: respond, messageId: null, settled: false, requestId: params.idempotencyKey, confirmedTurnId: null, early: [] };
     prompts.set(sessionId, entry);
     try {
       // 模型与推理强度是下一轮 turn/start 的覆盖项，这套协议没有单独的“改会话设置”请求。
@@ -2363,13 +2579,24 @@ function createCodexDesktopAdapter({
         // 快速模式也是线程级设置；旧 app-server 没有 thread/settings/update 时靠这里补上。
         ...(Object.prototype.hasOwnProperty.call(row, 'serviceTier')
           ? { serviceTier: text(row.serviceTier) || null } : {}),
-      });
+      }, undefined, () => markReceiptPending(sessionId, entry));
       const turn = result?.turn || result || {};
+      if (prompts.get(sessionId) !== entry) return;
       entry.messageId = text(turn.id);
+      entry.confirmedTurnId = entry.messageId;
+      if (entry.receiptPending && entry.confirmedTurnId) {
+        emitUpdate(sessionId, { sessionUpdate: 'prompt_receipt_update', pending: false });
+      }
       respond({ messageId: entry.messageId });
+      if (entry.recovering) void recoverTurn(sessionId, entry, backend);
+      else releasePromptNotices(sessionId, entry);
     } catch (error) {
+      // 如果连插入回执也丢了，没有厂商轮号可以核对；保留待确认，不因断链补造拒绝。
+      if (prompts.get(sessionId) !== entry || (entry.recovering && !error.vendorRejected && !error.requestNotWritten)) return;
       prompts.delete(sessionId);
-      respond(undefined, { code: -32603, message: text(error?.message) || '启动 Codex 轮次失败' });
+      const message = text(error?.message) || '启动 Codex 轮次失败';
+      if (entry.receiptPending) emitUpdate(sessionId, { sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: { message } });
+      respond(undefined, { code: -32603, message });
     }
   }
 
@@ -2399,6 +2626,7 @@ function createCodexDesktopAdapter({
       ...(created && Object.prototype.hasOwnProperty.call(created, 'serviceTier')
         ? { serviceTier: text(created.serviceTier) } : {}),
     });
+    row.awaitingList = true;
     return {
       sessionId: id,
       ...(row.cwd ? { cwd: row.cwd } : {}),
@@ -2409,19 +2637,25 @@ function createCodexDesktopAdapter({
   /** Codex 的一页页线程清单；`archived` 决定读正常那一册还是 archived_sessions。 */
   async function listThreads(current, archived) {
     const rows = [];
+    const cursors = new Set();
     let cursor = null;
-    for (let page = 0; page < 10; page += 1) {
+    for (;;) {
       const result = await current.request('thread/list', {
         limit: 200,
         archived,
         ...(cursor ? { cursor } : {}),
       });
-      const pageRows = Array.isArray(result?.data) ? result.data : (Array.isArray(result?.threads) ? result.threads : []);
-      rows.push(...pageRows);
-      cursor = text(result?.nextCursor);
-      if (!cursor || pageRows.length === 0) break;
+      const pageRows = Array.isArray(result?.data) ? result.data : result?.threads;
+      if (!Array.isArray(pageRows) || pageRows.some(item => !text(item?.id))) throw new Error('Codex 线程清单不完整');
+      for (const row of pageRows) rows.push(row);
+      cursor = result.nextCursor;
+      if (cursor == null || cursor === '') {
+        if (result.hasMore === true) throw new Error('Codex 线程清单缺少下一页');
+        return rows;
+      }
+      if (typeof cursor !== 'string' || cursors.has(cursor)) throw new Error('Codex 线程清单游标无效');
+      cursors.add(cursor);
     }
-    return rows;
   }
 
   /**
@@ -2436,16 +2670,13 @@ function createCodexDesktopAdapter({
     const includeArchived = isObject(params) && params.includeArchived === true;
     const rows = await listThreads(current, false);
     if (includeArchived) {
-      // 归档读不到不该把正常清单一起打挂：先按只有正常清单返回，下一次列表刷新会补上。
-      try {
-        for (const item of await listThreads(current, true)) rows.push({ ...item, archived: true });
-      } catch { /* archived_sessions 不可读时退化成改动前的行为 */ }
+      for (const item of await listThreads(current, true)) rows.push({ ...item, archived: true });
     }
     const out = [];
     const seen = new Set();
     for (const item of rows) {
       const id = text(item?.id);
-      if (!id) continue;
+      if (seen.has(id)) throw new Error('Codex 线程清单读取期间发生变化');
       seen.add(id);
       const cached = sessions.get(id) || {};
       out.push({
@@ -2456,11 +2687,11 @@ function createCodexDesktopAdapter({
       });
     }
     for (const [id, cached] of sessions) {
-      if (seen.has(id)) continue;
-      out.unshift({ sessionId: id, title: cached.title || '', cwd: cached.cwd || '' });
+      // 刚新建/分叉的线程可能尚未落盘。只为这段窗口补行，已列过或只是打开过的线程以清单为准。
+      if (seen.has(id)) cached.awaitingList = false;
+      else if (cached.awaitingList) out.unshift({ sessionId: id, title: cached.title || '', cwd: cached.cwd || '' });
     }
     let configOptions = [];
-    let projects = [];
     try {
       await models();
       // 会话列表的当前模型取目录的默认模型，不能拿第一条 thread 的模型冒充全局默认。
@@ -2475,11 +2706,10 @@ function createCodexDesktopAdapter({
       configOptions = [];
     }
     try {
-      projects = await listProjects(current);
+      return { sessions: out, configOptions, projects: await listProjects(current) };
     } catch {
-      projects = [];
+      return { sessions: out, configOptions };
     }
-    return { sessions: out, configOptions, projects };
   }
 
   function projectRow(project) {
@@ -2487,31 +2717,20 @@ function createCodexDesktopAdapter({
       id: text(project?.id),
       name: text(project?.name),
       paths: (Array.isArray(project?.roots) ? project.roots : [])
-        .map((root) => rawPath(root?.path))
-        .filter(Boolean),
+        .map((root) => rawPath(root?.path)),
     };
   }
 
   /** Codex 的项目清单，按 Codex 返回顺序翻完所有页。 */
-  async function listProjects(current) {
-    const rows = [];
-    const seenCursors = new Set();
-    let cursor = null;
-    for (let page = 0; page < 20; page += 1) {
-      const result = await current.request('project/list', {
-        limit: 200,
-        ...(cursor ? { cursor } : {}),
-      });
-      const pageRows = Array.isArray(result?.data)
-        ? result.data
-        : (Array.isArray(result?.projects) ? result.projects : []);
-      rows.push(...pageRows);
-      const next = text(result?.nextCursor);
-      if (!next || pageRows.length === 0 || seenCursors.has(next)) break;
-      seenCursors.add(next);
-      cursor = next;
-    }
-    return rows.map(projectRow).filter((project) => project.id && project.paths.length > 0);
+  function listProjects(current) {
+    return readProjectPages(
+      cursor => current.request('project/list', { limit: 200, ...(cursor ? { cursor } : {}) }),
+      page => {
+        const rows = Array.isArray(page?.data) ? page.data : page?.projects;
+        return Array.isArray(rows) ? rows.map(projectRow) : undefined;
+      },
+      pathModule,
+    );
   }
 
   /** 归档 / 取消归档：翻成 Codex 自己的 thread/archive|unarchive，桌面端与 App 看到同一份。 */
@@ -2838,11 +3057,12 @@ function createCodexDesktopAdapter({
       const created = result?.thread || result || {};
       const id = text(created.id ?? result?.threadId);
       if (!id) throw new Error('Codex 没有返回分叉后的会话 id');
-      await rememberSession(id, created, {
+      const row = await rememberSession(id, created, {
         cwd: sessions.get(sessionId)?.cwd || '',
         ...(result && Object.prototype.hasOwnProperty.call(result, 'serviceTier')
           ? { serviceTier: text(result.serviceTier) } : {}),
       });
+      row.awaitingList = true;
       respond({ sessionId: id });
       return;
     }
@@ -2851,6 +3071,11 @@ function createCodexDesktopAdapter({
       if (sessionId) {
         try { await backend.request('thread/unsubscribe', { threadId: sessionId }); } catch { /* 已经卸载就不用再退订 */ }
         heldThreads.delete(sessionId);
+        const latest = vendorTurns.get(sessionId);
+        if (!prompts.has(sessionId) && (!latest || latest.ended)) {
+          vendorTurns.delete(sessionId);
+          targetedSessions.delete(sessionId);
+        }
       }
       respond({ ok: true });
       return;
@@ -2875,9 +3100,10 @@ function createCodexDesktopAdapter({
       if (message.method === 'session/cancel') {
         const sessionId = text(message.params?.sessionId);
         const prompt = prompts.get(sessionId);
-        const turnId = prompt?.messageId;
-        if (sessionId && turnId) {
-          backend?.request('turn/interrupt', { threadId: sessionId, turnId }).catch(() => {});
+        if (prompt) {
+          prompt.stopRequested = true;
+          prompt.cancelPending = true;
+          if (prompt.confirmedTurnId !== null) sendPendingCancel(sessionId, prompt);
         }
         return;
       }
@@ -2923,7 +3149,10 @@ function createCodexDesktopAdapter({
     for (const pending of pendingAcp.values()) pending.reject(new Error('适配器已关闭'));
     pendingAcp.clear();
     fileChangePaths.clear();
+    for (const prompt of prompts.values()) clearTurnRecovery(prompt);
     prompts.clear();
+    vendorTurns.clear();
+    targetedSessions.clear();
     try {
       if (backend && typeof backend.close === 'function') void backend.close();
     } catch {
@@ -2933,6 +3162,17 @@ function createCodexDesktopAdapter({
     return true;
   };
   child.close = child.kill;
+  child.cancelPromptIfCurrent = async (sessionId, requestId) => {
+    const prompt = prompts.get(sessionId);
+    const turnId = prompt?.confirmedTurnId;
+    const started = vendorTurns.get(sessionId)?.id;
+    if (!desktopConnected || !backend || !requestId || prompt?.requestId !== requestId || !turnId
+      || prompt.owner !== backend || prompt.following?.size || (started && started !== turnId)) return false;
+    targetedSessions.add(sessionId);
+    prompt.stopRequested = true;
+    await backend.request('turn/interrupt', { threadId: sessionId, turnId });
+    return true;
+  };
   child.desktopNotice = desktopNotice;
   child.runNoticeAction = runNoticeAction;
   /** 桌面控制台手动释放本方占着的会话：Codex 窗口报「已在另一个应用中打开」时给用户一个出口。 */

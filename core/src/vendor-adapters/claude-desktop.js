@@ -1,5 +1,7 @@
 'use strict';
 
+// 2026-12-29：登记根目录消失时严格清单报不可读，可读的空目录才确认空。
+// 2026-12-29：移动清单严格读取本机会话登记；候选助手发现继续使用尽力读取。
 // 2026-12-24：Claude 桌面端 / Claude Code 本机共享会话适配器。
 // Claude 的 Code 标签页与命令行会话共用 ~/.claude/sessions/<pid>.json 发现的
 // 本机收件箱套接字；我们作为同机 peer 按原生跨会话消息协议投递文本，并从会话
@@ -77,24 +79,38 @@ function discoverClaudeSessions({
   fs: fsys = fs,
   pathModule = path,
   homeDir = os.homedir(),
+  strict = false,
   pidAlive = (pid) => {
-    try { process.kill(Number(pid), 0); return true; } catch { return false; }
+    try { process.kill(Number(pid), 0); return true; } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      throw error;
+    }
   },
 } = {}) {
   const sessionsDir = pathModule.join(homeDir, '.claude', 'sessions');
   let names = [];
-  try { names = fsys.readdirSync(sessionsDir); } catch { return []; }
+  try { names = fsys.readdirSync(sessionsDir); } catch (error) {
+    if (strict) throw error;
+    return [];
+  }
   const out = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     let row;
-    try { row = JSON.parse(fsys.readFileSync(pathModule.join(sessionsDir, name), 'utf8')); } catch { continue; }
-    const socketPath = text(row.messagingSocketPath);
-    const sessionId = text(row.sessionId);
-    const pid = Number(row.pid);
-    if (!socketPath || !sessionId || !Number.isInteger(pid) || pid <= 0) continue;
+    try { row = JSON.parse(fsys.readFileSync(pathModule.join(sessionsDir, name), 'utf8')); } catch (error) {
+      if (strict && /^\d+\.json$/.test(name)) throw error;
+      continue;
+    }
+    const socketPath = text(row?.messagingSocketPath);
+    const sessionId = text(row?.sessionId);
+    const pid = Number(row?.pid);
+    if (!sessionId || !Number.isInteger(pid) || pid <= 0) {
+      if (strict && /^\d+\.json$/.test(name)) throw new Error('Claude 会话登记缺少身份');
+      continue;
+    }
+    if (!socketPath) continue;
     let alive = false;
-    try { alive = pidAlive(pid) === true; } catch { /* 进程探活失败按不在线 */ }
+    try { alive = pidAlive(pid) === true; } catch (error) { if (strict) throw error; }
     if (!alive) continue;
     out.push({
       pid,
@@ -305,11 +321,13 @@ function createClaudeDesktopAdapter({
     return { id, promise };
   }
 
-  function discovered() {
+  function discovered(strict = false) {
     try {
-      const rows = discover({ fs: fsys, pathModule, homeDir });
+      const rows = discover({ fs: fsys, pathModule, homeDir, strict });
+      if (strict && (!Array.isArray(rows) || rows.some(row => !text(row?.sessionId)))) throw new Error('会话身份缺失');
       return Array.isArray(rows) ? rows : [];
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   }
@@ -535,15 +553,13 @@ function createClaudeDesktopAdapter({
       return;
     }
     if (method === 'session/list') {
-      respond({
-        sessions: discovered()
-          .filter((session) => session && session.sessionId)
-          .map((session) => ({
-            sessionId: session.sessionId,
-            title: session.title || '',
-            cwd: session.cwd || '',
-          })),
-      });
+      try {
+        respond({ sessions: discovered(true).map(session => ({
+          sessionId: session.sessionId, title: session.title || '', cwd: session.cwd || '',
+        })) });
+      } catch {
+        respond(undefined, { code: -32603, message: '暂时无法读取完整的 Claude 会话清单' });
+      }
       return;
     }
     if (method === 'session/new') {

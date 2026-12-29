@@ -1,5 +1,6 @@
 'use strict';
 
+// 2026-12-29：普通 ACP 只能按会话取消，派单的定向停止不得向它发送通知。
 // 2026-12-13：覆盖可选能力门控、版本协商回退、目录合成、exit 事件与关闭后的请求拒绝；
 // 同日补 setConfigOption 与宿主侧 setModel 翻译的用例。
 // 同日再补：v2 握手形状、prompt 的 idle 生命周期、cancel/error 收尾、session/resume、鉴权与 idempotencyKey。
@@ -8,6 +9,7 @@
 // 2026-12-26：补 v2 并发拒绝/isBusy、退出清理、v1 能力声明兼容、目录回退、审批兜底与坏行日志守卫。
 // 2026-12-27：未连接时的错误带 agent-not-connected，界面与手机据此说「Agent 没启动」。
 // 2026-12-27：补 project/list|create|update|delete|move 的能力闸与参数守卫。
+// 2026-12-29：独立项目请求的后一页失败或损坏时，客户端保留此前完整的清单。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -572,6 +574,15 @@ test('v2 idle 的 error 收尾按中文错误拒绝，不外泄原文', async ()
   client.close();
 });
 
+test('标准 ACP 即使声明 cancel，也不把限定原投递的请求降级为会话通知', async () => {
+  const { client, calls } = stubClient({ session: { cancel: true } });
+  client.child = {};
+  assert.equal(await client.cancelPromptIfCurrent('s1', 'mobile:A'), false);
+  assert.deepEqual(calls, []);
+  await client.cancel('s1');
+  assert.deepEqual(calls, [{ method: 'session/cancel', params: { sessionId: 's1' }, notification: true }]);
+});
+
 test('v2 session/cancel 后由 idle cancelled 收尾', async () => {
   const client = new AcpClient();
   await client.connect({
@@ -1044,6 +1055,24 @@ test('未连接时抛 agent-not-connected，不把协议内部说法当成人话
   const error = await client.newSession({ cwd: '/tmp' }).then(() => null, (value) => value);
   assert.ok(error instanceof Error);
   assert.equal(error.code, 'agent-not-connected');
+});
+
+test('项目读取保留末页身份，后续坏页不能替换缓存', async () => {
+  const first = { id: 'first', name: '第一页', paths: [path.resolve('first')] };
+  const second = { id: 'second', name: '末页', paths: [path.resolve('second')] };
+  let last = { projects: [second] };
+  const { client } = stubClient({ project: { list: true } }, async (_method, { cursor }) => {
+    if (!cursor) return { projects: [first], nextCursor: 'last' };
+    assert.equal(cursor, 'last');
+    if (last instanceof Error) throw last;
+    return last;
+  });
+  assert.deepEqual(await client.listProjects(), [first, second]);
+  for (last of [null, {}, { projects: [null] }, { projects: [first] },
+    { projects: [], hasMore: true }, { projects: [], nextCursor: 'last' }, new Error('断线')]) {
+    await assert.rejects(client.listProjects(), /项目清单|project\/list/);
+    assert.deepEqual(client.projects(), [first, second]);
+  }
 });
 
 test('项目能力：未声明时 listProjects 回 null；声明后清单与写请求都走能力闸', async () => {

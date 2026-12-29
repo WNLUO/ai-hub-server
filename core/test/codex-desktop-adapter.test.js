@@ -1,5 +1,11 @@
 'use strict';
 
+// 在同一条 WebSocket 上延迟 turn/start 回执，用真实 RPC 编号与原轮日志核对。
+// 共享 WebSocket 真实关闭后的原轮从当前服务只读恢复；原进程的真实退出另作对照。
+// 首次派单和旧版普通发送都从自己的回执开始认领轮次，覆盖早到、迟到与跨轮的真实结束日志。
+// 2026-12-29：用真实投递回执区分 Codex 的原轮和同会话新轮，重复旧轮结束不得关新轮。
+// 2026-12-29：通过移动会话镜像和独立项目同步，核对断线、缺页与真实删空后的工作区落盘内容。
+// 2026-12-29：移动清单须读完所有页和归档册，新建缓存只能补到首次被宿主列出。
 // 2026-12-27：补 session/archive 翻 thread/archive、清单按需带回归档线程、归档通知清缓存行。
 // 2026-12-16：补权限授予、模型切换、断线重连、历史翻页与工具回放的用例。
 // 同日再补：交互请求映射、表单/链接 elicitation、审批展示字段、文件路径缓存与撤销用例。
@@ -15,7 +21,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
-const { createCodexDesktopAdapter } = require('../src/vendor-adapters/codex-desktop.js');
+const { AcpClient } = require('../src/acp-client.js');
+const { createProjectSync } = require('../src/desktop-project-sync.js');
+const { createWorkspaceRegistry } = require('../src/desktop-workspace-registry.js');
+const { createSessionMirror } = require('../src/dsh-generation.js');
+const { createCodexDesktopAdapter, createCodexDesktopBackend } = require('../src/vendor-adapters/codex-desktop.js');
 
 const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=';
 
@@ -246,6 +256,79 @@ test('项目接口：清单翻页与创建/改名/删除/排序翻成 Codex 项�
   });
 });
 
+test('Codex 项目列举失败或缺页时，会话照常显示，工作区和待补删不变', async (t) => {
+  let readProjects;
+  const { child, dir, fake } = mount(t, {
+    'project/list': params => readProjects(params),
+    'thread/list': ({ archived }) => ({ data: archived ? [] : [{ id: 'thread' }] }),
+  });
+  const kept = path.join(dir, 'kept');
+  const pending = path.join(dir, 'pending');
+  fs.mkdirSync(kept);
+  const configPath = path.join(dir, 'workspaces.json');
+  const registry = createWorkspaceRegistry({ configPath });
+  registry.register({ path: kept, title: '已有登记' });
+  registry.deferProjectDelete(pending);
+  const before = fs.readFileSync(configPath, 'utf8');
+  const client = new AcpClient();
+  await client.connect({ command: 'codex-desktop', preferredVersion: 2, createProcess: () => child });
+  const mirror = createSessionMirror(client, null, null, null, registry);
+  const sync = createProjectSync({ acp: client, registry });
+  t.after(() => { mirror.dispose(); client.close(); });
+
+  const row = { id: 'old', name: '上次的目录', roots: [{ path: pending }] };
+  readProjects = () => ({ data: [row] });
+  const lastGood = await client.listProjects();
+  // 缓存里恰好有一份与当前登记不同的完整旧清单，也不能拿它替代这次失败的项目读。
+  for (const [label, read] of [
+    ['首发掉线', () => { throw new Error('不可读'); }],
+    ['缺少清单数组', () => ({})],
+    ['失败占位含空数组', () => ({ data: [], error: { message: '离线' } })],
+    ['缓存副本', () => ({ data: [], derived: true })],
+    ['显式部分结果', () => ({ data: [row], partial: true })],
+    ['缺末页', () => ({ data: [row], hasMore: true })],
+    ['续页标志无效', () => ({ data: [], hasMore: 'true' })],
+    ['游标重复', () => ({ data: [], nextCursor: 'p2' })],
+    ['游标类型错', () => ({ data: [row], nextCursor: 2 })],
+    ['翻页中断', ({ cursor }) => { if (cursor) throw new Error('掉线'); return { data: [row], nextCursor: 'p2' }; }],
+    ['身份重复', () => ({ data: [row, row] })],
+    ['单个项目根损坏', () => ({ data: [{ ...row, roots: [...row.roots, {}] }] })],
+  ]) {
+    readProjects = read;
+    const seen = (await mirror.list()).result;
+    assert.equal(seen.ok, true, label);
+    assert.deepEqual(seen.value.items.map(item => item.sessionId), ['thread'], label);
+    await assert.rejects(sync.sync(), /project\/list|项目清单/, label);
+    assert.deepEqual(client.projects(), lastGood, label);
+    assert.deepEqual(registry.roots(), [kept], label);
+    assert.deepEqual(registry.pendingProjectDeletes(), [pending], label);
+    assert.equal(fs.readFileSync(configPath, 'utf8'), before, label);
+  }
+  assert.equal(fake.calls.some(call => call.method === 'project/delete'), false, '不能按半份清单向 Codex 补删');
+
+  readProjects = () => ({ data: [] });
+  assert.equal((await mirror.list()).result.ok, true);
+  const reopened = createWorkspaceRegistry({ configPath });
+  assert.deepEqual(reopened.roots(), [], '可读的空项目清单仍能收回登记');
+  assert.deepEqual(reopened.pendingProjectDeletes(), []);
+});
+
+test('项目清单经过带续页的空页和第二十页，直到明确的末页', async (t) => {
+  const { peer, fake } = mount(t, {
+    'project/list': ({ cursor }) => {
+      const n = Number(cursor || 0);
+      return { data: n === 4 ? [] : [{ id: String(n), roots: [{ path: path.resolve('project-' + n) }] }],
+        nextCursor: n < 21 ? String(n + 1) : null };
+    },
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'project/list', params: {} });
+  const reply = await peer.wait(message => message.id === 2);
+  assert.equal(reply.result.projects.length, 21);
+  assert.equal(reply.result.projects.at(-1).id, '21');
+  assert.equal(fake.calls.filter(call => call.method === 'project/list').length, 22);
+});
+
 async function expectNoMessage(peer, predicate, timeoutMs = 120) {
   let found = false;
   try {
@@ -356,6 +439,137 @@ test('session/new、发图提交、模型配置与流式回复', async (t) => {
     && message.params.update.sessionUpdate === 'state_update');
   assert.equal(idle.params.update.state, 'idle');
   assert.equal(idle.params.update.stopReason, 'end_turn');
+});
+
+test('派单只中断该次 turn/start 确认的厂商轮号，回执和旧终态迟到都不会关闭新轮', async (t) => {
+  let startEntered, secondEntered, confirmStart, confirmSecond, confirmInterrupt;
+  const entered = new Promise((resolve) => { startEntered = resolve; });
+  const nextEntered = new Promise((resolve) => { secondEntered = resolve; });
+  const firstStart = new Promise((resolve) => { confirmStart = resolve; });
+  const secondStart = new Promise((resolve) => { confirmSecond = resolve; });
+  const interrupt = new Promise((resolve) => { confirmInterrupt = resolve; });
+  let starts = 0;
+  const { child, fake, peer } = mount(t, {
+    'model/list': MODELS,
+    'turn/start': () => {
+      if (++starts === 1) { startEntered(); return firstStart; }
+      secondEntered();
+      return secondStart;
+    },
+    'turn/interrupt': () => interrupt,
+  });
+  await initialize(peer);
+  const sessionId = 'thread-1';
+  const send = (id, key) => peer.send({ jsonrpc: '2.0', id, method: 'session/prompt',
+    params: { sessionId, idempotencyKey: key, prompt: [{ type: 'text', text: '相同任务' }] } });
+  const lifecycle = (method, turn) => fake.emitter.emit('notification', { method, params: { threadId: sessionId, turn } });
+  const idle = () => peer.wait((m) => m.method === 'session/update' && m.params.update.state === 'idle');
+  send(31, 'mobile:A');
+  await entered;
+  lifecycle('turn/started', { id: 'vendor-A' });
+  // 全局通知没有投递身份，必须等到属于本发的 turn/start 回执。
+  assert.equal(await child.cancelPromptIfCurrent(sessionId, 'mobile:A'), false);
+  confirmStart({ turn: { id: 'vendor-A' } });
+  await peer.wait((m) => m.id === 31);
+  const stopping = child.cancelPromptIfCurrent(sessionId, 'mobile:A');
+  assert.deepEqual(fake.calls.filter((c) => c.method === 'turn/interrupt').map((c) => c.params), [{ threadId: sessionId, turnId: 'vendor-A' }]);
+  lifecycle('turn/completed', { id: 'vendor-A', status: 'completed' });
+  await idle();
+  send(32, 'mobile:B');
+  await nextEntered;
+  lifecycle('turn/started', { id: 'vendor-A' });
+  lifecycle('turn/completed', { id: 'vendor-A', status: 'interrupted' });
+  confirmSecond({ turn: { id: 'vendor-B' } });
+  await peer.wait((m) => m.id === 32);
+  lifecycle('turn/completed', { id: 'vendor-A', status: 'interrupted' });
+  lifecycle('turn/started', { id: 'vendor-B' });
+  lifecycle('turn/completed', { status: 'interrupted' });
+  confirmInterrupt({});
+  assert.equal(await stopping, true);
+  assert.equal(await child.cancelPromptIfCurrent(sessionId, 'mobile:A'), false);
+  lifecycle('turn/completed', { id: 'vendor-A', status: 'interrupted' });
+  assert.equal(await child.cancelPromptIfCurrent(sessionId, 'mobile:B'), true);
+  lifecycle('turn/completed', { id: 'vendor-B', status: 'completed' });
+  assert.equal((await idle()).params.update.stopReason, 'end_turn');
+  assert.deepEqual(fake.calls.filter((c) => c.method === 'turn/interrupt').map((c) => c.params.turnId), ['vendor-A', 'vendor-B']);
+});
+
+test('首次普通派单只收本发确认的轮，旧客户端仍可用无编号回执', async t => {
+  const acks = [];
+  const { child, fake } = mount(t, {
+    'model/list': MODELS, 'thread/start': THREAD,
+    'turn/start': () => new Promise(resolve => { acks.push(resolve); }),
+  });
+  const client = new AcpClient();
+  await client.connect({ command: 'codex-desktop', preferredVersion: 2, createProcess: () => child });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+  const lifecycle = (method, turn) => fake.emitter.emit('notification', { method, params: { threadId: sessionId, turn } });
+  const answer = (turnId, value) => fake.emitter.emit('notification', {
+    method: 'item/completed', params: { threadId: sessionId, turnId, item: { type: 'agentMessage', id: value, text: value } },
+  });
+  const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+  const send = requestId => mirror.prompt({ sessionId, requestId, content: [{ type: 'text', text: '派单' }] });
+
+  const first = send('mobile:original');
+  await waitFor(() => acks.length === 1);
+  lifecycle('turn/started', { id: 'older' });
+  answer('older', '外轮早到正文');
+  lifecycle('turn/completed', { id: 'older', status: 'interrupted' });
+  answer('original', '原轮提前到达的正文');
+  assert.equal(client.isBusy(sessionId), true);
+  assert.deepEqual(await ends(), []);
+  assert.ok(!(await mirror.history({ sessionId })).result.value.events.some(event => event.type === 'assistant/message'));
+  acks[0]({ turn: { id: 'original' } });
+  await new Promise(resolve => setImmediate(resolve));
+  lifecycle('turn/completed', { id: 'older', status: 'failed' });
+  lifecycle('turn/completed', { status: 'interrupted' });
+  fake.emitter.emit('notification', { method: 'item/agentMessage/delta',
+    params: { threadId: sessionId, turnId: 'older', itemId: 'late-old', delta: '外轮迟到增量' } });
+  answer('older', '外轮迟到正文');
+  assert.deepEqual(await ends(), [], '外轮与无轮号的通知都不能给这一发结账');
+  lifecycle('turn/started', { id: 'new-desktop-turn' });
+  answer('new-desktop-turn', '后来桌面轮的正文');
+  lifecycle('turn/completed', { id: 'original', status: 'failed', error: { message: '原轮真实错误' } });
+  await assert.rejects(first, /ACP 轮次失败/);
+  lifecycle('turn/completed', { id: 'new-desktop-turn', status: 'completed' });
+  const history = await ends();
+  assert.deepEqual(history.map(event => [event.data.turn, event.data.reason.kind]), [[1, 'error'], [2, 'completed']]);
+  assert.equal(history[0].data.reason.error.message, '原轮真实错误');
+  answer('older', '更迟的外轮正文');
+  const events = (await mirror.history({ sessionId })).result.value.events;
+  const answers = events.filter(event => event.type === 'assistant/message');
+  assert.deepEqual(answers.map(event => event.data.message.content[0].text), ['原轮提前到达的正文', '后来桌面轮的正文']);
+  assert.ok(answers[0].seq < history[0].seq && answers[1].seq > history[0].seq && answers[1].seq < history[1].seq);
+  assert.ok(!JSON.stringify(events).includes('外轮迟到增量'));
+
+  const early = send('mobile:early');
+  await waitFor(() => acks.length === 2);
+  lifecycle('turn/completed', { id: 'early', status: 'completed' });
+  lifecycle('turn/completed', { id: 'elsewhere', status: 'interrupted' });
+  assert.equal((await ends()).length, 2);
+  acks[1]({ turn: { id: 'early' } });
+  assert.equal((await early).result.ok, true);
+  // 没有投递号、旧回包也不带厂商轮号时，保留原来的普通会话入口。
+  const legacy = send(undefined);
+  await waitFor(() => acks.length === 3);
+  lifecycle('turn/completed', {});
+  acks[2]({});
+  assert.equal((await legacy).result.ok, true);
+  assert.deepEqual((await ends()).map(event => event.data.reason.kind), ['error', 'completed', 'completed', 'completed']);
+  const stopping = send(undefined);
+  await waitFor(() => acks.length === 4);
+  lifecycle('turn/started', { id: 'foreign' });
+  await client.cancel(sessionId);
+  assert.equal(fake.calls.filter(call => call.method === 'turn/interrupt').length, 0, '普通聊天点停止也要等本发回执');
+  acks[3]({ turn: { id: 'stop-this' } });
+  await waitFor(() => fake.calls.some(call => call.method === 'turn/interrupt'));
+  assert.deepEqual(fake.calls.filter(call => call.method === 'turn/interrupt').map(call => call.params.turnId), ['stop-this']);
+  lifecycle('turn/completed', { id: 'stop-this' });
+  await stopping;
+  assert.equal((await ends()).at(-1).data.reason.kind, 'unconfirmed', '仅确认厂商轮已结束，不推断停止或完成');
+  assert.equal(fake.calls.filter(call => call.method === 'turn/start').length, 4);
 });
 
 test('Codex 命令审批转成 ACP permission，并回传用户选择', async (t) => {
@@ -657,6 +871,197 @@ test('Codex 共享服务断开后自动重新连接', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(created.length, 2);
+});
+
+test('共享观察连接断开后从当前服务核实原轮，没有证据、旧连接晚到都不结账', async t => {
+  const dir = tempDir(t);
+  const kinds = ['completed', 'failed', 'interrupted', 'legacy', 'lost-receipt'];
+  const sessions = [], sockets = [], calls = [], reads = new Map();
+  let terminal = false;
+  fs.writeFileSync(path.join(dir, 'codex-app-server.json'), JSON.stringify({ port: 4545, owner: 'fixture' }));
+  function answer(method, params, socket) {
+    calls.push({ method, params, socket });
+    if (method === 'model/list') return MODELS;
+    if (method === 'thread/start') {
+      const id = kinds[sessions.length];
+      sessions.push(id);
+      return { thread: { id, cwd: '/tmp/demo' } };
+    }
+    if (method === 'turn/start') return params.threadId === 'legacy' ? {} : { turn: { id: 'vendor-' + params.threadId } };
+    if (method !== 'thread/read' || params.includeTurns !== true) return {};
+    const id = params.threadId, turnId = 'vendor-' + id;
+    const n = (reads.get(id) || 0) + 1;
+    reads.set(id, n);
+    const unrelated = { id: 'other', status: 'completed', items: [{ id: 'other-answer', type: 'agentMessage', text: '另一轮的答案' }] };
+    if (n === 1) throw new Error('暂时不可读');
+    if (n === 2) return { thread: { id: '另一会话', turns: [{ id: turnId, status: 'failed', items: [] }] } };
+    if (n === 3) return { thread: { id, turns: [unrelated] } };
+    if (n === 4) return { thread: { id, turns: [{ id: turnId, status: 'completed' }] } };
+    if (n === 5) return { thread: { id, turns: [{ id: turnId, status: 'completed', items: [{ id: 'lost-text', type: 'agentMessage' }] }] } };
+    const turn = { id: turnId, status: terminal ? id : 'inProgress',
+      items: [{ id: turnId + '-answer', type: 'agentMessage', text: '断线期间的原轮正文-' + id }],
+      ...(id === 'failed' && terminal ? { error: { message: '厂商原轮报错' } } : {}) };
+    return { thread: { id, turns: [turn, unrelated] } };
+  }
+  class SharedSocket extends EventEmitter {
+    constructor() {
+      super();
+      sockets.push(this);
+      setImmediate(() => this.emit('open'));
+    }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.id === undefined) return;
+      let reply;
+      try { reply = { id: request.id, result: answer(request.method, request.params, this) }; }
+      catch (error) { reply = { id: request.id, error: { code: -32603, message: error.message } }; }
+      if (request.method === 'turn/start' && request.params.threadId === 'lost-receipt') return;
+      setImmediate(() => this.emit('message', JSON.stringify(reply)));
+    }
+    close() { this.emit('close'); }
+    notice(method, threadId, turn) { this.emit('message', JSON.stringify({ method, params: { threadId, turn } })); }
+  }
+  const { child } = mount(t, {}, { dataDir: dir, turnRecoveryIntervalMs: 15,
+    backendFactory: () => createCodexDesktopBackend({
+      cliPath: '/fake/codex', dataDir: dir, keepServerOnClose: true, WebSocketImpl: SharedSocket,
+      isPortFree: async () => false, portOwner: async () => ({ pid: 42 }), ownerMatches: async () => true,
+      spawn: () => { throw new Error('观察原共享服务不应另起进程'); },
+    }) });
+  const client = new AcpClient();
+  await client.connect({ command: 'codex-desktop', preferredVersion: 2, createProcess: () => child });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  const results = new Map();
+  const history = async sessionId => (await mirror.history({ sessionId })).result.value.events;
+  for (const kind of kinds) {
+    const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+    assert.equal(sessionId, kind);
+    const sending = mirror.prompt({ sessionId, ...(['legacy', 'interrupted'].includes(kind) ? {} : { requestId: 'mobile:' + kind }),
+      content: [{ type: 'text', text: '同文' }] }).then(value => ({ value }), error => ({ error }));
+    results.set(kind, sending);
+  }
+  await waitFor(() => calls.filter(call => call.method === 'turn/start').length === kinds.length);
+  await new Promise(resolve => setImmediate(resolve));
+  sockets[0].close();
+  await waitFor(() => reads.get('completed') >= 1, 3000);
+  assert.equal(await child.cancelPromptIfCurrent('completed', 'mobile:completed'), false, '新连接未证实原轮在跑，不能中断它');
+  await waitFor(() => kinds.slice(0, 3).every(id => reads.get(id) >= 6), 3000);
+  sockets[0].notice('turn/completed', 'completed', { id: 'vendor-completed', status: 'failed' });
+  sockets[1].notice('turn/completed', 'completed', { id: 'other', status: 'completed' });
+  sockets[1].notice('turn/completed', 'legacy', { status: 'completed' });
+  for (const id of kinds) {
+    assert.equal(client.isBusy(id), true);
+    assert.ok(!(await history(id)).some(event => event.type === 'turn/end'));
+  }
+  terminal = true;
+  await waitFor(() => kinds.slice(0, 3).every(id => !client.isBusy(id)), 3000);
+  const observed = await Promise.all(kinds.slice(0, 3).map(id => results.get(id)));
+  assert.ok(observed[0].value.result.ok && observed[1].error && observed[2].value.result.ok);
+  for (const [id, reason] of [['completed', 'completed'], ['failed', 'error'], ['interrupted', 'aborted']]) {
+    sockets[0].notice('turn/started', id, { id: 'stale' });
+    sockets[0].notice('turn/completed', id, { id: 'stale', status: 'interrupted' });
+    const events = await history(id);
+    const ends = events.filter(event => event.type === 'turn/end');
+    assert.deepEqual(ends.map(event => [event.data.turn, event.data.reason.kind]), [[1, reason]]);
+    if (id === 'failed') assert.equal(ends[0].data.reason.error.message, '厂商原轮报错');
+    assert.deepEqual(events.filter(event => event.type === 'assistant/message').map(event => event.data.message.content[0].text),
+      ['断线期间的原轮正文-' + id]);
+  }
+  assert.equal(reads.has('legacy'), false, '没有原厂商轮号，不查询或猜测别的轮');
+  assert.equal(client.isBusy('legacy'), true);
+  assert.equal(reads.has('lost-receipt'), false, '厂商插入回执随断线丢失也不能按同文认领');
+  assert.equal(client.isBusy('lost-receipt'), true);
+  assert.equal(calls.filter(call => call.method === 'turn/start').length, kinds.length);
+  assert.ok(calls.filter(call => call.socket !== sockets[0]).every(call => ['initialize', 'thread/read'].includes(call.method)));
+});
+
+test('共享连接在线时，turn/start 写后超时保留同一 RPC，迟到回执只认原轮', async t => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'codex-app-server.json'), JSON.stringify({ port: 4545, owner: 'fixture' }));
+  const writes = [];
+  let socket;
+  class SharedSocket extends EventEmitter {
+    constructor() {
+      super();
+      socket = this;
+      setImmediate(() => this.emit('open'));
+    }
+    reply(id, body) { this.emit('message', JSON.stringify({ id, ...body })); }
+    send(raw) {
+      const { id, method, params } = JSON.parse(raw);
+      if (id === undefined) return;
+      if (method === 'turn/start') {
+        if (params.input[0].text === '未写') throw new Error('写入前连接已关闭');
+        writes.push({ id, params });
+        return;
+      }
+      let result = {};
+      if (method === 'thread/start' || method === 'thread/resume') result = THREAD;
+      if (method === 'thread/list') result = { data: params.archived ? [] : [THREAD.thread] };
+      if (method === 'model/list') result = MODELS;
+      this.reply(id, { result });
+    }
+    close() { this.emit('close'); }
+  }
+  const { child } = mount(t, {}, { dataDir: dir, backendFactory: () => createCodexDesktopBackend({
+    cliPath: '/fake/codex', dataDir: dir, keepServerOnClose: true, WebSocketImpl: SharedSocket, requestTimeoutMs: 30,
+    isPortFree: async () => false, portOwner: async () => ({ pid: 42 }), ownerMatches: async () => true,
+    spawn: () => { throw new Error('应复用共享连接'); },
+  }) });
+  const client = new AcpClient();
+  await client.connect({ command: 'codex-desktop', createProcess: () => child });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+  const updates = [];
+  mirror.subscribe((id, event) => { if (id === sessionId && event.type === 'session/summary') updates.push(event.summary); });
+  const send = label => mirror.prompt({ sessionId, requestId: 'mobile:' + label, content: [{ type: 'text', text: label }] })
+    .then(value => ({ value }), error => ({ error }));
+  const end = id => socket.emit('message', JSON.stringify({ method: 'turn/completed',
+    params: { threadId: sessionId, turn: { id, status: 'completed' } } }));
+  const ends = async () => (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+
+  const original = send('原单');
+  await waitFor(() => updates.some(row => row.unconfirmedPromptTurn === 1));
+  assert.equal((await mirror.list()).result.value.items.find(row => row.sessionId === sessionId).unconfirmedPromptTurn, 1);
+  assert.equal(writes.length, 1);
+  assert.equal(await client.cancelPromptIfCurrent(sessionId, 'mobile:原单'), false);
+  socket.reply('别的RPC', { result: { turn: { id: 'other' } } });
+  end('other');
+  end('original');
+  assert.equal(client.isBusy(sessionId), true);
+  assert.deepEqual(await ends(), []);
+  socket.reply(writes[0].id, { result: { turn: { id: 'original' } } });
+  await waitFor(() => !client.isBusy(sessionId));
+  assert.equal((await original).value.result.ok, true);
+  assert.ok(updates.some(row => row.unconfirmedPromptTurn === null));
+  assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]), [[1, 'completed']]);
+
+  const rejected = send('明确拒绝');
+  await waitFor(() => updates.some(row => row.unconfirmedPromptTurn === 2));
+  socket.reply(writes[1].id, { error: { code: -32000, message: '厂商拒绝本发' } });
+  assert.match((await rejected).error.message, /错误码 -32603/);
+  assert.equal((await ends())[1].data.reason.error.message, '厂商拒绝本发');
+  assert.match((await send('未写')).error.message, /错误码 -32603/);
+  assert.deepEqual(writes.map(write => write.params.input[0].text), ['原单', '明确拒绝']);
+  assert.deepEqual((await ends()).map(event => [event.data.turn, event.data.reason.kind]),
+    [[1, 'completed'], [2, 'error'], [3, 'error']]);
+});
+
+test('共享服务的实际进程退出仍把该进程正在执行的原轮记为失败', async t => {
+  const { child, fake } = mount(t, { 'model/list': MODELS, 'thread/start': THREAD, 'turn/start': { turn: { id: 'real' } } });
+  const client = new AcpClient();
+  await client.connect({ command: 'codex-desktop', createProcess: () => child });
+  const mirror = createSessionMirror(client);
+  t.after(() => { mirror.dispose(); client.close(); });
+  const { sessionId } = (await mirror.create({ cwd: '/tmp/demo' })).result.value;
+  const sending = mirror.prompt({ sessionId, requestId: 'mobile:real', content: [{ type: 'text', text: '任务' }] });
+  await waitFor(() => fake.calls.some(call => call.method === 'turn/start'));
+  fake.emitter.emit('exit', { code: 17, signal: null });
+  await assert.rejects(sending, /ACP 轮次失败/);
+  const ends = (await mirror.history({ sessionId })).result.value.events.filter(event => event.type === 'turn/end');
+  assert.deepEqual(ends.map(event => [event.data.turn, event.data.reason.kind]), [[1, 'error']]);
+  assert.equal(fake.calls.filter(call => call.method === 'turn/start').length, 1);
 });
 
 test('历史回放按游标翻页并回放工具过程，项目路径保留末尾空格', async (t) => {
@@ -1106,23 +1511,27 @@ test('macOS 重启桌面端按主进程路径判定，不把辅助进程当活�
   assert.doesNotMatch(macMainPattern('/Applications/ChatGPT.app'), /Sparkle|Updater|crashpad/);
 });
 
-test('Windows 重启桌面端走应用执行别名，结束与检测仍按真实进程名', async () => {
+test('Windows 重启桌面端走应用执行别名，记真实 ChatGPT.exe 进程号而不是别名 PID', async () => {
   const { defaultLaunchDesktop } = require('../src/vendor-adapters/codex-desktop.js');
   const appPath = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.900.1.0_x64__abc\\app\\ChatGPT.exe';
   const launchPath = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop.exe';
   const url = 'ws://127.0.0.1:4555';
   const spawnCalls = [];
   const execCalls = [];
+  let launched = false;
   const spawn = (command, args, options) => {
     spawnCalls.push({ command, args, options });
+    launched = true;
     return { pid: 99, unref() {} };
   };
   const execFile = (command, args, options, callback) => {
     execCalls.push({ command, args });
     const done = typeof options === 'function' ? options : callback;
-    if (typeof done === 'function') process.nextTick(done, null, '', '');
+    const stdout = command === 'tasklist' && args.includes('/FO') && launched
+      ? '"ChatGPT.exe","7777","Console","1","10,000 K"\n' : '';
+    if (typeof done === 'function') process.nextTick(done, null, stdout, '');
   };
-  await defaultLaunchDesktop(
+  const result = await defaultLaunchDesktop(
     { appPath, launchPath, url, platform: 'win32', env: {}, mode: 'restart' },
     { spawn, execFile, desktopWaitMs: 1 },
   );
@@ -1131,6 +1540,7 @@ test('Windows 重启桌面端走应用执行别名，结束与检测仍按真实
   assert.equal(spawnCalls[0].options.env.CODEX_APP_SERVER_WS_URL, url);
   assert.ok(execCalls.some((call) => call.command === 'taskkill' && call.args.includes('ChatGPT.exe')));
   assert.ok(!execCalls.some((call) => call.args.includes('chatgpt-desktop.exe')));
+  assert.deepEqual(result, { pids: [7777] }, '不能用别名进程号 99，要记真实ChatGPT.exe 的 PID');
 });
 
 test('每次 session/resume 都重放厂商历史，已有本地历史文件也不再跳过', async (t) => {
@@ -1373,6 +1783,55 @@ test('session/list 默认只列未归档线程，带 includeArchived 时把归�
     ['thread-1', false],
     ['thread-2', true],
   ]);
+});
+
+test('移动清单读完整个游标及归档册，任何一册缺失都不能冒充完整成功', async (t) => {
+  let archived = {};
+  const { peer } = mount(t, {
+    'thread/list': params => {
+      if (params.archived) return archived;
+      const n = Number(params.cursor || 0);
+      return { data: [{ id: `live-${n}` }], nextCursor: n < 10 ? String(n + 1) : null };
+    },
+    'project/list': { data: [] },
+  });
+  await initialize(peer);
+  let rpcId = 1;
+  const list = async () => {
+    const id = ++rpcId;
+    peer.send({ jsonrpc: '2.0', id, method: 'session/list', params: { includeArchived: true } });
+    return peer.wait(message => message.id === id);
+  };
+  for (archived of [{}, { data: [{}] }, { data: [], hasMore: true }, { data: [], nextCursor: 'repeat' }, { data: [{ id: 'live-0' }] }]) {
+    const response = await list();
+    assert.ok(response.error);
+    assert.equal(response.result, undefined);
+  }
+  archived = { data: [] };
+  const complete = await list();
+  assert.equal(complete.result.sessions.length, 11);
+  assert.equal(complete.result.sessions.at(-1).sessionId, 'live-10');
+});
+
+test('新建线程暂未列出时用缓存补行，宿主列过后真正删空不能由缓存复活', async (t) => {
+  let rows = [];
+  const { peer } = mount(t, {
+    'thread/start': { thread: { id: 'created', cwd: '/tmp/project' } },
+    'thread/list': params => ({ data: params.archived ? [] : rows }),
+    'project/list': { data: [] },
+  });
+  await initialize(peer);
+  peer.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: {} });
+  assert.equal((await peer.wait(message => message.id === 2)).result.sessionId, 'created');
+  const list = async id => {
+    peer.send({ jsonrpc: '2.0', id, method: 'session/list', params: { includeArchived: true } });
+    return (await peer.wait(message => message.id === id)).result.sessions.map(row => row.sessionId);
+  };
+  assert.deepEqual(await list(3), ['created']);
+  rows = [{ id: 'created' }];
+  assert.deepEqual(await list(4), ['created']);
+  rows = [];
+  assert.deepEqual(await list(5), []);
 });
 
 test('thread/archived 之后缓存行不再冒充未归档会话', async (t) => {

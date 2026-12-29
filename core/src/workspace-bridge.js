@@ -1,5 +1,6 @@
 'use strict';
 
+// 已配对桌面的 Agent 身份由宿主读取，归档与撤销同本地工作区登记一起落盘。
 // 2026-12-23：用途——手机侧工作区写桥接，改名/迁移/排序与会话归属全部原子落在登记状态里。
 // 2026-12-23：手机侧「添加工作区」是全文件系统浏览与采纳，路径不按已登记根划沙箱。
 // 只让写操作改 registry 自己的 JSON：登记与新建文件夹都不删目录、不碰用户已有文件。
@@ -381,7 +382,8 @@ function createWorkspaceBridge(options = {}) {
     }
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
     if (!sessionId) return fail('bad-request', 'sessionId 必须是非空字符串');
-    const result = fromRegistry(registry[method](sessionId), `workspace-${method}-failed`);
+    const source = (method === 'archiveSession' || method === 'unarchiveSession') ? options.archiveSource?.() : '';
+    const result = fromRegistry(source ? registry[method](sessionId, source) : registry[method](sessionId), `workspace-${method}-failed`);
     if (result.result.ok === false) return result;
     return ok({
       sessionId,

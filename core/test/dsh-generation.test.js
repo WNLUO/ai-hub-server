@@ -1,5 +1,10 @@
 'use strict';
 
+// 桌面项目读失败保留本地展示，核验与归档写入以应答时仍相同的 Agent 为准。
+// 内存镜像的历史也从指定事件之前取页，旧轮可以连续翻回起点。
+// 桌面回查从完整的同一盘面向前翻页，缺档、坏档或错误父地址均不可作证。
+// 2026-12-29：当前聊天取消只收尾被派发的原轮，未知结束原因原样保留。
+// 2026-12-29：用户确认调整旧约定，ACP 断线与不完整清单须报读失败，只有完整成功可清空。
 // 2026-12-12：验证 ACP 更新折成插件历史事件的那一段，不依赖真实 Agent 或插件包。
 // 2026-12-13：补上图片引用、流式增量、工具卡、交付卡与跨重启序号的形状守卫。
 // 2026-12-13：补 fork / search / selectModel / projections 的宿主语义与 apiProxy 出口守卫。
@@ -18,7 +23,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { createSessionMirror, createApiProxy } = require('../src/dsh-generation.js');
-const { createHistoryStore } = require('../src/history-store.js');
+const { createHistoryStore, encodeSessionFile } = require('../src/history-store.js');
 const { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TOTAL_BYTES } = require('../src/desktop-image-store.js');
 const { createInteractionBroker } = require('../src/interaction-broker.js');
 
@@ -86,7 +91,7 @@ test('ACP 会话映射成插件的会话摘要行，并带上工作区与预览�
   mirror.dispose();
 });
 
-test('会话列表带上 ACP 给的更新时间/预览/运行态；ACP 失败回结构化空列表', async () => {
+test('会话列表带上 ACP 给的更新时间/预览/运行态；ACP 断线不能报告删空', async () => {
   const acp = fakeAcp();
   acp.sessions = [{
     sessionId: 's1', title: '外部会话', cwd: '/tmp/project',
@@ -99,15 +104,52 @@ test('会话列表带上 ACP 给的更新时间/预览/运行态；ACP 失败回
   assert.equal(row.updatedAt, 1700000001000);
   assert.equal(row.lastMessage, '最后一句');
   assert.equal(row.running, true);
-  mirror.dispose();
-
-  const broken = fakeAcp();
-  broken.listSessions = async () => { throw new Error('ACP 断线'); };
-  const mirror2 = createSessionMirror(broken);
-  const empty = await mirror2.list();
+  acp.listSessions = async () => { throw new Error('ACP 断线'); };
+  const failed = await mirror.list();
+  assert.equal(failed.result.ok, false);
+  assert.equal(failed.result.error.code, 'host-session-list-degraded');
+  assert.equal(failed.result.value, undefined);
+  acp.listSessions = async () => ({ sessions: [] });
+  acp.connected = false;
+  assert.equal((await mirror.list()).result.ok, false, '已断线时旧式助手即使回零条也不能认账');
+  acp.connected = true;
+  const empty = await mirror.list();
   assert.equal(empty.result.ok, true);
   assert.deepEqual(empty.result.value.items, []);
-  mirror2.dispose();
+  assert.equal(empty.result.value.emptyConfirmed, true);
+  assert.equal(empty.result.value.complete, true);
+  mirror.dispose();
+});
+
+test('读完整个 ACP 清单才替换归档集合，第二页失败或形状坏时保留原集合', async (t) => {
+  const acp = fakeAcp();
+  acp.connected = true;
+  acp.can = (method) => method === 'session/archive';
+  const nativeArchived = new Set(['previous']);
+  const mirror = createSessionMirror(acp, null, null, null, fakeRegistry(), null, nativeArchived);
+  t.after(() => mirror.dispose());
+  const first = { sessions: [{ sessionId: 'active' }], nextCursor: 'page-2' };
+  let last;
+  acp.listSessions = async ({ includeArchived, cursor }) => {
+    assert.equal(includeArchived, true);
+    if (!cursor) return first;
+    assert.equal(cursor, 'page-2');
+    if (last instanceof Error) throw last;
+    return last;
+  };
+  for (last of [new Error('下一页掉线'), {}, { sessions: [null] },
+    { sessions: [], hasMore: true }, { sessions: [], nextCursor: 'page-2' }]) {
+    assert.equal((await mirror.list()).result.ok, false);
+    assert.deepEqual([...nativeArchived], ['previous']);
+  }
+  last = { sessions: [{ sessionId: 'archived', archived: true }] };
+  const complete = await mirror.list();
+  assert.deepEqual(complete.result.value.items.map(item => item.sessionId), ['active', 'archived']);
+  assert.deepEqual([...nativeArchived], ['archived']);
+  acp.listSessions = async () => ({ sessions: [] });
+  const empty = await mirror.list();
+  assert.equal(empty.result.value.emptyConfirmed, true, '工作区仍在时，会话也可以真的删光');
+  assert.deepEqual([...nativeArchived], []);
 });
 
 test('交互中间层的挂起卡会进会话摘要，供回前台与监控读取', async () => {
@@ -159,6 +201,13 @@ test('发消息后历史含轮次边界，增量与整段助手消息分别落�
   // 在手机侧永远停在运行中（2026-12-27 用户反馈）。
   assert.equal(events[5].data.reason.kind, 'completed');
   assert.ok(events.every((event, index) => index === 0 || event.seq > events[index - 1].seq));
+
+  const page = (await mirror.history({ sessionId: 's1', maxMessages: 2, beforeSeq: events[3].seq })).result.value;
+  assert.deepEqual(page.events, events.slice(1, 3));
+  assert.equal(page.hasMore, true);
+  const first = (await mirror.history({ sessionId: 's1', maxMessages: 2, beforeSeq: page.events[0].seq })).result.value;
+  assert.deepEqual(first.events, events.slice(0, 1));
+  assert.equal(first.hasMore, false);
 
   const listed = await mirror.list();
   assert.equal(listed.result.value.items[0].lastMessage, '你好\n世界');
@@ -400,6 +449,36 @@ test('取消会为正在跑的一轮补 turn/end，异常收尾折成 error', as
   mirror.dispose();
 });
 
+for (const protocolVersion of [1, 2]) {
+  test(`ACP v${protocolVersion} 当前聊天取消的迟到回执不结算新一轮或新草稿`, async (t) => {
+    const acp = fakeAcp();
+    acp.protocolVersion = protocolVersion;
+    let acknowledge;
+    let calls = 0;
+    acp.cancel = () => { calls++; return new Promise((resolve) => { acknowledge = resolve; }); };
+    const mirror = createSessionMirror(acp);
+    t.after(() => mirror.dispose());
+    const sessionId = 's1';
+    const update = (value) => acp.emit('update', { sessionId, update: value });
+    mirror.noteExternalPromptStart(sessionId, '第一轮');
+    const unsupported = await mirror.cancelTurn({ sessionId, turn: 1, requestId: 'mobile:A' });
+    assert.equal(unsupported.result.ok, false);
+    assert.equal(calls, 0);
+    const stopping = mirror.cancel({ sessionId });
+    assert.equal(calls, 1);
+    update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+    mirror.noteExternalPromptStart(sessionId, '第二轮');
+    update({ sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: '第二轮草稿' } });
+    const events = async () => (await mirror.history({ sessionId })).result.value.events;
+    const before = await events();
+    assert.ok(before.some((e) => e.type === 'assistant/chunk' && e.data.turn === 2));
+    acknowledge();
+    await stopping;
+    assert.deepEqual(await events(), before);
+    assert.equal((await mirror.list()).result.value.items[0].running, true);
+  });
+}
+
 test('同会话忙时 queue 串行等待、steer 报 session-busy；requestId 写进用户消息并作幂等键', async () => {
   const acp = fakeAcp();
   let calls = 0;
@@ -443,6 +522,43 @@ test('同会话忙时 queue 串行等待、steer 报 session-busy；requestId �
   assert.equal(users[0].data.source.rpcId, 'mobile-prompt-1');
   assert.equal(users[1].data.source.rpcId, 'mobile-prompt-2');
   mirror.dispose();
+});
+
+test('投递页只证明原会话完整落盘的固定切面，缺档、坏档和裁剪窗口仍可读但不作证', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-delivery-history-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createHistoryStore({ dir });
+  for (const seq of [3, 8, 15]) store.append('s1', { seq, type: 'turn/start', time: seq, data: { turn: seq } });
+  const mirror = createSessionMirror(fakeAcp(), store);
+  t.after(() => mirror.dispose());
+  const read = async (args, owner = mirror) => (await owner.history({ sessionId: 's1', deliveryProbe: true, maxMessages: 2, ...args })).result.value;
+  const head = await read({});
+  assert.deepEqual(head.events.map(row => row.seq), [8, 15]);
+  assert.equal(head.hasMore, true); assert.equal(head.cursor, 15);
+  assert(head.deliveryPage.source);
+  assert.deepEqual(head.deliveryPage, { kind: 'session-log-page-v1', source: head.deliveryPage.source,
+    sessionId: 's1', parentSessionId: '', beforeSeq: null, availableAfter: 15 });
+  const earlier = await read({ beforeSeq: 8, throughSeq: head.cursor });
+  assert.deepEqual(earlier.events.map(row => row.seq), [3]);
+  assert.equal(earlier.hasMore, false); assert.equal(earlier.cursor, head.cursor);
+  assert.deepEqual(earlier.deliveryPage, { ...head.deliveryPage, beforeSeq: 8 });
+  const child = await mirror.history({ sessionId: 's1', parentSessionId: 'other', deliveryProbe: true });
+  assert.equal(child.result.error.code, 'delivery-unknown');
+  assert.equal((await read({ sessionId: 'absent' })).deliveryPage, undefined);
+  await mirror.create({ cwd: '/tmp/project' });
+  assert.equal((await read({ sessionId: 's2' })).deliveryPage.availableAfter, -1);
+  store.append('s2', { seq: 16, time: 16, type: 'turn/start', data: {} });
+  store.replace('s2', 16, { seq: 16, time: 16, type: 'turn/start', data: { turn: 1 } });
+  const reopened = createSessionMirror(fakeAcp(), createHistoryStore({ dir }));
+  t.after(() => reopened.dispose());
+  assert.equal((await read({ sessionId: 's2' }, reopened)).deliveryPage.availableAfter, -1);
+  const limited = createSessionMirror(fakeAcp(), createHistoryStore({ dir, maxEvents: 2 }));
+  t.after(() => limited.dispose());
+  assert.equal((await read({}, limited)).deliveryPage, undefined);
+  fs.appendFileSync(path.join(dir, encodeSessionFile('s1')), '{broken\n');
+  const corrupt = await read({});
+  assert.equal(corrupt.deliveryPage, undefined);
+  assert.deepEqual(corrupt.events.map(row => row.seq), [8, 15]);
 });
 
 test('重启后从落盘事件续 seq 与轮号', async (t) => {
@@ -580,11 +696,38 @@ test('bridge 版 workspace.list 先同步 ACP 项目根再读清单，同步失�
   });
   assert.deepEqual(await broken.workspace.list({}), envelope({
     items: [{ path: '/tmp/existing' }, { path: '/tmp/codex-project' }],
+    stale: true, emptyConfirmed: false,
   }));
   assert.deepEqual(calls.slice(-2), [
     'syncWorkspace:fail',
     ['bridge.list', ['/tmp/existing', '/tmp/codex-project']],
   ]);
+});
+
+test('两种工作区入口区分旧空登记、断线和已连接且只支持本机登记的 Agent', async () => {
+  let source = 'desktop:a';
+  let broken = true;
+  const sync = async () => {
+    if (broken) throw new Error('项目清单暂不可读');
+    return { supported: false };
+  };
+  for (const bridge of [null, { list: async () => envelope({ items: [] }) }]) {
+    source = 'desktop:a'; broken = true;
+    const proxy = createApiProxy({}, () => [], null, null, bridge, null, sync, null, null, { source: () => source });
+    const stale = (await proxy.workspace.list({})).result.value;
+    assert.deepEqual(stale.items, []);
+    assert.equal(stale.stale, true);
+    assert.equal(stale.emptyConfirmed, false);
+    const request = { rpcId: 'mobile', method: 'workspace.list', payload: {} };
+    assert.equal((await proxy.workspace.list(request)).result.error.code, 'host-workspace-list-degraded');
+    source = ''; broken = false;
+    assert.equal((await proxy.workspace.list({})).result.value.stale, true);
+    source = 'desktop:local';
+    const local = (await proxy.workspace.list({})).result.value;
+    assert.deepEqual(local.items, []);
+    assert.equal(local.stale, undefined);
+    assert.equal((await proxy.workspace.list(request)).result.value.complete, true);
+  }
 });
 
 test('模型目录优先取 ACP 会话配置，本地 JSON 只作兜底', async () => {
@@ -1074,12 +1217,13 @@ test('ACP 退出时给仍在跑的轮次补 error 收尾，并放行排队的发
   mirror.dispose();
 });
 
-test('轮次收尾词汇统一成插件认的四种结局，回复完不再停在运行中', async () => {
+test('轮次收尾保留明确结局或未核实的原因，回复完不再停在运行中', async () => {
   const cases = [
     ['end_turn', 'completed'],
     ['cancelled', 'aborted'],
     ['max_tokens', 'max-tokens'],
     ['failed', 'error'],
+    ['unconfirmed', 'unconfirmed'],
   ];
   for (const [raw, expected] of cases) {
     const acp = fakeAcp();
@@ -1180,6 +1324,20 @@ test('Agent 没声明原生归档时，归档照旧只写本地登记', async ()
   const archived = await proxy.workspace.archiveSession({ sessionId: 's1' });
   assert.equal(archived.result.ok, true);
   assert.deepEqual(native, []);
+});
+
+test('切换 Agent 后，前一 Agent 的异步归档不进入新 Agent 的本机登记或原生集合', async () => {
+  let source = 'desktop:a', finish;
+  const native = new Set();
+  const calls = [];
+  const bridge = { archiveSession: ({ sessionId }) => { calls.push(sessionId); return envelope({ sessionId }); } };
+  const write = { source: () => source, supported: () => true, set: () => new Promise(resolve => { finish = resolve; }) };
+  const proxy = createApiProxy({}, () => [], null, null, bridge, null, null, null, native, write);
+  const pending = proxy.workspace.archiveSession({ sessionId: 'shared' });
+  source = 'desktop:b'; finish();
+  assert.equal((await pending).result.ok, false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual([...native], []);
 });
 
 test('workspace.list 的归档集合 = 本地登记 ∪ Codex 原生那份', async () => {

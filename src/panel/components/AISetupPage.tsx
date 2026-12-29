@@ -1,3 +1,5 @@
+// 2026-12-29：反馈 8396:24606 —— 实名确认改为只读预检，明确未实名才拦，接口不可用/网络失败按未知放行。
+// 2026-12-29：反馈 8345:24550（拍板保持默认 Terminate）—— 抢占式回收即释放实例和系统盘，开始部署前写清数据丢失风险。
 // 2026-12-25：按量档整体改为抢占式实例（SpotAsPriceGo），页面文案写清按秒计费与回收风险。
 // 2026-12-15：一键搭建网络引导页：逐步引导布局，状态读写本机接口，截图点击放大。
 // 2026-12-15：失败通知正文固定取 state.notice，重试时状态字样变化不再换错误正文、不再重投。
@@ -196,6 +198,8 @@ export function AISetupPage() {
   const [launchError, setLaunchError] = useState('')
   const [introExpanded, setIntroExpanded] = useState(false)
   const [realNameDialog, setRealNameDialog] = useState(false)
+  const [realnameChecking, setRealnameChecking] = useState(false)
+  const [realnameBlocked, setRealnameBlocked] = useState('')
   const [shotIndex, setShotIndex] = useState(0)
   const [cliDialog, setCliDialog] = useState(false)
   const [cliSteps, setCliSteps] = useState<string[]>([])
@@ -665,6 +669,22 @@ export function AISetupPage() {
       region: regionOverride || (step === 5 && !state.region ? 'cn-chengdu' : state.region),
     })
   }
+  const confirmRealName = async () => {
+    if (realnameChecking) return
+    setRealnameChecking(true)
+    try {
+      const reply = await apiGet<{ certified?: boolean | null }>('/api/relay/agent/setup-realname', { timeoutMs: 9000 })
+      if (reply.certified === false) {
+        setRealnameBlocked('阿里云返回这个主账号还没完成实名认证，请先到阿里云账号中心完成实名，再点「我已实名，继续」。')
+        return
+      }
+    } catch { /* 接口不可用/网络失败按未知放行，不把失败当未实名 */ } finally {
+      setRealnameChecking(false)
+    }
+    setRealnameBlocked('')
+    setRealNameDialog(false)
+    patch({ step: 3 })
+  }
   const next = () => {
     if (state.step === 4 && shotIndex < SHOTS.length) {
       if (shotIndex === 5 && (!accessKeyId.trim() || !accessKeySecret.trim())) {
@@ -917,7 +937,7 @@ export function AISetupPage() {
                     关于费用<span className="font-semibold text-error">（钱都交给阿里云，我们一分不收）</span>
                   </p>
                   <div className="mt-3 overflow-hidden rounded-lg border border-border">
-                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量档采用抢占式实例，按秒计费、需预充值 100 元，可能被阿里云回收，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
+                    <img src={billingPlans} alt="包年包月：1 个月 9 元、1 年 71.4 元、2 年 120.6 元、3 年 140.58 元、5 年 168 元；按量档采用抢占式实例，按秒计费、需预充值 100 元，可能被阿里云回收，回收后实例和系统盘数据会被释放、无法找回，余额可提现、不用可退款；不满意可在阿里云「费用与成本 - 资源退订」申请退款" className="block w-full" />
                   </div>
                 </div>
                 <div className="rounded-xl border border-border p-4 text-left">
@@ -1202,7 +1222,7 @@ export function AISetupPage() {
 
             {state.step === 6 && (
               <>
-                <p className="text-foreground-muted">{state.billing === 'five-years' ? '包年包月会先生成一笔未支付订单，你付完款 AI 才会开始开机器。' : '抢占式按市场价从账户余额按秒扣钱，可能被阿里云回收；先确认余额够不够。'}</p>
+                <p className="text-foreground-muted">{state.billing === 'five-years' ? '包年包月会先生成一笔未支付订单，你付完款 AI 才会开始开机器。' : '抢占式按市场价从账户余额按秒扣钱；阿里云可能随时回收，回收后实例和系统盘数据会被释放、无法找回。先确认余额够不够，想避免请改选包年包月。'}</p>
                 <div className="space-y-3">
                   {(state.billing === 'five-years'
                     ? ['确认地域与套餐', '生成未支付订单', '去账单页付款', 'AI 开始配置']
@@ -1252,7 +1272,7 @@ export function AISetupPage() {
                     ) : (
                       <>
                         <p className="font-medium text-foreground-strong">余额充足（{balance} 元），可以继续了。</p>
-                        <p className="mt-1 text-foreground-muted">抢占式不用先付款，接下来会按市场价开机器、按秒扣费；阿里云可能提前 5 分钟通知后回收实例，回收后隧道会断，想长期稳定可选包年包月。</p>
+                        <p className="mt-1 text-foreground-muted">抢占式不用先付款，接下来会按市场价开机器、按秒扣费；阿里云可能随时回收实例，回收后实例和系统盘数据会被释放、无法找回。想长期稳定、避免数据丢失，请回上一步改选包年包月。</p>
                       </>
                     )}
                   </div>
@@ -1263,6 +1283,9 @@ export function AISetupPage() {
             {state.step === 7 && (
               <>
                 <p className="text-foreground-muted">接下来是自动化流程：脚本会把服务器、公网 IP、frps 和插件配置一次做完；出问题会通知 AI 处理。这一步会真实创建云资源、产生费用。</p>
+                {state.billing === 'payg' ? (
+                  <p className="text-sm leading-6 text-error">当前按量档是抢占式实例：阿里云可能随时回收，回收后实例和系统盘数据会被释放、无法找回；需要长期保留请回上一步改选包年包月。</p>
+                ) : null}
                 {lanPort && lanPort !== 51887 ? (
                   <div className="rounded-lg border border-error p-4 text-sm">
                     <p className="text-error">本机面板现在监听 {lanPort}，一键搭建的隧道固定连 51887；先把控制台里的局域网端口改回 51887，再点开始部署，否则装完手机也连不上。</p>
@@ -1381,11 +1404,12 @@ export function AISetupPage() {
             <h2 className="text-xl font-semibold text-foreground-strong">请确认您已在阿里云实名。</h2>
             <p className="mt-2 text-sm leading-6 text-foreground-muted">实名后，阿里云账号中心的「我的主体」会显示你的主体信息，就像下面这样：</p>
             <img className="mt-4 w-full rounded-lg border border-border" src={shotRealName} alt="阿里云实名后的账号中心概览" />
+            {realnameBlocked ? <p className="mt-3 text-sm leading-6 text-error">{realnameBlocked}</p> : null}
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
               <a className="rounded-lg border border-border px-4 py-2.5 text-sm text-foreground-strong" href="https://myaccount.console.aliyun.com/overview" target="_blank" rel="noreferrer">我还没有实名 点我去实名认证</a>
               <div className="flex items-center gap-2">
                 <button type="button" className="rounded-lg border border-border px-4 py-2.5 text-sm" onClick={() => setRealNameDialog(false)}>返回</button>
-                <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground" onClick={() => { setRealNameDialog(false); patch({ step: 3 }) }}>我已实名，继续</button>
+                <button type="button" className="rounded-lg bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground" disabled={realnameChecking} onClick={() => { void confirmRealName() }}>{realnameChecking ? '正在检查实名状态…' : '我已实名，继续'}</button>
               </div>
             </div>
           </div>
@@ -1431,6 +1455,9 @@ export function AISetupPage() {
               <p>带宽：{state.bandwidth} Mbps</p>
               <p>价格：{state.billing === 'payg' ? (hourlyPrice ? `${hourlyPrice.toFixed(4)} 元/小时（抢占式市场价，按秒计费）` : '抢占式价格查询中') : (termPrice ? `${termPrice} 元` : '价格查询中')}</p>
             </div>
+            {state.billing === 'payg' ? (
+              <p className="mt-4 text-sm leading-6 text-error">按量档是抢占式实例，阿里云可能随时回收；回收后实例和系统盘数据会被释放、无法找回。想避免请回上一步改选包年包月。</p>
+            ) : null}
             {!selectedRegion ? (
               <p className="mt-4 text-sm text-error">地区还没选好，先回去选一个再继续。</p>
             ) : null}

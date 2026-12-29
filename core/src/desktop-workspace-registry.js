@@ -1,5 +1,7 @@
 'use strict';
 
+// 已知 Agent 的归档与旧编号一起原子落盘，重启后仍能区分另一 Agent 的同号会话。
+// 2026-12-29：项目清单和本地登记共用根目录判据，目录暂未挂载时仍按原路径识别。
 // 2026-12-23：用途——桌面端工作区登记：路径哈希 id、原子落盘与原地更新，顺带持久工作区顺序与会话归属。
 // 2026-12-16：路径按原样保存，末尾空格属于目录名，不当普通文本裁掉。
 // 2026-12-12：桌面端工作区登记。登记只由本机配置口调用，手机请求只能经
@@ -11,6 +13,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { projectRoot } = require('./desktop-project-list.js');
 
 const STATE_VERSION = 1;
 
@@ -58,6 +61,7 @@ function emptyState() {
     workspaces: [],
     workspaceOrder: [],
     archivedSessionIds: [],
+    archiveOwners: [],
     pinnedSessionIds: [],
     pendingProjectDeletes: [],
   };
@@ -121,11 +125,16 @@ function loadState(configPath) {
     if (!workspaceOrder.includes(item.workspaceId)) workspaceOrder.push(item.workspaceId);
   }
 
+  const archivedSessionIds = uniqueStrings(data.archivedSessionIds);
+  const archivedIds = new Set(archivedSessionIds);
+  const archiveOwners = (Array.isArray(data.archiveOwners) ? data.archiveOwners : [])
+    .filter(row => archivedIds.has(row?.sessionId) && typeof row.source === 'string' && row.source.startsWith('desktop:') && row.source.length > 8);
   return {
     version: STATE_VERSION,
     workspaces,
     workspaceOrder,
-    archivedSessionIds: uniqueStrings(data.archivedSessionIds),
+    archivedSessionIds,
+    archiveOwners,
     pinnedSessionIds: uniqueStrings(data.pinnedSessionIds),
     pendingProjectDeletes: uniqueStrings(data.pendingProjectDeletes)
       .filter((dir) => path.isAbsolute(dir))
@@ -156,14 +165,6 @@ function normalizeForRegister(input) {
   }
   if (!stat.isDirectory()) return { error: `路径不是目录: ${target}` };
   return { value: target };
-}
-
-/** 项目清单里的根路径只做绝对路径归一，不要求此刻存在（外接盘没挂上也要留在清单里）。 */
-function projectRoot(input) {
-  if (typeof input !== 'string' || input === '') return '';
-  if (input.includes('\0') || !path.isAbsolute(input)) return '';
-  if (input.split(/[\\/]+/).includes('..')) return '';
-  return path.resolve(input);
 }
 
 function isDirectory(target) {
@@ -465,17 +466,35 @@ function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
     return [...state.pendingProjectDeletes];
   }
 
-  function changeSessionFlag(kind, sessionId, present) {
+  function changeSessionFlag(kind, sessionId, present, source = '') {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') {
       return failure('bad-request', 'sessionId 必须是非空字符串');
     }
     const id = sessionId.trim();
-    const ids = kind === 'archived' ? state.archivedSessionIds : state.pinnedSessionIds;
-    const index = ids.indexOf(id);
-    if (present && index < 0) ids.push(id);
-    else if (!present && index >= 0) ids.splice(index, 1);
-    else return { ok: true, sessionId: id, changed: false };
-    persist();
+    const field = kind === 'archived' ? 'archivedSessionIds' : 'pinnedSessionIds';
+    const previousIds = state[field];
+    const hadId = previousIds.includes(id);
+    const previousOwners = state.archiveOwners;
+    let owners = previousOwners;
+    if (kind === 'archived') {
+      if (present && source && !owners.some(row => row.sessionId === id && row.source === source)) {
+        owners = owners.concat({ sessionId: id, source });
+      } else if (!present) {
+        owners = owners.filter(row => row.sessionId !== id || (source && row.source !== source));
+        // 两个 Agent 可以分别归档同一编号。撤销其中一个不撤销另一份登记。
+        present = owners.some(row => row.sessionId === id);
+      }
+    }
+    if (present === hadId && owners.length === previousOwners.length) {
+      return { ok: true, sessionId: id, changed: false };
+    }
+    state.archiveOwners = owners;
+    if (present !== hadId) state[field] = present ? previousIds.concat(id) : previousIds.filter(value => value !== id);
+    try { persist(); } catch (error) {
+      state.archiveOwners = previousOwners;
+      state[field] = previousIds;
+      throw error;
+    }
     return { ok: true, sessionId: id, changed: true };
   }
 
@@ -512,8 +531,9 @@ function createWorkspaceRegistry({ configPath, initialRoots = [] } = {}) {
     clearProjectDelete,
     pendingProjectDeletes,
     workspaceOrder: () => [...state.workspaceOrder],
-    archiveSession: (sessionId) => changeSessionFlag('archived', sessionId, true),
-    unarchiveSession: (sessionId) => changeSessionFlag('archived', sessionId, false),
+    archiveSession: (sessionId, source) => changeSessionFlag('archived', sessionId, true, source),
+    unarchiveSession: (sessionId, source) => changeSessionFlag('archived', sessionId, false, source),
+    archivedSessionIdsFor: source => state.archiveOwners.filter(row => row.source === source).map(row => row.sessionId),
     pinSession: (sessionId) => changeSessionFlag('pinned', sessionId, true),
     unpinSession: (sessionId) => changeSessionFlag('pinned', sessionId, false),
     archivedSessionIds,

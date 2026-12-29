@@ -5,6 +5,7 @@
 // 外壳不更新、不重启，用户从安装那一次之后不再走安装流程。
 // 2026-12-26：指针写失败时清掉已解的新版本目录；指针落地后重启失败不再回收新版本。
 // 2026-12-28：清单请求带时间戳并禁缓存，签名线路返回的地址也可异步提供。
+// 2026-12-29：清单探测改成并发短超时、按版本择优；直连超时缩短以便更快切镜像。
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -17,8 +18,8 @@ const {
 } = require('./package-manager.js');
 
 const NODE_BIN = process.platform === 'win32' ? 'node.exe' : 'node';
-const MANIFEST_TIMEOUT_MS = 15_000;
-const DOWNLOAD_DIRECT_TIMEOUT_MS = 60_000;
+const MANIFEST_TIMEOUT_MS = 5_000;
+const DOWNLOAD_DIRECT_TIMEOUT_MS = 20_000;
 const DOWNLOAD_MIRROR_TIMEOUT_MS = 300_000;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 
@@ -79,12 +80,14 @@ function createCoreUpdater({
   runCommand = defaultRunCommand,
   target = targetKey(),
   logger = () => {},
+  onStage = null,
   restart = () => { setTimeout(() => process.exit(0), 300); },
 } = {}) {
   const home = path.resolve(dataHome);
   const versionsDir = path.join(home, 'versions');
   const pointerFile = path.join(home, 'current-resources.json');
   const log = typeof logger === 'function' ? logger : () => {};
+  const stage = typeof onStage === 'function' ? onStage : () => {};
   const urlsOf = typeof manifestUrls === 'function' ? manifestUrls : () => manifestUrls;
 
   function currentVersion() {
@@ -105,7 +108,8 @@ function createCoreUpdater({
 
   async function fetchManifest() {
     const urls = (await urlsOf()) || [];
-    let lastError = null;
+    const stamp = Date.now();
+    const candidates = [];
     for (const raw of urls) {
       const url = String(raw || '');
       if (!url) continue;
@@ -113,28 +117,40 @@ function createCoreUpdater({
         ? ['', ...GITHUB_MIRROR_PREFIXES.map((prefix) => prefix.replace(/\/+$/, '') + '/')]
         : [''];
       for (const prefix of mirrors) {
-        try {
-          const target = `${prefix}${url}${url.includes('?') ? '&' : '?'}t=${Date.now()}`;
-          const response = await fetchImpl(target, {
-            redirect: 'follow',
-            cache: 'no-store',
-            signal: timeoutSignal(MANIFEST_TIMEOUT_MS),
-          });
-          if (!response || response.ok !== true) throw new Error(`HTTP ${response ? response.status : 0}`);
-          const data = await response.json();
-          if (!data || typeof data.version !== 'string' || !data.platforms || typeof data.platforms !== 'object') {
-            throw new Error('核心更新清单格式不对');
-          }
-          return data;
-        } catch (error) {
-          lastError = error;
-        }
+        const target = `${prefix}${url}${url.includes('?') ? '&' : '?'}t=${stamp}`;
+        if (!candidates.includes(target)) candidates.push(target);
       }
     }
-    throw new Error(`取不到核心更新清单（${lastError && lastError.message ? lastError.message : '网络不可用'}）`);
+    if (!candidates.length) throw new Error('没有可用的核心更新清单地址');
+    // 所有候选并发、每条短超时；一轮结束就算完，不再把 15 秒超时逐条累加成几分钟。
+    const started = Date.now();
+    const settled = await Promise.allSettled(candidates.map(async (target) => {
+      const response = await fetchImpl(target, {
+        redirect: 'follow',
+        cache: 'no-store',
+        signal: timeoutSignal(MANIFEST_TIMEOUT_MS),
+      });
+      if (!response || response.ok !== true) throw new Error(`HTTP ${response ? response.status : 0}`);
+      const data = await response.json();
+      if (!data || typeof data.version !== 'string' || !data.platforms || typeof data.platforms !== 'object') {
+        throw new Error('核心更新清单格式不对');
+      }
+      return { data, elapsedMs: Date.now() - started };
+    }));
+    const found = settled
+      .filter((entry) => entry.status === 'fulfilled')
+      .map((entry) => entry.value);
+    if (!found.length) {
+      const error = settled.find((entry) => entry.status === 'rejected')?.reason;
+      throw new Error(`取不到核心更新清单（${error && error.message ? error.message : '网络不可用'}）`);
+    }
+    // 镜像可能缓存旧清单：先按版本择优，同版本再取最快的一条，避免先回来的旧缓存把用户留在新版之外。
+    found.sort((a, b) => compareVersions(b.data.version, a.data.version) || a.elapsedMs - b.elapsedMs);
+    return found[0].data;
   }
 
   async function check() {
+    stage('正在检查核心清单');
     const current = currentVersion();
     if (!target) return { ok: false, error: `不支持的平台: ${process.platform}-${process.arch}` };
     try {
@@ -159,6 +175,7 @@ function createCoreUpdater({
 
   async function install(plan) {
     if (!plan || !plan.sources || !plan.sources.length) return { ok: false, error: '没有可下载的核心包' };
+    stage('正在下载核心包');
     const version = plan.latestVersion;
     const candidates = candidatesOf(plan.sources);
     const installDir = path.join(versionsDir, `AI-HUB-Server@${version}-${Date.now()}-${process.pid}`);
