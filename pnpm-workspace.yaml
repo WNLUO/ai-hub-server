@@ -1,2 +1,2 @@
 minimumReleaseAgeExclude:
-  - dsh-mobile-plugin@0.5.232
+  - dsh-mobile-plugin@0.5.232 || 0.5.235

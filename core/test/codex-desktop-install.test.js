@@ -2,6 +2,7 @@
 
 // 2026-12-15：Codex 桌面端安装识别测试。只建临时目录和假文件，不起真实进程、不读真实凭据。
 // 2026-12-28：补 Windows MSIX 的执行别名、CLI 缓存位置与副本准备（主程序 + 辅助程序）守卫。
+// 2026-12-31：补 Windows 标准用户列不出 WindowsApps、包内 CLI 缺失时从执行别名与用户目录哈希 CLI 识别。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -131,4 +132,86 @@ test('不支持的平台明确返回 unsupported-platform', () => {
   const result = detectCodexDesktop({ platform: 'linux', env: {} });
   assert.equal(result.found, false);
   assert.equal(result.reason, 'unsupported-platform');
+});
+
+test('Windows 列不出 WindowsApps 时：从执行别名反查应用，并用用户目录哈希 CLI', (t) => {
+  const dir = tempDir(t);
+  const local = path.join(dir, 'local');
+  const app = path.join(dir, 'WindowsApps', 'OpenAI.Codex_26.900.1.0_x64__abc', 'app', 'ChatGPT.exe');
+  const cli = path.join(local, 'OpenAI', 'Codex', 'bin', 'd4f3af0af09861c7', 'codex.exe');
+  const alias = path.join(local, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  touch(cli);
+  touch(alias);
+  const restricted = {
+    ...fs,
+    readdirSync(target, options) {
+      if (String(target).includes('WindowsApps')) {
+        const error = new Error('EACCES');
+        error.code = 'EACCES';
+        throw error;
+      }
+      return fs.readdirSync(target, options);
+    },
+    readlinkSync(target) {
+      if (String(target) === alias) return app;
+      return fs.readlinkSync(target);
+    },
+  };
+  const result = detectCodexDesktop({
+    platform: 'win32',
+    env: { ProgramFiles: dir, LOCALAPPDATA: local },
+    fs: restricted,
+    homeDir: dir,
+    dataDir: path.join(dir, 'data'),
+  });
+  assert.equal(result.found, true);
+  assert.equal(result.appPath, app);
+  assert.equal(result.launchPath, alias);
+  assert.equal(result.cliPath, cli);
+  assert.equal(result.needsCliCopy, false);
+  assert.equal(result.appName, 'ChatGPT');
+  assert.equal(prepareCodexDesktopCli(result, { fs: restricted }).ok, true);
+});
+
+test('Windows 包内 CLI 不存在时退回用户目录哈希 CLI，应用仍走执行别名', (t) => {
+  const dir = tempDir(t);
+  const root = path.join(dir, 'WindowsApps', 'OpenAI.Codex_26.900.1.0_x64__abc');
+  const app = path.join(root, 'app', 'ChatGPT.exe');
+  const local = path.join(dir, 'local');
+  const alias = path.join(local, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const cli = path.join(local, 'OpenAI', 'Codex', 'bin', 'd4f3af0af09861c7', 'codex.exe');
+  touch(app);
+  touch(alias);
+  touch(cli);
+  const result = detectCodexDesktop({
+    platform: 'win32',
+    env: { ProgramFiles: dir, LOCALAPPDATA: local },
+    homeDir: dir,
+    dataDir: path.join(dir, 'data'),
+  });
+  assert.equal(result.found, true);
+  assert.equal(result.appPath, app);
+  assert.equal(result.launchPath, alias);
+  assert.equal(result.cliPath, cli);
+  assert.equal(result.needsCliCopy, false);
+});
+
+test('Windows 尊重 CODEX_CLI_PATH 覆盖；只有别名没有可用 CLI 时明确报 cli-missing', (t) => {
+  const dir = tempDir(t);
+  const local = path.join(dir, 'local');
+  const alias = path.join(local, 'Microsoft', 'WindowsApps', 'chatgpt-desktop.exe');
+  const cli = path.join(dir, 'custom-codex.exe');
+  touch(alias);
+  touch(cli);
+  const base = { platform: 'win32', env: { ProgramFiles: dir, LOCALAPPDATA: local }, homeDir: dir };
+  const missing = detectCodexDesktop(base);
+  assert.equal(missing.found, false);
+  assert.equal(missing.reason, 'cli-missing');
+  const overridden = detectCodexDesktop({
+    ...base,
+    env: { ...base.env, CODEX_CLI_PATH: cli },
+  });
+  assert.equal(overridden.found, true);
+  assert.equal(overridden.cliPath, cli);
+  assert.equal(overridden.needsCliCopy, false);
 });

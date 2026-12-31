@@ -5,8 +5,12 @@
 // 也可能被用户复制到 %LOCALAPPDATA%\OpenAI\Codex\bin。识别不到就明确返回原因，不硬猜。
 // 2026-12-28：Windows 的 WindowsApps 安装目录限制外部直接启动；补可运行 CLI 副本的缓存位置与
 // 准备函数、桌面应用执行别名（launchPath），否则内置 CLI 与桌面窗口都会 EPERM。
+// 2026-12-31：Windows 标准用户可能列不出或读不到 WindowsApps 包里的文件，且较新的桌面端会把
+// 可运行 CLI 放到 %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\ 下；改从 AppExecLink 别名反查真实
+// 应用路径，并识别这份本地 CLI，避免 Windows 上扫出 0 个 Agent。
 
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -126,7 +130,7 @@ function isWindowsAppsPath(target, env, pathModule) {
 }
 
 /** Windows 应用执行别名（AppExecLink）在 Node 里 stat 会 EACCES，只能用 lstat 判断有没有。 */
-function windowsLaunchAlias(fsys, env, pathModule, homeDir) {
+function windowsAliasInfo(fsys, env, pathModule, homeDir) {
   const local = text(env.LOCALAPPDATA) || pathModule.join(homeDir || os.homedir(), 'AppData', 'Local');
   const dir = pathModule.join(local, 'Microsoft', 'WindowsApps');
   for (const name of WINDOWS_DESKTOP_ALIASES) {
@@ -134,26 +138,79 @@ function windowsLaunchAlias(fsys, env, pathModule, homeDir) {
     try {
       if (typeof fsys.lstatSync === 'function') {
         fsys.lstatSync(alias);
-        return alias;
+        let appPath = '';
+        // AppExecLink 是重定位点：readlinkSync 不需要列 WindowsApps，就能拿到包内真实 exe 路径。
+        try {
+          if (typeof fsys.readlinkSync === 'function') {
+            appPath = text(fsys.readlinkSync(alias));
+          }
+        } catch {
+          // 别名读不到目标时仍按别名存在处理，调用方再退回其他探测。
+        }
+        return { alias, appPath };
       }
     } catch {
       // 换下一个别名，或退回到 existsSync 再判一次。
     }
     try {
-      if (fsys.existsSync(alias)) return alias;
+      if (fsys.existsSync(alias)) return { alias, appPath: '' };
     } catch {
       // 没有这个别名。
     }
   }
-  return '';
+  return { alias: '', appPath: '' };
 }
 
 function windowsCliCachePath({ cliPath, dataDir, pathModule }) {
   const parts = String(cliPath || '').split(/[\\/]+/).filter(Boolean);
   const packageDir = parts.find((part) => /^OpenAI\.Codex_/i.test(part)) || '';
-  if (!packageDir) return cliPath;
-  const safe = packageDir.replace(/[^A-Za-z0-9._-]/g, '_');
+  // 包名变化时不退回原路径（会和源文件同路径自复制），改用稳定哈希做缓存目录名。
+  const safe = packageDir
+    ? packageDir.replace(/[^A-Za-z0-9._-]/g, '_')
+    : crypto.createHash('sha1').update(String(cliPath || '')).digest('hex').slice(0, 16);
   return pathModule.join(text(dataDir), WINDOWS_CLI_RUNTIME_DIR, safe, pathModule.basename(cliPath));
+}
+
+/**
+ * 桌面端自己放在用户目录里的可运行 CLI：Codex 桌面端会把内置 CLI 重定位到
+ * %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe，标准用户无需读 WindowsApps 就能执行。
+ * CODEX_CLI_PATH 是 Codex 官方的环境覆盖，优先级最高。
+ */
+function windowsLocalCli(fsys, env, pathModule, homeDir) {
+  const candidates = [];
+  const override = text(env.CODEX_CLI_PATH);
+  if (override) candidates.push(override);
+  const local = text(env.LOCALAPPDATA) || pathModule.join(homeDir || os.homedir(), 'AppData', 'Local');
+  const bin = pathModule.join(local, 'OpenAI', 'Codex', 'bin');
+  candidates.push(
+    pathModule.join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
+    pathModule.join(local, 'OpenAI', 'Codex', 'resources', 'codex.exe'),
+    pathModule.join(bin, 'codex.exe'),
+  );
+  let hashed = [];
+  try {
+    hashed = fsys.readdirSync(bin, { withFileTypes: true });
+  } catch {
+    // 还没重定位过，走上面那些固定路径。
+  }
+  const nested = [];
+  for (const entry of hashed) {
+    const name = typeof entry === 'string' ? entry : entry && entry.name;
+    if (!name || name.startsWith('.')) continue;
+    nested.push(pathModule.join(bin, name, 'codex.exe'));
+  }
+  // 多个哈希目录并存时优先 mtime 最新的那份，避免拿到旧版本 CLI。
+  nested.sort((a, b) => {
+    try { return fsys.statSync(b).mtimeMs - fsys.statSync(a).mtimeMs; } catch { return 0; }
+  });
+  return firstFile(fsys, [...candidates, ...nested], 'win32');
+}
+
+/** 从 AppExecLink 的目标路径或包目录里找 WindowsApps 内的内置 CLI。 */
+function windowsBundledCliFromApp(fsys, appPath, pathModule) {
+  if (!appPath) return null;
+  const base = pathModule.dirname(appPath);
+  return firstFile(fsys, candidateCliPaths(base, 'win32', pathModule), 'win32');
 }
 
 function windowsAppCandidates(fsys, env, pathModule) {
@@ -196,6 +253,12 @@ function detectCodexDesktop({
 } = {}) {
   const overrideApp = text(env.CODEX_DESKTOP_APP);
   const overrideCli = text(env.CODEX_DESKTOP_CLI);
+  const aliasInfo = platform === 'win32'
+    ? windowsAliasInfo(fsys, env, pathModule, homeDir)
+    : { alias: '', appPath: '' };
+  const localCli = platform === 'win32' ? windowsLocalCli(fsys, env, pathModule, homeDir) : null;
+  const local = text(env.LOCALAPPDATA) || pathModule.join(homeDir || os.homedir(), 'AppData', 'Local');
+  let usingLocalCli = false;
   let appCandidates = [];
   if (platform === 'darwin') {
     appCandidates = overrideApp ? [overrideApp] : macAppCandidates({ ...env, HOME: env.HOME || homeDir }, pathModule);
@@ -230,6 +293,13 @@ function detectCodexDesktop({
     const clis = candidateCliPaths(base, platform, pathModule);
     if (overrideCli) clis.unshift(overrideCli);
     const foundCli = firstFile(fsys, clis, platform);
+    // 包内 CLI 读不到（EFS / 重定位 / 权限）时，桌面端自己放在用户目录里的 CLI 一样可用。
+    if (!foundCli && platform === 'win32' && localCli && !overrideCli) {
+      appPath = appFile;
+      cliPath = localCli;
+      usingLocalCli = true;
+      break;
+    }
     if (!foundCli) continue;
     appPath = appFile;
     cliPath = foundCli;
@@ -240,10 +310,28 @@ function detectCodexDesktop({
     appPath = overrideApp;
     cliPath = overrideCli;
   }
+  // WindowsApps 列不出来时，AppExecLink 别名已经证明了桌面端装在当前用户下；
+  // 用别名 readlink 得到的真实应用路径和本地可运行 CLI 完成识别。
+  if (!appPath && platform === 'win32' && aliasInfo.alias) {
+    const aliasApp = aliasInfo.appPath || pathModule.join(local, 'OpenAI', 'Codex', 'ChatGPT.exe');
+    const bundled = windowsBundledCliFromApp(fsys, aliasInfo.appPath, pathModule);
+    if (overrideCli && isFile(fsys, overrideCli, platform)) {
+      appPath = aliasApp;
+      cliPath = overrideCli;
+    } else if (localCli) {
+      appPath = aliasApp;
+      cliPath = localCli;
+      usingLocalCli = true;
+    } else if (bundled) {
+      appPath = aliasApp;
+      cliPath = bundled;
+    }
+  }
   if (!appPath) {
     return {
       found: false, appPath: null, cliPath: null, appName: '', platform,
-      reason: appCandidates.some((candidate) => isDirectory(fsys, candidate)) ? 'cli-missing' : 'app-not-found',
+      reason: (aliasInfo.alias || appCandidates.some((candidate) => isDirectory(fsys, candidate)))
+        ? 'cli-missing' : 'app-not-found',
     };
   }
 
@@ -251,13 +339,19 @@ function detectCodexDesktop({
     ? pathModule.basename(appPath, '.app')
     : pathModule.basename(appPath).replace(/\.exe$/i, '');
   const packagedApp = platform === 'win32' && isWindowsAppsPath(appPath, env, pathModule);
-  const launchPath = packagedApp
-    ? (windowsLaunchAlias(fsys, env, pathModule, homeDir) || appPath)
+  // 只有当前识别到的应用本身在 WindowsApps（含挪到别的盘的 WindowsApps）时才走执行别名，
+  // 免得旧的 MSIX 别名盖过用户目录里的非商店安装。
+  const packagedByPath = /(?:^|[\\/])WindowsApps[\\/]/i.test(String(appPath || ''));
+  const launchPath = platform === 'win32' && aliasInfo.alias && (packagedApp || packagedByPath)
+    ? aliasInfo.alias
     : appPath;
   // WindowsApps 里的内置 CLI 只允许应用包身份启动；复制到数据目录再执行，
   // 和 macOS 一样仍用桌面端自带的这份 CLI，不依赖另一套 npm 安装。
-  const bundledCliPath = cliPath;
+  const bundledCliPath = usingLocalCli
+    ? (windowsBundledCliFromApp(fsys, appPath, pathModule) || cliPath)
+    : cliPath;
   const needsCliCopy = platform === 'win32' && !overrideCli
+    && !usingLocalCli
     && isWindowsAppsPath(cliPath, env, pathModule);
   const runnableCli = needsCliCopy
     ? windowsCliCachePath({ cliPath, dataDir, pathModule })
